@@ -1,0 +1,615 @@
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE ScopedTypeVariables #-}
+-- | The interpreter: "milang run --interpret" evaluates the reduced program
+-- here instead of compiling it to C.
+--
+-- It runs exactly what the native backend would compile (the output of
+-- reduction and optimisation), and all primitive operations come from
+-- "Core.Prim", the same definitions the reducer folds constants with.
+--
+-- The program is first translated into Haskell closures with every
+-- variable resolved to a slot in an environment frame, so evaluation does
+-- no name lookups.
+module Core.Eval
+  ( runInterpreted
+  , FFIHooks(..), noFFI
+  , applyValue, reportError
+  ) where
+
+import Control.Exception
+import Control.Monad (forM_, when, unless)
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BC
+import Data.Char (isUpper)
+import Data.IORef
+import Data.List (foldl', nub)
+import System.IO.Unsafe (unsafePerformIO)
+import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
+import Data.Text (Text)
+import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
+import qualified Data.Text.Encoding.Error as TEE
+import GHC.IOArray (IOArray, newIOArray, unsafeReadIOArray, unsafeWriteIOArray)
+import System.Directory (doesPathExist, doesDirectoryExist, removeFile, removeDirectory)
+import System.Environment (lookupEnv)
+import System.Exit
+import System.IO
+import System.Process (readCreateProcessWithExitCode, shell)
+import qualified System.Info
+
+import Foreign.Ptr (nullPtr)
+
+import Core.Prim
+import Core.Reduce (isIfCase)
+import Core.Syntax
+import Core.Value
+
+-- ── Errors ──────────────────────────────────────────────────────────
+
+-- | A runtime error raised in a known function: message, function label.
+data ErrorIn = ErrorIn Text Text deriving Show
+instance Exception ErrorIn
+
+-- | Raise an error from compiled code.
+throwIn :: Text -> Text -> IO a
+throwIn label msg = throwIO (ErrorIn msg label)
+
+-- | Attach the current function to errors raised by a primitive.
+inFn :: Text -> IO a -> IO a
+inFn label act = act `catch` \(MiError msg) -> throwIn label msg
+
+-- ── Environments ────────────────────────────────────────────────────
+
+-- | Runtime environment: a chain of frames.  A lambda's frame holds its
+-- argument; a block's frame (bindings, pattern variables) holds slots.
+data Env = Top | F1 Value Env | FN !(IOArray Int Value) Env
+
+-- | Compile-time shape of the environment.
+data SFrame = S1 !Text | SN !(Map.Map Text Int)
+type Scope = [SFrame]
+
+-- | Where a variable lives: frames to skip, and the slot in a block frame.
+data Loc = Loc !Int !(Maybe Int)
+
+resolve :: Scope -> Text -> Maybe Loc
+resolve = go 0
+  where
+    go _ [] _ = Nothing
+    go !d (S1 n : rest) x
+      | n == x = Just (Loc d Nothing)
+      | otherwise = go (d + 1) rest x
+    go !d (SN m : rest) x = case Map.lookup x m of
+      Just i -> Just (Loc d (Just i))
+      Nothing -> go (d + 1) rest x
+
+frameAt :: Int -> Env -> Env
+frameAt 0 e = e
+frameAt n (F1 _ p) = frameAt (n - 1) p
+frameAt n (FN _ p) = frameAt (n - 1) p
+frameAt _ Top = Top
+
+-- | Slots of a block frame start out holding this marker (C looks a name up
+-- in outer frames while its binding hasn't been evaluated yet; so do we).
+uninit :: Value
+uninit = VExt "uninitialized" nullPtr nullPtr
+
+isUninit :: Value -> Bool
+isUninit (VExt "uninitialized" _ _) = True
+isUninit _ = False
+
+-- ── Hooks ───────────────────────────────────────────────────────────
+
+-- | The C FFI, when the program uses it (see "Core.FFIBridge").
+data FFIHooks = FFIHooks
+  { ffiFunction :: Expr -> IO (Maybe Value)   -- ^ a CFunction node as a value
+  , ffiGcManage :: Maybe Value                -- ^ the gc_manage builtin
+  }
+
+noFFI :: FFIHooks
+noFFI = FFIHooks (\_ -> pure Nothing) Nothing
+
+-- ── Compilation to closures ─────────────────────────────────────────
+
+type Code = Env -> IO Value
+
+data Ctx = Ctx
+  { cxLabel   :: !Text          -- ^ innermost named function (for errors)
+  , cxGlobals :: Map.Map Text Value
+  , cxFFI     :: FFIHooks
+  , cxFFIVals :: IORef (Map.Map Text Value)
+  }
+
+-- | Labels for error messages: "name (file:line:col)".
+bindLabel :: Binding -> Text
+bindLabel b = case bindPos b of
+  Just (SrcPos f l c) -> T.concat [bindName b, " (", T.pack f, ":", tshow l, ":", tshow c, ")"]
+  Nothing -> bindName b
+
+tshow :: Show a => a -> Text
+tshow = T.pack . show
+
+-- | Bindings that exist at runtime.
+runtimeBindings :: [Binding] -> [Binding]
+runtimeBindings = filter keep
+  where
+    keep b = not (skipDomain (bindDomain b)) && not (isModuleRef (bindName b))
+    skipDomain d = d `elem` [Type, Trait, Doc, Parse]
+    isModuleRef n = "__mod_" `T.isPrefixOf` n && "__" `T.isSuffixOf` n
+
+bindingExpr :: Binding -> Expr
+bindingExpr b = foldr Lam (bindBody b) (bindParams b)
+
+compile :: Ctx -> Scope -> Expr -> Code
+compile cx sc expr = case expr of
+  IntLit n -> constant (VInt n)
+  FloatLit d -> constant (VFloat d)
+  SizedInt n w s -> constant (if w == 0 then VInt n else wrapSized (fromIntegral w) s n)
+  SizedFloat d w -> constant (if w == 32 then VFloat32 (realToFrac d) else VFloat d)
+  StringLit s -> constant (VStr (TE.encodeUtf8 s))
+  Name n -> compileName cx sc n
+  Builtin n -> case Map.lookup n (cxGlobals cx) of
+    Just v -> constant v
+    Nothing -> compileName cx sc n
+
+  BinOp op l r
+    | op `elem` binopNames ->
+        let lc = compile cx sc l; rc = compile cx sc r; lbl = cxLabel cx
+        in \env -> do
+          a <- lc env >>= forceV
+          b <- rc env >>= forceV
+          inFn lbl (binop op a b)
+    | otherwise -> compile cx sc (App (App (Name op) l) r)
+
+  App f x ->
+    let fc = compile cx sc f; xc = compile cx sc x; lbl = cxLabel cx
+    in \env -> do
+      fv <- fc env >>= forceV
+      xv <- xc env
+      applyIn lbl fv xv
+
+  Lam p body ->
+    let bc = compile cx (S1 (lamParamName p) : sc) body
+        lbl = cxLabel cx
+    in \env -> pure (VFun lbl (\x -> bc (F1 x env)))
+
+  With body bs -> compileBlock cx sc (runtimeBindings bs) $ \sc' ->
+    let bc = compile cx sc' body in \env' _ -> bc env'
+
+  Namespace bs ->
+    let rbs = runtimeBindings bs
+        slotOf = lastIndex rbs
+    in compileBlock cx sc rbs $ \_ -> \_ slots -> do
+         -- the module record: every binding's value (lazy ones as thunks)
+         fs <- mapM (\b -> (,) (bindName b) <$> unsafeReadIOArray slots (slotOf Map.! bindName b)) rbs
+         pure (VRec "_module_" fs)
+
+  Record tag bs ->
+    let fcs = [(bindName b, compile (withLabel cx b) sc (bindingExpr b)) | b <- runtimeBindings bs]
+    in \env -> do
+      fs <- mapM (\(n, c) -> (,) n <$> c env) fcs
+      pure (VRec tag fs)
+
+  FieldAccess e field ->
+    let ec = compile cx sc e; lbl = cxLabel cx
+    in \env -> do
+      v <- ec env >>= forceV
+      fieldOf lbl v field
+
+  -- `if`, once the prelude's truthy is inlined: a single truthiness test
+  Case scrut alts | Just (c, t, e) <- isIfCase scrut alts ->
+    let cc = compile cx sc c; tc = compile cx sc t; ec = compile cx sc e
+    in \env -> do
+      b <- cc env >>= truthy
+      if b then tc env else ec env
+
+  Case scrut alts ->
+    let sc' = compile cx sc scrut
+        acs = map (compileAlt cx sc) alts
+        lbl = cxLabel cx
+    in \env -> do
+      v <- sc' env >>= forceV
+      let try [] = throwIn lbl "match: no matching pattern"
+          try (a : rest) = do
+            r <- a env v
+            case r of
+              Just act -> act
+              Nothing -> try rest
+      try acs
+
+  Thunk body ->
+    let bc = compile cx sc body
+    in \env -> VThunk <$> newIORef (Pending (bc env))
+
+  ListLit es -> compile cx sc (foldr (\h t -> Record "Cons" [mkBind "head" h, mkBind "tail" t]) (Record "Nil" []) es)
+
+  Error msg -> let lbl = cxLabel cx in \_ -> throwIn lbl msg
+  Import path -> constant (VStr (TE.encodeUtf8 ("unresolved import: " <> path)))
+  Quote e -> compile cx sc e
+  Splice e -> compile cx sc e
+
+  CFunction {} ->
+    let lbl = cxLabel cx
+        key = T.pack (show expr)
+    in \_ -> do
+      cache <- readIORef (cxFFIVals cx)
+      case Map.lookup key cache of
+        Just v -> pure v
+        Nothing -> do
+          mv <- ffiFunction (cxFFI cx) expr
+          case mv of
+            Just v -> modifyIORef' (cxFFIVals cx) (Map.insert key v) >> pure v
+            Nothing -> throwIn lbl "C functions are not available in this interpreter session"
+  where
+    constant v = \_ -> pure v
+
+-- | Each name's slot in a block: a repeated name shares one slot (the later
+-- binding overwrites it, as in the C runtime's environments).
+lastIndex :: [Binding] -> Map.Map Text Int
+lastIndex bs = Map.fromList (zip (map bindName bs) [0 :: Int ..])
+
+withLabel :: Ctx -> Binding -> Ctx
+withLabel cx b
+  -- (compiler-made names: keep the enclosing function's label)
+  | bindPos b == Nothing || "_stmt_" `T.isPrefixOf` bindName b = cx
+  | otherwise = cx { cxLabel = bindLabel b }
+
+-- | A variable reference.
+compileName :: Ctx -> Scope -> Text -> Code
+compileName cx sc n
+  | "__mod_" `T.isPrefixOf` n && "__" `T.isSuffixOf` n = \_ -> pure (VStr "<closure>")
+  | otherwise = case resolve sc n of
+      Just (Loc d Nothing) -> \env -> case frameAt d env of
+        F1 v _ -> pure v
+        _ -> throwIn lbl "internal error: bad frame"
+      Just (Loc d (Just i)) ->
+        -- outer resolution, for reads before the binding is evaluated
+        let outer = compileName cx (drop (d + 1) sc) n
+        in \env -> case frameAt d env of
+          FN slots _ -> do
+            v <- unsafeReadIOArray slots i
+            if isUninit v then outer (frameAt (d + 1) env) else pure v
+          _ -> throwIn lbl "internal error: bad frame"
+      Nothing -> case Map.lookup n (cxGlobals cx) of
+        Just v -> \_ -> pure v
+        Nothing
+          | Just (c, _) <- T.uncons n, isUpper c -> \_ -> pure (VRec n [])
+          | otherwise -> \_ -> throwIn lbl ("unbound variable: " <> n)
+  where lbl = cxLabel cx
+
+-- | A block of bindings (With / Namespace): a frame with a slot per name,
+-- evaluated in order; lazy bindings become thunks.  Later bindings and
+-- closures see every slot (recursion).
+compileBlock :: Ctx -> Scope -> [Binding]
+             -> (Scope -> Env -> IOArray Int Value -> IO Value) -> Code
+compileBlock cx sc bs bodyK =
+  let slotMap = lastIndex bs
+      nslots = length bs
+      sc' = SN slotMap : sc
+      steps = [ (slotMap Map.! bindName b, bindDomain b == Lazy, compile (withLabel cx b) sc' (bindingExpr b))
+              | b <- bs ]
+      bodyC = bodyK sc'
+  in \env -> do
+    slots <- newIOArray (0, max 0 (nslots - 1)) uninit
+    let env' = FN slots env
+    forM_ steps $ \(i, lazy, c) ->
+      if lazy
+        then do t <- newIORef (Pending (c env')); unsafeWriteIOArray slots i (VThunk t)
+        else do v <- c env' >>= forceV; unsafeWriteIOArray slots i v
+    bodyC env' slots   -- (a tail call: loops through blocks run in constant stack)
+
+-- | A case alternative: match, then (guard and) body in a frame holding the
+-- pattern's variables.
+compileAlt :: Ctx -> Scope -> Alt -> (Env -> Value -> IO (Maybe (IO Value)))
+compileAlt cx sc (Alt pat guard body) =
+  let vars = patVarsInOrder pat
+      slotMap = Map.fromList (zip vars [0 :: Int ..])
+      hasVars = not (null vars)
+      sc' = if hasVars then SN slotMap : sc else sc
+      matcher = compilePat slotMap pat
+      bodyC = compile cx sc' body
+      guardC = fmap (compile cx sc') guard
+      nvars = length vars
+  in \env v -> do
+    slots <- if hasVars then newIOArray (0, nvars - 1) uninit else pure noSlots
+    ok <- matcher slots v
+    if not ok then pure Nothing else do
+      let env' = if hasVars then FN slots env else env
+      case guardC of
+        Nothing -> pure (Just (bodyC env'))
+        Just g -> do
+          gv <- g env'
+          t <- truthy gv
+          pure (if t then Just (bodyC env') else Nothing)
+
+-- | (an empty frame for patterns without variables)
+noSlots :: IOArray Int Value
+noSlots = unsafeNoSlots
+{-# NOINLINE noSlots #-}
+
+unsafeNoSlots :: IOArray Int Value
+unsafeNoSlots = unsafePerformIO (newIOArray (0, 0) uninit)
+{-# NOINLINE unsafeNoSlots #-}
+
+patVarsInOrder :: Pat -> [Text]
+patVarsInOrder p = nub (go p)
+  where
+    go (PVar v) = [v]
+    go (PRec _ fs) = concatMap (go . snd) fs
+    go (PList ps rest) = concatMap go ps ++ maybe [] pure rest
+    go _ = []
+
+-- | Pattern matching (mi_match), binding variables into slots.
+compilePat :: Map.Map Text Int -> Pat -> (IOArray Int Value -> Value -> IO Bool)
+compilePat slots pat = case pat of
+  PWild -> \_ _ -> pure True
+  PVar v -> let i = slots Map.! v in \arr x -> unsafeWriteIOArray arr i x >> pure True
+  PLit (IntLit n) -> \_ x -> do
+    x' <- forceV x
+    pure $ case x' of
+      VInt m -> m == n
+      VSized _ _ m -> m == n
+      _ -> False
+  PLit (StringLit s) -> let b = TE.encodeUtf8 s in \_ x -> do
+    x' <- forceV x
+    pure $ case x' of
+      VStr m -> m == b
+      _ -> False
+  PLit _ -> \_ _ -> pure False
+  PList ps rest -> compilePat slots (listPat ps rest)
+  PRec tag fps ->
+    let subs = [(f, compilePat slots p) | (f, p) <- fps]
+    in \arr x -> do
+      x' <- forceV x
+      case x' of
+        VRec t fs | t == tag -> allFields arr fs subs
+        _ -> pure False
+  where
+    listPat [] Nothing = PRec "Nil" []
+    listPat [] (Just name) = PVar name
+    listPat (p:ps) r = PRec "Cons" [("head", p), ("tail", listPat ps r)]
+    allFields _ _ [] = pure True
+    allFields arr fs ((f, m) : rest) =
+      case fieldLookup f fs of
+        Nothing -> pure False
+        Just fv -> do
+          ok <- m arr fv
+          if ok then allFields arr fs rest else pure False
+
+-- | A field by name, or by position for "_N" (mi_field / mi_match).
+fieldLookup :: Text -> [(Text, Value)] -> Maybe Value
+fieldLookup f fs
+  | Just i <- positional f, i < length fs = Just (snd (fs !! i))
+  | otherwise = lookup f fs
+  where
+    positional t = case T.uncons t of
+      Just ('_', ds) | not (T.null ds), T.all (\c -> c >= '0' && c <= '9') ds -> Just (read (T.unpack ds))
+      _ -> Nothing
+
+fieldOf :: Text -> Value -> Text -> IO Value
+fieldOf lbl v field = case v of
+  VRec tag fs -> case fieldLookup field fs of
+    Just fv -> pure fv
+    Nothing -> throwIn lbl (T.concat ["field '", field, "' not found in record '", tag, "'"])
+  _ -> throwIn lbl "field access on non-record"
+
+-- | Function application.  A builtin's result is forced (as the runtime
+-- forces what native functions return).
+applyIn :: Text -> Value -> Value -> IO Value
+applyIn lbl f x = case f of
+  VFun _ g -> g x
+  VBuiltin _ g -> inFn lbl (g x)
+  VThunk _ -> forceV f >>= \f' -> applyIn lbl f' x
+  _ -> throwIn lbl "apply on non-function"
+
+-- | Apply a function value (for C callbacks).
+applyValue :: Value -> Value -> IO Value
+applyValue f x = forceV f >>= \f' -> applyIn "<callback>" f' x
+
+-- | A builtin as a curried function value.
+primValue :: Prim -> Value
+primValue p = go (primArity p) []
+  where
+    go :: Int -> [Value] -> Value
+    go n args
+      | n <= 1 = VBuiltin (primName p) (\x -> primRun p (reverse (x : args)) >>= forceV)
+      | otherwise = VBuiltin (primName p) (\x -> pure (go (n - 1) (x : args)))
+
+-- ── The world ───────────────────────────────────────────────────────
+
+ioFn :: Text -> (Value -> IO Value) -> Value
+ioFn = VBuiltin
+
+ioFn2 :: Text -> (Value -> Value -> IO Value) -> Value
+ioFn2 name f = VBuiltin name (\x -> pure (ioFn name (f x)))
+
+expectStr :: Text -> Value -> IO BS.ByteString
+expectStr fn v0 = do
+  v <- forceV v0
+  case v of
+    VStr s -> pure s
+    _ -> failV (T.concat ["type error: ", fn, " expects a String, got ", typeName v])
+
+pathOf :: BS.ByteString -> FilePath
+pathOf = T.unpack . TE.decodeUtf8With TEE.lenientDecode
+
+writeOut :: Handle -> Value -> IO ()
+writeOut h v = do
+  when (h == stderr) (hFlush stdout)
+  s <- formatBytes v
+  BS.hPut h s
+
+buildWorld :: [String] -> Value
+buildWorld argv = VRec "_world_"
+  [ ("argv", listToValue [VStr (TE.encodeUtf8 (T.pack a)) | a <- argv])
+  , ("getEnv", ioFn "getEnv" $ \n -> do
+        name <- expectStr "getEnv" n
+        r <- lookupEnv (pathOf name)
+        pure (maybe mkNothing (mkJust . VStr . TE.encodeUtf8 . T.pack) r))
+  , ("io", VRec "_io_"
+      [ ("println", ioFn "println" $ \v -> writeOut stdout v >> BS.hPut stdout "\n" >> pure (VInt 0))
+      , ("print", ioFn "print" $ \v -> writeOut stdout v >> pure (VInt 0))
+      , ("readLine", ioFn "readLine" readLineV)
+      , ("eprintln", ioFn "eprintln" $ \v -> writeOut stderr v >> BS.hPut stderr "\n" >> pure (VInt 0))
+      , ("eprint", ioFn "eprint" $ \v -> writeOut stderr v >> pure (VInt 0))
+      ])
+  , ("fs", VRec "_fs_"
+      [ ("read", VRec "_fs_read_"
+          [ ("file", ioFn "fs.read.file" $ \p -> do
+                path <- expectStr "fs.read.file" p
+                r <- try (BS.readFile (pathOf path))
+                pure $ case r of
+                  Right s -> mkOk (VStr s)
+                  Left (_ :: IOException) -> mkErr ("Cannot open file: " <> path))
+          , ("exists", ioFn "fs.read.exists" $ \p -> do
+                path <- expectStr "fs.read.exists" p
+                e <- doesPathExist (pathOf path)
+                pure (VInt (if e then 1 else 0)))
+          ])
+      , ("write", VRec "_fs_write_"
+          [ ("file", ioFn2 "fs.write.file" $ writeFileV "fs.write.file" "write" BS.writeFile)
+          , ("append", ioFn2 "fs.write.append" $ writeFileV "fs.write.append" "append to" BS.appendFile)
+          , ("remove", ioFn "fs.write.remove" $ \p -> do
+                path <- expectStr "fs.write.remove" p
+                let fp = pathOf path
+                isDir <- doesDirectoryExist fp
+                r <- try (if isDir then removeDirectory fp else removeFile fp)
+                pure $ case r of
+                  Right () -> mkOk (VInt 0)
+                  Left (_ :: IOException) -> mkErr ("Cannot remove: " <> path))
+          ])
+      ])
+  , ("process", VRec "_process_"
+      [ ("exec", ioFn2 "process.exec" execV)
+      , ("exit", ioFn "process.exit" $ \c -> do
+            v <- forceV c
+            code <- case v of
+              VInt n -> pure n
+              VSized _ _ n -> pure n
+              _ -> failV ("type error: process.exit expects an Int index, got " <> typeName v)
+            hFlush stdout
+            exitWithCode code)
+      ])
+  ]
+  where
+    writeFileV fn what op p c = do
+      path <- expectStr fn p
+      contents <- expectStr fn c
+      r <- try (op (pathOf path) contents)
+      pure $ case r of
+        Right () -> mkOk (VInt 0)
+        Left (_ :: IOException) -> mkErr (BS.concat ["Cannot ", what, " file: ", path])
+
+readLineV :: Value -> IO Value
+readLineV p = do
+  prompt <- forceV p
+  case prompt of
+    VStr s | not (BS.null s) -> BS.hPut stdout s
+    _ -> pure ()
+  hFlush stdout
+  eof <- hIsEOF stdin
+  if eof then pure mkNothing else do
+    line <- BS.hGetLine stdin
+    let line' = if not (BS.null line) && BC.last line == '\r' then BS.init line else line
+    pure (mkJust (VStr line'))
+
+-- | exec: the command through the shell, each argument quoted literally.
+execV :: Value -> Value -> IO Value
+execV c a = do
+  cmd <- expectStr "process.exec" c
+  args <- listItems a
+  argBytes <- mapM (expectStr "process.exec") args
+  let cmdline = BS.concat (cmd : map quoteArg argBytes)
+  hFlush stdout
+  r <- try (readCreateProcessWithExitCode (shell (pathOf cmdline)) "")
+  case r of
+    Left (_ :: IOException) -> pure (mkErr "Failed to execute command")
+    Right (ExitSuccess, out, _) -> pure (mkOk (VStr (TE.encodeUtf8 (T.pack out))))
+    Right (ExitFailure n, _, _) -> pure (mkErr (BC.pack ("Command exited with status " ++ show n)))
+  where
+    isWin = take 5 System.Info.os == "mingw"
+    quoteArg s
+      | isWin = BS.concat [" \"", BS.intercalate "\\\"" (BC.split '"' s), "\""]
+      | otherwise = BS.concat [" '", BS.intercalate "'\\''" (BC.split '\'' s), "'"]
+    listItems v0 = do
+      v <- forceV v0
+      case v of
+        VRec "Cons" ((_, h) : (_, t) : _) -> (h :) <$> listItems t
+        _ -> pure []
+
+-- | The process status for an integer (C's (int) conversion).
+exitCodeOf :: Integer -> Int
+exitCodeOf n = let low = n `mod` 4294967296
+               in fromInteger (if low >= 2147483648 then low - 4294967296 else low)
+
+exitWithCode :: Integer -> IO a
+exitWithCode n = let c = exitCodeOf n in if c == 0 then exitSuccess else exitWith (ExitFailure c)
+
+-- ── Running a program ───────────────────────────────────────────────
+
+-- | Run a reduced program: call main with the world, or (script mode)
+-- print every top-level binding except the hidden ones.
+runInterpreted :: FFIHooks -> Set.Set Text -> [String] -> Expr -> IO ExitCode
+runInterpreted ffi hidden argv prog = do
+  hSetBinaryMode stdout True
+  hSetBinaryMode stdin True
+  hSetBuffering stdout (BlockBuffering Nothing)
+  cache <- newIORef Map.empty
+  let world = buildWorld argv
+      prims' = Map.fromList [(primName p, primValue p) | p <- prims]
+      noGc = VBuiltin "gc_manage" (\_ -> pure (VBuiltin "gc_manage" (\_ -> failV "gc_manage: the C FFI is not available")))
+      globals0 = Map.insert "gc_manage" (maybe noGc id (ffiGcManage ffi)) prims'
+  result <- try $ case prog of
+    Namespace bs -> do
+      let rbs = runtimeBindings bs
+          hasMain = any isMainBinding rbs
+          globals = if hasMain then globals0 else Map.insert "world" world globals0
+          cx = Ctx "<top level>" globals ffi cache
+          slotOf = lastIndex rbs
+          code = compileBlock cx [] rbs $ \_ -> \_ slots -> do
+            if hasMain
+              then do
+                mainV <- unsafeReadIOArray slots (slotOf Map.! "main")
+                applyIn "main" mainV world >>= forceV
+              else do
+                forM_ rbs $ \b -> unless (Set.member (bindName b) hidden) $ do
+                  v <- unsafeReadIOArray slots (slotOf Map.! bindName b)
+                  s <- formatBytes v
+                  BS.hPut stdout (BS.concat [TE.encodeUtf8 (bindName b), " = ", s, "\n"])
+                pure (VInt 0)
+      code Top
+    e -> do
+      let cx = Ctx "<top level>" (Map.insert "world" world globals0) ffi cache
+      v <- compile cx [] e Top
+      s <- formatBytes v
+      BS.hPut stdout (s <> "\n")
+      pure (VInt 0)
+  hFlush stdout
+  case result of
+    Right v -> pure $ case v of
+      VInt n -> code n
+      VSized _ _ n -> code n
+      _ -> ExitSuccess
+    Left ex -> do
+      hFlush stdout
+      reportError ex
+      pure (ExitFailure 1)
+  where
+    code n = let c = exitCodeOf n in if c == 0 then ExitSuccess else ExitFailure c
+
+isMainBinding :: Binding -> Bool
+isMainBinding b = bindName b == "main" && (not (null (bindParams b)) || isLam (bindBody b))
+  where isLam (Lam _ _) = True
+        isLam _ = False
+
+reportError :: SomeException -> IO ()
+reportError ex
+  | Just (ErrorIn msg lbl) <- fromException ex = do
+      BS.hPut stderr (TE.encodeUtf8 msg <> "\n")
+      unless (lbl == "<top level>") $ BS.hPut stderr (TE.encodeUtf8 ("  in " <> lbl) <> "\n")
+  | Just (MiError msg) <- fromException ex = BS.hPut stderr (TE.encodeUtf8 msg <> "\n")
+  | Just StackOverflow <- fromException ex =
+      hPutStrLn stderr "error: stack overflow (most likely deep non-tail recursion)"
+  | Just (ec :: ExitCode) <- fromException ex = throwIO ec
+  | otherwise = hPutStrLn stderr ("error: " ++ show ex)

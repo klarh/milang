@@ -1,1 +1,1 @@
-cannot add string
+type error: cannot apply operator + to Int and String

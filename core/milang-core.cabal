@@ -6,6 +6,7 @@ license:            BSD-3-Clause
 build-type:         Simple
 extra-source-files: runtime/*.c
                     std/*.mi
+                    cbits/*.c
 
 executable milang-core
   main-is:          Main.hs
@@ -13,7 +14,7 @@ executable milang-core
                   , Core.Lexer
                   , Core.Parser
                   , Core.Reduce
-                  , Core.Codegen
+                  , Core.CFFI
                   , Core.Optimize
                   , Core.NativeCodegen
                   , Core.Prelude
@@ -22,7 +23,12 @@ executable milang-core
                   , Core.Version
                   , Core.IR
                   , Core.Builtins
+                  , Core.Value
+                  , Core.Prim
+                  , Core.Eval
+                  , Core.FFIBridge
   hs-source-dirs:   src
+  c-sources:        cbits/milang_prim.c
   default-language:  Haskell2010
   build-depends:     base >= 4.17 && < 5
                    , megaparsec >= 9.0
@@ -41,3 +47,4 @@ executable milang-core
                    , aeson-pretty >= 0.8
                    , optparse-applicative >= 0.17
                    , file-embed >= 0.0.15
+                   , unix >= 2.7

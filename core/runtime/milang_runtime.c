@@ -54,25 +54,6 @@ static void *mi_alloc(size_t size) {
   return p;
 }
 
-static char *mi_strdup(const char *s) {
-  size_t n = strlen(s) + 1;
-  char *p = (char*)mi_alloc(n);
-  memcpy(p, s, n);
-  return p;
-}
-
-// Permanent allocator for program structures (MiExpr, MiPat, MiBinding)
-// These are created at startup and must survive arena GC.
-static void *mi_perm_alloc(size_t size) {
-  void *p = mi_safe_calloc(1, size); return p;
-}
-static char *mi_perm_strdup(const char *s) {
-  size_t n = strlen(s) + 1;
-  char *p = (char*)mi_safe_malloc(n);
-  memcpy(p, s, n);
-  return p;
-}
-
 // ── Arena mark/reset for TCO loops ──
 typedef struct { MiArenaBlock *block; size_t used; } MiArenaMark;
 
@@ -90,14 +71,9 @@ static void mi_arena_reset(MiArenaMark m) {
 
 // ── Forward declarations ──
 typedef struct MiVal MiVal;
-typedef struct MiExpr MiExpr;
-typedef struct MiEnv MiEnv;
-typedef struct MiBinding MiBinding;
-typedef struct MiAlt MiAlt;
-typedef struct MiPat MiPat;
 
 // ── MiVal: runtime values ──
-typedef enum { MI_INT, MI_FLOAT, MI_FLOAT32, MI_STRING, MI_RECORD, MI_CLOSURE, MI_NATIVE, MI_POINTER, MI_MANAGED, MI_SIZED_INT } MiType;
+typedef enum { MI_INT, MI_FLOAT, MI_FLOAT32, MI_STRING, MI_RECORD, MI_THUNK, MI_NATIVE, MI_POINTER, MI_MANAGED, MI_SIZED_INT } MiType;
 
 struct MiVal {
   MiType type;
@@ -107,79 +83,12 @@ struct MiVal {
     float f32;
     struct { char *data; int len; } str;
     struct { const char *tag; const char **names; MiVal *fields; int nfields; } rec;
-    struct { MiExpr *body; const char *param; MiEnv *env; } closure;
+    // MI_NATIVE: a function; MI_THUNK: a lazy value, computed by calling
+    // fn (with any argument) each time it is forced
     struct { MiVal (*fn)(MiVal, void*); void *env; int env_nfields; } native;
     void *ptr;
     struct { union { int64_t i; struct MiBignum *big; }; int width; int is_signed; int is_big; } sized;
   } as;
-};
-
-// ── MiExpr: expression tree ──
-typedef enum {
-  EXPR_INT, EXPR_FLOAT, EXPR_FLOAT32, EXPR_STRING, EXPR_NAME, EXPR_BINOP, EXPR_APP,
-  EXPR_LAM, EXPR_WITH, EXPR_RECORD, EXPR_FIELD, EXPR_NAMESPACE,
-  EXPR_CASE, EXPR_THUNK, EXPR_VAL, EXPR_SIZED_INT,
-  EXPR_IF
-} ExprType;
-
-struct MiExpr {
-  ExprType type;
-  const char *loc;
-  union {
-    int64_t i;
-    double f;
-    char *s;
-    char *name;
-    struct { char *op; MiExpr *left; MiExpr *right; } binop;
-    struct { MiExpr *fn; MiExpr *arg; } app;
-    struct { char *param; MiExpr *body; } lam;
-    struct { MiExpr *body; int nbindings; MiBinding *bindings; } with;
-    struct { char *tag; int nbindings; MiBinding *bindings; } record;
-    struct { MiExpr *expr; char *field; } field;
-    struct { int nbindings; MiBinding *bindings; } ns;
-    struct { MiExpr *scrut; int nalts; MiAlt *alts; } cas;
-    struct { MiExpr *body; } thunk;
-    struct { int64_t i; int width; int is_signed; } sized;
-    struct { MiExpr *cond; MiExpr *then_br; MiExpr *else_br; } if_expr;
-    MiVal val;
-  } as;
-};
-
-struct MiBinding {
-  char *name;
-  int lazy;
-  int nparams;
-  char **params;
-  MiExpr *body;
-};
-
-// ── MiPat ──
-typedef enum { PAT_VAR, PAT_WILD, PAT_INT, PAT_STRING, PAT_REC } PatType;
-
-struct MiPat {
-  PatType type;
-  union {
-    char *var;
-    int64_t i;
-    char *s;
-    struct { char *tag; int nfields; char **field_names; MiPat **field_pats; } rec;
-  } as;
-};
-
-struct MiAlt {
-  MiPat *pat;
-  MiExpr *guard;
-  MiExpr *body;
-};
-
-// ── MiEnv ──
-struct MiEnv {
-  char *name;
-  MiVal val;
-  MiEnv *next;
-  MiEnv *parent;
-  int gc_mark;
-  MiEnv *gc_all;
 };
 
 // ── MiGcManaged: GC-tracked pointer with finalizer ──
@@ -397,13 +306,16 @@ static MiBignum *mi_bn_neg(MiBignum *a) {
   r->len = a->len; r->sign = mi_bn_is_zero(a) ? 0 : !a->sign; return r;
 }
 
+// Correctly rounded (via the exact decimal text and strtod), so the
+// conversion agrees with the compiler's.
+static int mi_bn_tostr(MiBignum *b, char *buf, int buflen);
 static double mi_bn_to_double(MiBignum *b) {
-  double r = 0.0, base = 1.0;
-  for (int i = 0; i < b->len; i++) {
-    r += b->digits[i] * base;
-    base *= 4294967296.0;
-  }
-  return b->sign ? -r : r;
+  int n = b->len * 10 + 16;
+  char *buf = mi_safe_malloc(n);
+  mi_bn_tostr(b, buf, n);
+  double r = strtod(buf, NULL);
+  free(buf);
+  return r;
 }
 
 static int mi_bn_tostr(MiBignum *b, char *buf, int buflen) {
@@ -618,22 +530,18 @@ static MiVal mi_native_env_n(MiVal (*fn)(MiVal, void*), void *env, int nfields) 
 #else
 #define MI_NORETURN _Noreturn
 #endif
-// Interpreter programs build their whole expression tree in main(); that code
-// runs once, and optimizing it costs far more compile time than it saves.
-#if defined(__clang__)
-#define MI_NO_OPTIMIZE __attribute__((optnone, noinline))
-#elif defined(__GNUC__)
-#define MI_NO_OPTIMIZE __attribute__((optimize("O0")))
-#else
-#define MI_NO_OPTIMIZE
-#endif
+// Called before an error ends the program (the interpreter's FFI bridge
+// flushes the interpreter's own output here).
+static void (*mi_error_hook)(void) = NULL;
 static MI_NORETURN void mi_error(const char *loc, const char *msg) {
+  if (mi_error_hook) mi_error_hook();
   fflush(stdout);
   if (loc) fprintf(stderr, "%s: %s\n", loc, msg);
   else fprintf(stderr, "%s\n", msg);
   exit(1);
 }
 static MI_NORETURN void mi_errorf(const char *loc, const char *fmt, ...) {
+  if (mi_error_hook) mi_error_hook();
   fflush(stdout);
   if (loc) fprintf(stderr, "%s: ", loc);
   va_list args; va_start(args, fmt);
@@ -716,7 +624,7 @@ static MiVal mi_val_deep_copy(MiVal v) {
     nb->len = b->len; nb->cap = b->cap; nb->sign = b->sign;
     r.as.sized.big = nb; return r;
   }
-  case MI_NATIVE: {
+  case MI_THUNK: case MI_NATIVE: {
     if (v.as.native.env && v.as.native.env_nfields > 0) {
       int n = v.as.native.env_nfields;
       void *raw = mi_safe_calloc(1, MI_NENV_HDR + n * sizeof(MiVal));
@@ -752,7 +660,7 @@ static void mi_val_free_deep(MiVal v) {
     case MI_SIZED_INT:
       if (cur.as.sized.is_big) { free(cur.as.sized.big->digits); free(cur.as.sized.big); }
       return;
-    case MI_NATIVE:
+    case MI_THUNK: case MI_NATIVE:
       if (cur.as.native.env && cur.as.native.env_nfields > 0) {
         MiVal *f = (MiVal*)cur.as.native.env;
         for (int i = 0; i < cur.as.native.env_nfields; i++) mi_val_free_deep(f[i]);
@@ -800,7 +708,7 @@ static MiVal mi_val_to_arena(MiVal v) {
     nb->len = b->len; nb->sign = b->sign;
     MiVal r = v; r.as.sized.big = nb; return r;
   }
-  case MI_NATIVE: {
+  case MI_THUNK: case MI_NATIVE: {
     if (v.as.native.env && v.as.native.env_nfields > 0) {
       int *epoch = (int*)((char*)v.as.native.env - MI_NENV_HDR);
       if (*epoch != mi_gc_epoch) {
@@ -816,13 +724,7 @@ static MiVal mi_val_to_arena(MiVal v) {
   }
 }
 
-// ── Env pool & GC ──
-static int mi_in_eval = 0;
-static MiEnv *mi_env_pool = NULL;
-static MiEnv *mi_gc_all = NULL;
-static int mi_gc_alloc_count = 0;
-#define MI_GC_INTERVAL 100000
-
+// ── GC roots ──
 // Shadow stack: GC roots for MiVal locals on the C stack (dynamic)
 #define MI_ROOT_INIT_CAP 4096
 static MiVal **mi_gc_roots = NULL;
@@ -836,18 +738,6 @@ static void mi_gc_root_push(MiVal *v) {
   mi_gc_roots[mi_gc_root_count++] = v;
 }
 
-// Shadow stack: GC roots for MiEnv* locals on the C stack (dynamic)
-static MiEnv **mi_gc_env_roots = NULL;
-static int mi_gc_env_root_count = 0;
-static int mi_gc_env_root_cap = 0;
-static void mi_gc_env_root_push(MiEnv *e) {
-  if (mi_gc_env_root_count >= mi_gc_env_root_cap) {
-    mi_gc_env_root_cap = mi_gc_env_root_cap ? mi_gc_env_root_cap * 2 : MI_ROOT_INIT_CAP;
-    mi_gc_env_roots = (MiEnv**)mi_safe_realloc(mi_gc_env_roots, mi_gc_env_root_cap * sizeof(MiEnv*));
-  }
-  mi_gc_env_roots[mi_gc_env_root_count++] = e;
-}
-
 // Pin list: closures pinned for async callbacks
 static MiVal **mi_gc_pinned = NULL;
 static int mi_gc_pin_count = 0;
@@ -858,119 +748,6 @@ static void mi_gc_pin(MiVal *v) {
     mi_gc_pinned = mi_safe_realloc(mi_gc_pinned, mi_gc_pin_cap * sizeof(MiVal*));
   }
   mi_gc_pinned[mi_gc_pin_count++] = v;
-}
-
-static MiEnv *mi_env_pool_get(void) {
-  mi_gc_alloc_count++;
-  MiEnv *e;
-  if (mi_env_pool) { e = mi_env_pool; mi_env_pool = e->next; }
-  else { e = (MiEnv*)mi_safe_malloc(sizeof(MiEnv)); }
-  memset(e, 0, sizeof(MiEnv));
-  e->gc_all = mi_gc_all; mi_gc_all = e;
-  return e;
-}
-
-// ── Env operations ──
-static MiEnv *mi_env_new(MiEnv *parent) {
-  MiEnv *e;
-  if (mi_in_eval) { e = mi_env_pool_get(); }
-  else { e = mi_alloc(sizeof(MiEnv)); memset(e, 0, sizeof(MiEnv)); }
-  e->parent = parent; return e;
-}
-
-static void mi_env_set(MiEnv *env, const char *name, MiVal val) {
-  for (MiEnv *e = env->next; e; e = e->next) {
-    if (e->name && strcmp(e->name, name) == 0) { e->val = val; return; }
-  }
-  MiEnv *entry;
-  if (mi_in_eval) { entry = mi_env_pool_get(); entry->name = (char*)name; }
-  else { entry = mi_alloc(sizeof(MiEnv)); memset(entry, 0, sizeof(MiEnv)); entry->name = mi_strdup(name); }
-  entry->val = val;
-  entry->next = env->next; entry->parent = NULL;
-  env->next = entry;
-}
-
-static MiVal mi_env_get_loc(MiEnv *env, const char *name, const char *loc) {
-  MiEnv *frame = env;
-  while (frame) {
-    for (MiEnv *e = frame; e; e = e->next)
-      if (e->name && strcmp(e->name, name) == 0) return e->val;
-    frame = frame->parent;
-  }
-  if (name[0] >= 'A' && name[0] <= 'Z') {
-    MiVal r; r.type = MI_RECORD; r.as.rec.tag = name;
-    r.as.rec.nfields = 0; r.as.rec.names = NULL; r.as.rec.fields = NULL;
-    return r;
-  }
-  mi_errorf(loc, "unbound variable: %s", name);
-  exit(1);
-}
-static MiVal mi_env_get(MiEnv *env, const char *name) { return mi_env_get_loc(env, name, NULL); }
-
-// ── Env GC (mark-sweep for pool-allocated envs) ──
-static void mi_gc_scan_val(MiVal v);
-static void mi_gc_mark_env(MiEnv *env) {
-  while (env && !env->gc_mark) {
-    env->gc_mark = 1;
-    for (MiEnv *e = env->next; e && !e->gc_mark; e = e->next) {
-      e->gc_mark = 1;
-      mi_gc_scan_val(e->val);
-    }
-    env = env->parent;
-  }
-}
-static void mi_gc_scan_val(MiVal v) {
-  restart:;
-  if (v.type == MI_CLOSURE && v.as.closure.env) {
-    mi_gc_mark_env(v.as.closure.env);
-  } else if (v.type == MI_MANAGED && v.as.ptr) {
-    MiGcManaged *m = (MiGcManaged*)v.as.ptr; m->gc_mark = 1;
-    mi_gc_scan_val(m->native_fn);
-  } else if (v.type == MI_RECORD && v.as.rec.fields) {
-    for (int i = 0; i < v.as.rec.nfields - 1; i++)
-      mi_gc_scan_val(v.as.rec.fields[i]);
-    if (v.as.rec.nfields > 0) { v = v.as.rec.fields[v.as.rec.nfields - 1]; goto restart; }
-  } else if (v.type == MI_NATIVE && v.as.native.env && v.as.native.env_nfields > 0) {
-    MiVal *f = (MiVal*)v.as.native.env;
-    for (int i = 0; i < v.as.native.env_nfields - 1; i++)
-      mi_gc_scan_val(f[i]);
-    if (v.as.native.env_nfields > 0) { v = f[v.as.native.env_nfields - 1]; goto restart; }
-  }
-}
-static void mi_gc_collect(MiEnv *root) {
-  mi_gc_mark_env(root);
-  for (int i = 0; i < mi_gc_root_count; i++) mi_gc_scan_val(*mi_gc_roots[i]);
-  for (int i = 0; i < mi_gc_env_root_count; i++) mi_gc_mark_env(mi_gc_env_roots[i]);
-  for (int i = 0; i < mi_gc_pin_count; i++) mi_gc_scan_val(*mi_gc_pinned[i]);
-  MiEnv *live = NULL;
-  MiEnv *e = mi_gc_all;
-  while (e) {
-    MiEnv *next = e->gc_all;
-    if (!e->gc_mark) {
-      e->next = mi_env_pool; mi_env_pool = e;
-    } else {
-      e->gc_mark = 0;
-      e->gc_all = live; live = e;
-    }
-    e = next;
-  }
-  mi_gc_all = live;
-  // Sweep managed pointers
-  MiGcManaged *live_m = NULL;
-  MiGcManaged *m = mi_gc_managed_list;
-  while (m) {
-    MiGcManaged *next_m = m->gc_next;
-    if (!m->gc_mark) {
-      if (m->c_finalizer) m->c_finalizer(m->ptr);
-      else if (m->native_fn.type == MI_NATIVE) m->native_fn.as.native.fn(mi_pointer(m->ptr), m->native_fn.as.native.env);
-      free(m);
-    } else {
-      m->gc_mark = 0; m->gc_next = live_m; live_m = m;
-    }
-    m = next_m;
-  }
-  mi_gc_managed_list = live_m;
-  mi_gc_alloc_count = 0;
 }
 
 // ── Arena value GC (copying collector) ──
@@ -986,15 +763,6 @@ static void mi_gc_register_global(MiVal *v) {
   mi_gc_val_globals[mi_gc_val_global_count++] = v;
 }
 
-static void mi_gc_copy_env_vals(MiEnv *env) {
-  while (env) {
-    for (MiEnv *e = env; e; e = e->next) {
-      if (e->name) e->val = mi_val_to_arena(e->val);
-    }
-    env = env->parent;
-  }
-}
-
 static void mi_gc_collect_arena(void) {
   if (mi_arena_gc_running) return;
   mi_arena_gc_running = 1;
@@ -1005,19 +773,12 @@ static void mi_gc_collect_arena(void) {
   // Copy global roots
   for (int i = 0; i < mi_gc_val_global_count; i++)
     *mi_gc_val_globals[i] = mi_val_to_arena(*mi_gc_val_globals[i]);
-  // Copy env root values
-  for (int i = 0; i < mi_gc_env_root_count; i++)
-    mi_gc_copy_env_vals(mi_gc_env_roots[i]);
   // Copy stack roots
   for (int i = 0; i < mi_gc_root_count; i++)
     *mi_gc_roots[i] = mi_val_to_arena(*mi_gc_roots[i]);
   // Copy pinned roots
   for (int i = 0; i < mi_gc_pin_count; i++)
     *mi_gc_pinned[i] = mi_val_to_arena(*mi_gc_pinned[i]);
-  // Walk ALL live envs (from mi_gc_all list)
-  for (MiEnv *e = mi_gc_all; e; e = e->gc_all) {
-    if (e->name) e->val = mi_val_to_arena(e->val);
-  }
   // Scoped nenv sweep: free unreachable nodes within innermost mark boundary.
   // Nodes before boundary: reachable ones already updated by root scanning;
   // dead ones are skipped to avoid copying dead data to new arena.
@@ -1045,135 +806,6 @@ static void mi_gc_collect_arena(void) {
   mi_arena_gc_next = mi_arena_total * 2;
   if (mi_arena_gc_next < MI_ARENA_GC_THRESHOLD) mi_arena_gc_next = MI_ARENA_GC_THRESHOLD;
   mi_arena_gc_running = 0;
-}
-
-// ── Expr constructors ──
-static MiExpr *mi_expr_int(int64_t v) {
-  MiExpr *e = mi_perm_alloc(sizeof(MiExpr)); e->type = EXPR_INT; e->as.i = v; return e;
-}
-static MiExpr *mi_expr_sized_int(int64_t v, int width, int is_signed) {
-  MiExpr *e = mi_perm_alloc(sizeof(MiExpr)); e->type = EXPR_SIZED_INT;
-  e->as.sized.i = v; e->as.sized.width = width; e->as.sized.is_signed = is_signed; return e;
-}
-static MiExpr *mi_expr_float(double v) {
-  MiExpr *e = mi_perm_alloc(sizeof(MiExpr)); e->type = EXPR_FLOAT; e->as.f = v; return e;
-}
-static MiExpr *mi_expr_float32(float v) {
-  MiExpr *e = mi_perm_alloc(sizeof(MiExpr)); e->type = EXPR_FLOAT32; e->as.f = (double)v; return e;
-}
-static MiExpr *mi_expr_string(const char *s) {
-  MiExpr *e = mi_perm_alloc(sizeof(MiExpr)); e->type = EXPR_STRING; e->as.s = mi_perm_strdup(s); return e;
-}
-static MiExpr *mi_expr_name(const char *n) {
-  MiExpr *e = mi_perm_alloc(sizeof(MiExpr)); e->type = EXPR_NAME; e->as.name = mi_perm_strdup(n); return e;
-}
-static MiExpr *mi_expr_binop(const char *op, MiExpr *l, MiExpr *r) {
-  MiExpr *e = mi_perm_alloc(sizeof(MiExpr)); e->type = EXPR_BINOP;
-  e->as.binop.op = mi_perm_strdup(op); e->as.binop.left = l; e->as.binop.right = r; return e;
-}
-static MiExpr *mi_expr_app(MiExpr *fn, MiExpr *arg) {
-  MiExpr *e = mi_perm_alloc(sizeof(MiExpr)); e->type = EXPR_APP;
-  e->as.app.fn = fn; e->as.app.arg = arg; return e;
-}
-static MiExpr *mi_expr_lam(const char *param, MiExpr *body) {
-  MiExpr *e = mi_perm_alloc(sizeof(MiExpr)); e->type = EXPR_LAM;
-  e->as.lam.param = mi_perm_strdup(param); e->as.lam.body = body; return e;
-}
-static MiExpr *mi_expr_val(MiVal v) {
-  MiExpr *e = mi_perm_alloc(sizeof(MiExpr)); e->type = EXPR_VAL;
-  if (v.type == MI_STRING && v.as.str.data) {
-    char *s = (char*)mi_safe_malloc(v.as.str.len + 1);
-    memcpy(s, v.as.str.data, v.as.str.len + 1);
-    v.as.str.data = s;
-  }
-  e->as.val = v; return e;
-}
-static MiExpr *mi_expr_field(MiExpr *expr, const char *field) {
-  MiExpr *e = mi_perm_alloc(sizeof(MiExpr)); e->type = EXPR_FIELD;
-  e->as.field.expr = expr; e->as.field.field = mi_perm_strdup(field); return e;
-}
-static MiExpr *mi_expr_thunk(MiExpr *body) {
-  MiExpr *e = mi_perm_alloc(sizeof(MiExpr)); e->type = EXPR_THUNK; e->as.thunk.body = body; return e;
-}
-
-static MiBinding mi_binding(const char *name, int lazy, int nparams, ...) {
-  MiBinding b; b.name = mi_perm_strdup(name); b.lazy = lazy; b.nparams = nparams;
-  va_list args; va_start(args, nparams);
-  if (nparams > 0) {
-    b.params = mi_perm_alloc(nparams * sizeof(char*));
-    for (int i = 0; i < nparams; i++) b.params[i] = mi_perm_strdup(va_arg(args, char*));
-  } else { b.params = NULL; }
-  b.body = va_arg(args, MiExpr*); va_end(args); return b;
-}
-
-static MiExpr *mi_expr_with(MiExpr *body, int n, ...) {
-  MiExpr *e = mi_perm_alloc(sizeof(MiExpr)); e->type = EXPR_WITH;
-  e->as.with.body = body; e->as.with.nbindings = n;
-  e->as.with.bindings = mi_perm_alloc(n * sizeof(MiBinding));
-  va_list args; va_start(args, n);
-  for (int i = 0; i < n; i++) e->as.with.bindings[i] = va_arg(args, MiBinding);
-  va_end(args); return e;
-}
-
-static MiExpr *mi_expr_record(const char *tag, int n, ...) {
-  MiExpr *e = mi_perm_alloc(sizeof(MiExpr)); e->type = EXPR_RECORD;
-  e->as.record.tag = mi_perm_strdup(tag); e->as.record.nbindings = n;
-  e->as.record.bindings = mi_perm_alloc(n * sizeof(MiBinding));
-  va_list args; va_start(args, n);
-  for (int i = 0; i < n; i++) e->as.record.bindings[i] = va_arg(args, MiBinding);
-  va_end(args); return e;
-}
-
-static MiExpr *mi_expr_namespace(int n, ...) {
-  MiExpr *e = mi_perm_alloc(sizeof(MiExpr)); e->type = EXPR_NAMESPACE;
-  e->as.ns.nbindings = n; e->as.ns.bindings = mi_perm_alloc(n * sizeof(MiBinding));
-  va_list args; va_start(args, n);
-  for (int i = 0; i < n; i++) e->as.ns.bindings[i] = va_arg(args, MiBinding);
-  va_end(args); return e;
-}
-
-static MiExpr *mi_expr_loc(MiExpr *e, const char *loc) { e->loc = loc; return e; }
-
-// ── Pat constructors ──
-static MiPat *mi_pat_var(const char *v) {
-  MiPat *p = mi_perm_alloc(sizeof(MiPat)); p->type = PAT_VAR; p->as.var = mi_perm_strdup(v); return p;
-}
-static MiPat *mi_pat_wild(void) { MiPat *p = mi_perm_alloc(sizeof(MiPat)); p->type = PAT_WILD; return p; }
-static MiPat *mi_pat_int(int64_t v) {
-  MiPat *p = mi_perm_alloc(sizeof(MiPat)); p->type = PAT_INT; p->as.i = v; return p;
-}
-static MiPat *mi_pat_string(const char *s) {
-  MiPat *p = mi_perm_alloc(sizeof(MiPat)); p->type = PAT_STRING; p->as.s = mi_perm_strdup(s); return p;
-}
-static MiPat *mi_pat_rec(const char *tag, int n, ...) {
-  MiPat *p = mi_perm_alloc(sizeof(MiPat)); p->type = PAT_REC;
-  p->as.rec.tag = mi_perm_strdup(tag); p->as.rec.nfields = n;
-  p->as.rec.field_names = mi_perm_alloc(n * sizeof(char*));
-  p->as.rec.field_pats = mi_perm_alloc(n * sizeof(MiPat*));
-  va_list args; va_start(args, n);
-  for (int i = 0; i < n; i++) {
-    p->as.rec.field_names[i] = mi_perm_strdup(va_arg(args, char*));
-    p->as.rec.field_pats[i] = va_arg(args, MiPat*);
-  }
-  va_end(args); return p;
-}
-
-static MiAlt mi_alt(MiPat *pat, MiExpr *guard, MiExpr *body) { MiAlt a; a.pat = pat; a.guard = guard; a.body = body; return a; }
-
-static MiExpr *mi_expr_case(MiExpr *scrut, int n, ...) {
-  MiExpr *e = mi_perm_alloc(sizeof(MiExpr)); e->type = EXPR_CASE;
-  e->as.cas.scrut = scrut; e->as.cas.nalts = n;
-  e->as.cas.alts = mi_perm_alloc(n * sizeof(MiAlt));
-  va_list args; va_start(args, n);
-  for (int i = 0; i < n; i++) e->as.cas.alts[i] = va_arg(args, MiAlt);
-  va_end(args); return e;
-}
-
-// ── Optimized expression constructors ──
-static MiExpr *mi_expr_if(MiExpr *cond, MiExpr *then_br, MiExpr *else_br) {
-  MiExpr *e = mi_perm_alloc(sizeof(MiExpr)); e->type = EXPR_IF;
-  e->as.if_expr.cond = cond; e->as.if_expr.then_br = then_br;
-  e->as.if_expr.else_br = else_br; return e;
 }
 
 // ── Helpers ──
@@ -1209,8 +841,7 @@ static MiVal mi_field_loc(MiVal rec, const char *name, const char *loc) {
 static MiVal mi_field(MiVal rec, const char *name) { return mi_field_loc(rec, name, NULL); }
 
 static MiVal mi_apply(MiVal f, MiVal arg);
-static MiVal mi_eval(MiExpr *expr, MiEnv *env);
-static MiVal mi_force(MiVal v, MiEnv *env);
+static MiVal mi_force(MiVal v, void *unused);
 static int64_t mi_truthy(MiVal v);
 
 // ── Printing ──
@@ -1243,60 +874,24 @@ static void mi_println_val(MiVal v) { mi_print_val(v); printf("\n"); }
 static MiVal mi_apply(MiVal f, MiVal arg) {
   f = mi_force(f, NULL);
   if (f.type == MI_NATIVE) return f.as.native.fn(arg, f.as.native.env);
-  if (f.type == MI_CLOSURE) {
-    MiEnv *call_env = mi_env_new(f.as.closure.env);
-    mi_env_set(call_env, f.as.closure.param, arg);
-    return mi_eval(f.as.closure.body, call_env);
-  }
   mi_error(NULL, "apply on non-function");
 }
 
 // ── Force thunk ──
-// Weak head normal form for pattern matching: only closures can be thunks,
-// so everything else skips the call.
-static inline MiVal mi_whnf(MiVal v) { return v.type == MI_CLOSURE ? mi_force(v, NULL) : v; }
+static inline MiVal mi_whnf(MiVal v) { return v.type == MI_THUNK ? mi_force(v, NULL) : v; }
 
-static MiVal mi_force(MiVal v, MiEnv *env) {
-  (void)env;
+static MiVal mi_force(MiVal v, void *unused) {
+  (void)unused;
   // A thunk may evaluate to another thunk (e.g. `~acc` where acc is itself
   // lazy), so keep forcing until we reach a value.
-  while (v.type == MI_CLOSURE && v.as.closure.param && strcmp(v.as.closure.param, "_thunk_") == 0)
-    v = mi_eval(v.as.closure.body, v.as.closure.env);
+  while (v.type == MI_THUNK) v = v.as.native.fn(mi_int(0), v.as.native.env);
   return v;
-}
-
-// ── Pattern matching ──
-static int mi_match(MiPat *pat, MiVal val, MiEnv *env) {
-  switch (pat->type) {
-    case PAT_VAR:    mi_env_set(env, pat->as.var, val); return 1;
-    case PAT_WILD:   return 1;
-    case PAT_INT:    return (val.type == MI_INT && val.as.i == pat->as.i) || (val.type == MI_SIZED_INT && !val.as.sized.is_big && val.as.sized.i == pat->as.i);
-    case PAT_STRING: return val.type == MI_STRING && strcmp(val.as.str.data, pat->as.s) == 0;
-    case PAT_REC:
-      if (val.type != MI_RECORD || strcmp(val.as.rec.tag, pat->as.rec.tag) != 0) return 0;
-      for (int i = 0; i < pat->as.rec.nfields; i++) {
-        int idx = mi_positional_idx(pat->as.rec.field_names[i]);
-        if (idx >= 0 && idx < val.as.rec.nfields) {
-          if (!mi_match(pat->as.rec.field_pats[i], val.as.rec.fields[idx], env)) return 0;
-          continue;
-        }
-        int found = 0;
-        for (int j = 0; j < val.as.rec.nfields; j++) {
-          if (strcmp(val.as.rec.names[j], pat->as.rec.field_names[i]) == 0) {
-            if (!mi_match(pat->as.rec.field_pats[i], val.as.rec.fields[j], env)) return 0;
-            found = 1; break;
-          }
-        }
-        if (!found) return 0;
-      }
-      return 1;
-  }
-  return 0;
 }
 
 // ── Structural equality ──
 static int mi_vals_equal(MiVal a, MiVal b);
 static int mi_vals_equal(MiVal a, MiVal b) {
+  a = mi_force(a, NULL); b = mi_force(b, NULL);
   if ((a.type == MI_INT || a.type == MI_SIZED_INT) && (b.type == MI_INT || b.type == MI_SIZED_INT)) {
     int a_big = (a.type == MI_SIZED_INT && a.as.sized.is_big);
     int b_big = (b.type == MI_SIZED_INT && b.as.sized.is_big);
@@ -1322,6 +917,7 @@ static int mi_vals_equal(MiVal a, MiVal b) {
         if (!mi_vals_equal(a.as.rec.fields[i], b.as.rec.fields[i])) return 0;
       }
       return 1;
+    case MI_POINTER: return a.as.ptr == b.as.ptr;
     default: return 0;
   }
 }
@@ -1333,7 +929,7 @@ static const char *mi_type_name(MiVal v) {
     case MI_FLOAT: case MI_FLOAT32: return "Float";
     case MI_STRING: return "String";
     case MI_RECORD: return (v.as.rec.tag && v.as.rec.tag[0]) ? v.as.rec.tag : "record";
-    case MI_CLOSURE: case MI_NATIVE: return "function";
+    case MI_THUNK: case MI_NATIVE: return "function";
     case MI_POINTER: case MI_MANAGED: return "pointer";
     default: return "value";
   }
@@ -1380,6 +976,7 @@ static double mi_as_double(MiVal v) {
   if (!mi_is_numeric(v)) mi_errorf(NULL, "type error: expected a number, got %s", mi_type_name(v));
   return mi_to_float(v);
 }
+static int mi_str_cmp(MiVal a, MiVal b);
 static MiVal mi_binop(const char *op, MiVal a, MiVal b) {
   a = mi_force(a, NULL); b = mi_force(b, NULL);
   if (strcmp(op, ":") == 0) return mi_cons(a, b);
@@ -1391,7 +988,7 @@ static MiVal mi_binop(const char *op, MiVal a, MiVal b) {
       char *r = mi_alloc(la + lb + 1); memcpy(r, a.as.str.data, la); memcpy(r+la, b.as.str.data, lb); r[la+lb] = '\0';
       MiVal v; v.type = MI_STRING; v.as.str.data = r; v.as.str.len = la + lb; return v;
     }
-    int cmp = strcmp(a.as.str.data, b.as.str.data);
+    int cmp = mi_str_cmp(a, b);
     if (strcmp(op, "<") == 0) return mi_int(cmp < 0);
     if (strcmp(op, ">") == 0) return mi_int(cmp > 0);
     if (strcmp(op, "<=") == 0) return mi_int(cmp <= 0);
@@ -1432,9 +1029,13 @@ static MiVal mi_binop(const char *op, MiVal a, MiVal b) {
   if (is_div && mi_int_val_is_zero(b)) mi_div_zero();
   if (strcmp(op, "**") == 0 && mi_int_val_is_neg(b)) mi_neg_exponent();
   if (a.type == MI_SIZED_INT || b.type == MI_SIZED_INT) {
-    int w = (a.type == MI_SIZED_INT) ? a.as.sized.width : b.as.sized.width;
-    int s = (a.type == MI_SIZED_INT) ? a.as.sized.is_signed : b.as.sized.is_signed;
-    if (a.type == MI_SIZED_INT && b.type == MI_SIZED_INT) {
+    // An arbitrary-precision (width 0) operand behaves like a plain Int: the
+    // fixed-width operand decides the result's width and signedness.
+    int a_fixed = a.type == MI_SIZED_INT && a.as.sized.width != 0;
+    int b_fixed = b.type == MI_SIZED_INT && b.as.sized.width != 0;
+    int w = a_fixed ? a.as.sized.width : b_fixed ? b.as.sized.width : 0;
+    int s = a_fixed ? a.as.sized.is_signed : b_fixed ? b.as.sized.is_signed : 1;
+    if (a_fixed && b_fixed) {
       w = (a.as.sized.width > b.as.sized.width) ? a.as.sized.width : b.as.sized.width;
       s = a.as.sized.is_signed || b.as.sized.is_signed;
     }
@@ -1501,179 +1102,6 @@ static MiVal mi_binop(const char *op, MiVal a, MiVal b) {
   mi_errorf(NULL, "unknown operator: %s", op);
 }
 
-// ── Wrap params ──
-static MiExpr *mi_wrap_lambda(int nparams, char **params, MiExpr *body) {
-  MiExpr *e = body;
-  for (int i = nparams - 1; i >= 0; i--) e = mi_expr_lam(params[i], e);
-  return e;
-}
-
-// ── Evaluator (with TCO trampoline) ──
-static MiVal mi_eval(MiExpr *expr, MiEnv *env) {
-  eval_top:;
-  if (mi_in_eval && mi_gc_alloc_count > MI_GC_INTERVAL) mi_gc_collect(env);
-  switch (expr->type) {
-    case EXPR_INT:    return mi_int(expr->as.i);
-    case EXPR_SIZED_INT: return mi_sized_int(expr->as.sized.i, expr->as.sized.width, expr->as.sized.is_signed);
-    case EXPR_FLOAT:  return mi_float(expr->as.f);
-    case EXPR_FLOAT32: return mi_float32((float)expr->as.f);
-    case EXPR_STRING: return mi_string(expr->as.s);
-    case EXPR_VAL:    return expr->as.val;
-    case EXPR_NAME:   return mi_env_get_loc(env, expr->as.name, expr->loc);
-
-    case EXPR_BINOP: {
-      mi_gc_env_root_push(env);
-      MiVal l = mi_force(mi_eval(expr->as.binop.left, env), env);
-      mi_gc_root_push(&l);
-      MiVal r = mi_force(mi_eval(expr->as.binop.right, env), env);
-      if (mi_gc_root_count > 0) mi_gc_root_count--;
-      if (mi_gc_env_root_count > 0) mi_gc_env_root_count--;
-      return mi_binop(expr->as.binop.op, l, r);
-    }
-
-    case EXPR_APP: {
-      mi_gc_env_root_push(env);
-      MiVal fn = mi_force(mi_eval(expr->as.app.fn, env), env);
-      mi_gc_root_push(&fn);
-      MiVal a = mi_eval(expr->as.app.arg, env);
-      if (mi_gc_root_count > 0) mi_gc_root_count--;
-      if (mi_gc_env_root_count > 0) mi_gc_env_root_count--;
-      if (fn.type == MI_CLOSURE) {
-        MiEnv *call_env = mi_env_new(fn.as.closure.env);
-        mi_env_set(call_env, fn.as.closure.param, a);
-        expr = fn.as.closure.body; env = call_env; goto eval_top;
-      }
-      if (fn.type == MI_NATIVE) {
-        MiVal result = fn.as.native.fn(a, fn.as.native.env);
-        if (result.type == MI_CLOSURE && result.as.closure.param
-            && strcmp(result.as.closure.param, "_thunk_") == 0) {
-          expr = result.as.closure.body; env = result.as.closure.env; goto eval_top;
-        }
-        return result;
-      }
-      mi_error(expr->loc, "apply on non-function");
-    }
-
-    case EXPR_LAM: {
-      MiVal r; r.type = MI_CLOSURE;
-      r.as.closure.body = expr->as.lam.body;
-      r.as.closure.param = expr->as.lam.param;
-      r.as.closure.env = env;
-      return r;
-    }
-
-    case EXPR_WITH: {
-      MiEnv *inner = mi_env_new(env);
-      mi_gc_env_root_push(inner);
-      for (int i = 0; i < expr->as.with.nbindings; i++) {
-        MiBinding *b = &expr->as.with.bindings[i];
-        MiExpr *body = b->nparams > 0 ? mi_wrap_lambda(b->nparams, b->params, b->body) : b->body;
-        if (b->lazy) {
-          MiVal thunk; thunk.type = MI_CLOSURE;
-          thunk.as.closure.body = body; thunk.as.closure.param = "_thunk_";
-          thunk.as.closure.env = inner;
-          mi_env_set(inner, b->name, thunk);
-        } else {
-          mi_env_set(inner, b->name, mi_force(mi_eval(body, inner), inner));
-        }
-      }
-      if (mi_gc_env_root_count > 0) mi_gc_env_root_count--;
-      expr = expr->as.with.body; env = inner; goto eval_top;
-    }
-
-    case EXPR_RECORD: {
-      int n = expr->as.record.nbindings;
-      MiVal *fields = mi_alloc(n * sizeof(MiVal));
-      const char **names = mi_alloc(n * sizeof(char*));
-      mi_gc_env_root_push(env);
-      for (int i = 0; i < n; i++) {
-        MiBinding *b = &expr->as.record.bindings[i];
-        names[i] = b->name;
-        MiExpr *body = b->nparams > 0 ? mi_wrap_lambda(b->nparams, b->params, b->body) : b->body;
-        fields[i] = mi_eval(body, env);
-      }
-      if (mi_gc_env_root_count > 0) mi_gc_env_root_count--;
-      MiVal r; r.type = MI_RECORD;
-      r.as.rec.tag = expr->as.record.tag; r.as.rec.names = names;
-      r.as.rec.fields = fields; r.as.rec.nfields = n;
-      return r;
-    }
-
-    case EXPR_FIELD: {
-      MiVal v = mi_eval(expr->as.field.expr, env);
-      v = mi_force(v, env);
-      return mi_field_loc(v, expr->as.field.field, expr->loc);
-    }
-
-    case EXPR_NAMESPACE: {
-      MiEnv *inner = mi_env_new(env);
-      int n = expr->as.ns.nbindings;
-      MiVal *vals = mi_alloc(n * sizeof(MiVal));
-      const char **names = mi_alloc(n * sizeof(const char *));
-      mi_gc_env_root_push(inner);
-      for (int i = 0; i < n; i++) {
-        MiBinding *b = &expr->as.ns.bindings[i];
-        MiExpr *body = b->nparams > 0 ? mi_wrap_lambda(b->nparams, b->params, b->body) : b->body;
-        names[i] = b->name;
-        if (b->lazy) {
-          MiVal thunk; thunk.type = MI_CLOSURE;
-          thunk.as.closure.body = body; thunk.as.closure.param = "_thunk_";
-          thunk.as.closure.env = inner;
-          mi_env_set(inner, b->name, thunk); vals[i] = thunk;
-        } else {
-          vals[i] = mi_force(mi_eval(body, inner), inner);
-          mi_env_set(inner, b->name, vals[i]);
-        }
-      }
-      if (mi_gc_env_root_count > 0) mi_gc_env_root_count--;
-      MiVal rec; rec.type = MI_RECORD;
-      rec.as.rec.tag = "_module_";
-      rec.as.rec.nfields = n;
-      rec.as.rec.names = names;
-      rec.as.rec.fields = vals;
-      return rec;
-    }
-
-    case EXPR_CASE: {
-      mi_gc_env_root_push(env);
-      MiVal scrut = mi_eval(expr->as.cas.scrut, env);
-      if (mi_gc_env_root_count > 0) mi_gc_env_root_count--;
-      scrut = mi_force(scrut, env);
-      for (int i = 0; i < expr->as.cas.nalts; i++) {
-        MiEnv *match_env = mi_env_new(env);
-        if (mi_match(expr->as.cas.alts[i].pat, scrut, match_env)) {
-          if (expr->as.cas.alts[i].guard) {
-            MiVal gv = mi_eval(expr->as.cas.alts[i].guard, match_env);
-            if (!mi_truthy(gv)) continue;
-          }
-          expr = expr->as.cas.alts[i].body; env = match_env; goto eval_top;
-        }
-      }
-      mi_error(expr->loc, "match: no matching pattern");
-    }
-
-    case EXPR_IF: {
-      mi_gc_env_root_push(env);
-      MiVal cond = mi_force(mi_eval(expr->as.if_expr.cond, env), env);
-      if (mi_gc_env_root_count > 0) mi_gc_env_root_count--;
-      if (mi_truthy(cond)) {
-        expr = expr->as.if_expr.then_br; goto eval_top;
-      } else {
-        expr = expr->as.if_expr.else_br; goto eval_top;
-      }
-    }
-
-    case EXPR_THUNK: {
-      MiVal r; r.type = MI_CLOSURE;
-      r.as.closure.body = expr->as.thunk.body;
-      r.as.closure.param = "_thunk_";
-      r.as.closure.env = env;
-      return r;
-    }
-  }
-  mi_errorf(expr->loc, "eval: unknown expr type %d", expr->type);
-}
-
 // ── Built-ins ──
 static int64_t mi_truthy(MiVal v) {
   switch (v.type) {
@@ -1685,6 +1113,7 @@ static int64_t mi_truthy(MiVal v) {
     case MI_RECORD:
       if (strcmp(v.as.rec.tag, "False") == 0 && v.as.rec.nfields == 0) return 0;
       if (strcmp(v.as.rec.tag, "Nil") == 0 && v.as.rec.nfields == 0) return 0;
+      if (strcmp(v.as.rec.tag, "Nothing") == 0 && v.as.rec.nfields == 0) return 0;
       return 1;
     default: return 1;
   }
@@ -1713,6 +1142,22 @@ static MiVal mi_builtin_if2(MiVal then_val, void *env) {
 static MiVal mi_builtin_if(MiVal cond, void *env) {
   (void)env; struct mi_if_env1 *e = mi_alloc(sizeof(struct mi_if_env1));
   e->cond = cond; return mi_native_env(mi_builtin_if2, e);
+}
+
+// ── Byte strings ──
+// Strings may contain any byte (including NUL), so searches and comparisons
+// use the stored length, never NUL termination.
+static const char *mi_memfind(const char *hay, int hlen, const char *needle, int nlen) {
+  if (nlen == 0) return hay;
+  for (int i = 0; i + nlen <= hlen; i++)
+    if (hay[i] == needle[0] && memcmp(hay + i, needle, nlen) == 0) return hay + i;
+  return NULL;
+}
+static int mi_str_cmp(MiVal a, MiVal b) {
+  int n = a.as.str.len < b.as.str.len ? a.as.str.len : b.as.str.len;
+  int c = memcmp(a.as.str.data, b.as.str.data, n);
+  if (c != 0) return c;
+  return (a.as.str.len > b.as.str.len) - (a.as.str.len < b.as.str.len);
 }
 
 // ── Argument checks for builtins ──
@@ -1812,7 +1257,7 @@ struct mi_indexOf_env { MiVal haystack; };
 static MiVal mi_builtin_indexOf2(MiVal needle, void *env) {
   struct mi_indexOf_env *e = (struct mi_indexOf_env *)env;
   needle = mi_expect_string(needle, "indexOf");
-  char *p = strstr(e->haystack.as.str.data, needle.as.str.data);
+  const char *p = mi_memfind(e->haystack.as.str.data, e->haystack.as.str.len, needle.as.str.data, needle.as.str.len);
   return mi_int(p ? (int64_t)(p - e->haystack.as.str.data) : -1);
 }
 static MiVal mi_builtin_indexOf(MiVal haystack, void *env) {
@@ -1837,8 +1282,8 @@ static MiVal mi_builtin_split2(MiVal delim, void *env) {
   const char *p = e->str.as.str.data;
   const char *end = p + e->str.as.str.len;
   while (p <= end) {
-    const char *found = strstr(p, delim.as.str.data);
-    if (!found || found >= end) { found = end; }
+    const char *found = mi_memfind(p, (int)(end - p), delim.as.str.data, dlen);
+    if (!found) { found = end; }
     if (count >= cap) { cap *= 2; items = (MiVal*)mi_safe_realloc(items, cap * sizeof(MiVal)); }
     items[count++] = mi_stringn(p, (int)(found - p));
     if (found == end) break;
@@ -1887,21 +1332,19 @@ struct mi_replace_env2 { MiVal str; MiVal old; };
 static MiVal mi_builtin_replace3(MiVal new_str, void *env) {
   struct mi_replace_env2 *e = (struct mi_replace_env2 *)env;
   new_str = mi_expect_string(new_str, "replace");
-  if (e->old.as.str.len == 0) return e->str;
+  int olen = e->old.as.str.len, slen = e->str.as.str.len;
+  if (olen == 0) return e->str;
+  const char *data = e->str.as.str.data, *end = data + slen, *p, *found;
   int count = 0;
-  const char *p = e->str.as.str.data;
-  while ((p = strstr(p, e->old.as.str.data)) != NULL) { count++; p += e->old.as.str.len; }
+  for (p = data; (found = mi_memfind(p, (int)(end - p), e->old.as.str.data, olen)) != NULL; p = found + olen) count++;
   if (count == 0) return e->str;
-  int new_len = e->str.as.str.len + count * (new_str.as.str.len - e->old.as.str.len);
+  int new_len = slen + count * (new_str.as.str.len - olen);
   char *buf = mi_alloc(new_len + 1); int pos = 0;
-  p = e->str.as.str.data;
-  while (*p) {
-    const char *found = strstr(p, e->old.as.str.data);
-    if (!found) { int rem = e->str.as.str.len - (int)(p - e->str.as.str.data); memcpy(buf+pos, p, rem); pos += rem; break; }
-    int seg = (int)(found - p); memcpy(buf+pos, p, seg); pos += seg;
-    memcpy(buf+pos, new_str.as.str.data, new_str.as.str.len); pos += new_str.as.str.len;
-    p = found + e->old.as.str.len;
+  for (p = data; (found = mi_memfind(p, (int)(end - p), e->old.as.str.data, olen)) != NULL; p = found + olen) {
+    memcpy(buf + pos, p, found - p); pos += (int)(found - p);
+    memcpy(buf + pos, new_str.as.str.data, new_str.as.str.len); pos += new_str.as.str.len;
   }
+  memcpy(buf + pos, p, end - p);
   buf[new_len] = '\0';
   MiVal r; r.type = MI_STRING; r.as.str.data = buf; r.as.str.len = new_len; return r;
 }
@@ -1958,7 +1401,7 @@ static void mi_format_val_buf(MiVal v, char **buf, int *len, int *cap) {
         mi_buf_append(buf,len,cap,"}");
       }
       break;
-    case MI_CLOSURE: mi_buf_append(buf,len,cap,"<closure>"); break;
+    case MI_THUNK: mi_buf_append(buf,len,cap,"<closure>"); break;
     case MI_NATIVE:  mi_buf_append(buf,len,cap,"<closure>"); break;
     case MI_POINTER: { char tmp[64]; snprintf(tmp, sizeof(tmp), "<ptr:%p>", v.as.ptr); mi_buf_append(buf,len,cap,tmp); break; }
     case MI_MANAGED: { char tmp[64]; snprintf(tmp, sizeof(tmp), "<managed:%p>", mi_raw_ptr(v)); mi_buf_append(buf,len,cap,tmp); break; }
@@ -1970,7 +1413,7 @@ static MiVal mi_builtin_toString(MiVal v, void *env) {
   char *buf = mi_safe_malloc(cap);
   buf[0] = 0;
   mi_format_val_buf(v, &buf, &len, &cap);
-  MiVal result = mi_string(buf);
+  MiVal result = mi_stringn(buf, len);
   free(buf);
   return result;
 }
@@ -2033,7 +1476,7 @@ static MiVal mi_builtin_toFloat(MiVal v, void *env) {
     const char *s = v.as.str.data;
     if (v.as.str.len == 0 || isspace((unsigned char)s[0])) return mi_nothing();
     char *end; double n = strtod(s, &end);
-    if (end != s && *end == '\0') return mi_just(mi_float(n));
+    if (end != s && end == s + v.as.str.len) return mi_just(mi_float(n));
     return mi_nothing();
   }
   return mi_nothing();
@@ -2132,12 +1575,13 @@ static MiVal mi_bitop(char op, const char *fn, MiVal a, MiVal b) {
   if (a.type == MI_INT && b.type == MI_INT)
     return mi_int((int64_t)mi_bitop64(op, (uint64_t)a.as.i, (uint64_t)b.as.i));
   int a_sized = a.type == MI_SIZED_INT, b_sized = b.type == MI_SIZED_INT;
+  int a_fixed = a_sized && a.as.sized.width != 0, b_fixed = b_sized && b.as.sized.width != 0;
   int w = 0, s = 1;
-  if (a_sized && b_sized) {
+  if (a_fixed && b_fixed) {
     w = a.as.sized.width > b.as.sized.width ? a.as.sized.width : b.as.sized.width;
     s = a.as.sized.is_signed || b.as.sized.is_signed;
-  } else if (a_sized) { w = a.as.sized.width; s = a.as.sized.is_signed; }
-  else { w = b.as.sized.width; s = b.as.sized.is_signed; }
+  } else if (a_fixed) { w = a.as.sized.width; s = a.as.sized.is_signed; }
+  else if (b_fixed) { w = b.as.sized.width; s = b.as.sized.is_signed; }
   int a_big = a_sized && a.as.sized.is_big, b_big = b_sized && b.as.sized.is_big;
   if (w != 0) {
     uint64_t ua = a_big ? mi_bn_low64(a.as.sized.big) : (uint64_t)mi_int_val_i64(a);
@@ -2215,6 +1659,7 @@ static MiVal mi_builtin_tag(MiVal v, void *env) {
 struct mi_getField_env { MiVal rec; };
 static MiVal mi_builtin_getField2(MiVal name, void *env) {
   struct mi_getField_env *e = (struct mi_getField_env *)env;
+  name = mi_force(name, NULL);
   if (name.type != MI_STRING) return mi_nothing();
   for (int i = 0; i < e->rec.as.rec.nfields; i++) {
     if (strcmp(e->rec.as.rec.names[i], name.as.str.data) == 0) return mi_just(e->rec.as.rec.fields[i]);
@@ -2249,16 +1694,21 @@ static MiVal mi_builtin_setField3(MiVal val, void *env) {
   if (!found) { r.as.rec.names[n] = e->name; r.as.rec.fields[n] = val; }
   return r;
 }
+static MiVal mi_builtin_setField_ignore(MiVal val, void *env) { (void)val; return *(MiVal *)env; }
+static MiVal mi_builtin_setField_ignore2(MiVal name, void *env) {
+  (void)name; return mi_native_env(mi_builtin_setField_ignore, env);
+}
 static MiVal mi_builtin_setField2(MiVal name, void *env) {
   struct mi_setField_env *e = (struct mi_setField_env *)env;
-  if (name.type != MI_STRING) return e->rec;
+  name = mi_force(name, NULL);
+  if (name.type != MI_STRING) { MiVal *r = mi_alloc(sizeof(MiVal)); *r = e->rec; return mi_native_env(mi_builtin_setField_ignore, r); }
   struct mi_setField_env2 *e2 = mi_alloc(sizeof(struct mi_setField_env2));
   e2->rec = e->rec; e2->name = name.as.str.data;
   return mi_native_env(mi_builtin_setField3, e2);
 }
 static MiVal mi_builtin_setField(MiVal rec, void *env) {
   (void)env; rec = mi_force(rec, NULL);
-  if (rec.type != MI_RECORD) return rec;
+  if (rec.type != MI_RECORD) { MiVal *r = mi_alloc(sizeof(MiVal)); *r = rec; return mi_native_env(mi_builtin_setField_ignore2, r); }
   struct mi_setField_env *e = mi_alloc(sizeof(struct mi_setField_env));
   e->rec = rec; return mi_native_env(mi_builtin_setField2, e);
 }

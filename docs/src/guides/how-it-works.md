@@ -8,6 +8,10 @@ source.mi -> Parser -> Import Resolution -> Partial Evaluator -> C Codegen -> gc
 
 Each stage is a pure transformation of the AST, except for import resolution (which reads files and URLs) and the final gcc invocation.
 
+`milang run --interpret` replaces the last two stages: the partially
+evaluated program is evaluated directly, with the same primitive
+operations the partial evaluator uses to fold constants.
+
 ## 1. Parser
 
 The parser is indentation-sensitive — nested blocks are determined by whitespace, similar to Haskell or Python.

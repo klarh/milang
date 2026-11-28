@@ -21,6 +21,29 @@ main world =
   world.io.println "running!"
 ```
 
+### Interpreted mode: `milang run --interpret`
+
+```bash
+milang run --interpret file.mi
+```
+
+Evaluates the program inside the compiler instead of generating C. It runs
+exactly what the native backend would compile (the program after partial
+evaluation), using the same primitive operations the compiler uses to fold
+constants, so both modes produce the same output.
+
+It needs no C compiler, unless the program calls C functions: those are
+compiled into a shared library and loaded into the interpreter. Runtime
+errors also say which function they happened in:
+
+```text
+expected a positive number, got 0
+  in main (tests/runtime_error_builtin.mi:5:1)
+```
+
+The interpreter is slower than compiled code, but has no stack-size
+limit for deep (non-tail) recursion.
+
 ## `milang compile`
 
 ```bash

@@ -1,8 +1,10 @@
 {-# LANGUAGE OverloadedStrings #-}
-module Core.NativeCodegen (nativeCodegen) where
+module Core.NativeCodegen (nativeCodegen, ffiLibrarySource) where
 
 import Data.Text (Text)
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
+import qualified Data.ByteString as BS
 import qualified Data.Set as Set
 import qualified Data.Map.Strict as Map
 import Data.IORef
@@ -12,8 +14,8 @@ import Text.Read (readMaybe)
 import Control.Monad (when, unless, forM, foldM_)
 import Core.Syntax
 import Core.Builtins (runtimeBuiltins)
-import Core.Codegen (emitPreamble, CGState(..), cfunctionToC, cRetTypeName, cDoubleLit, cSizedBits)
-import Core.Reduce (exprFreeVars)
+import Core.CFFI (emitPreamble, runtimeSource, CGState(..), cfunctionToC, cRetTypeName, cDoubleLit, cSizedBits)
+import Core.Reduce (exprFreeVars, isIfCase)
 import System.IO (Handle, hPutStr, hPutStrLn)
 
 -- | Inferred native type for specialized code generation
@@ -180,21 +182,19 @@ cReservedWords = Set.fromList
 cVarName :: Text -> String
 cVarName n = "_v_" ++ sanitizeName n
 
--- | Escape a string for C
+-- | A C string literal holding the UTF-8 bytes of a string.  Control and
+-- non-ASCII bytes are written as 3-digit octal escapes, which (unlike \x)
+-- never swallow a following digit and don't depend on the file encoding.
 cStringLit :: String -> String
-cStringLit s = "\"" ++ concatMap esc s ++ "\""
+cStringLit s = "\"" ++ concatMap esc (BS.unpack (TE.encodeUtf8 (T.pack s))) ++ "\""
   where
-    esc '"'  = "\\\""
-    esc '\\' = "\\\\"
-    esc '\n' = "\\n"
-    esc '\t' = "\\t"
-    esc '\r' = "\\r"
-    esc '\0' = "\\0"
-    esc c | c < ' '  = "\\x" ++ showHex2 (fromEnum c)
-          | otherwise = [c]
-    showHex2 n = [hexDigit (n `div` 16), hexDigit (n `mod` 16)]
-    hexDigit d | d < 10    = toEnum (fromEnum '0' + d)
-               | otherwise = toEnum (fromEnum 'a' + d - 10)
+    esc 34 = "\\\""
+    esc 92 = "\\\\"
+    esc b | b < 32 || b >= 127 = '\\' : octal3 (fromIntegral b)
+          | otherwise = [toEnum (fromIntegral b)]
+    octal3 :: Int -> String
+    octal3 n = [digit (n `div` 64), digit ((n `div` 8) `mod` 8), digit (n `mod` 8)]
+    digit d = toEnum (fromEnum '0' + d)
 
 -- ── Native Expression Code Generation ──────────────────────────────
 
@@ -217,7 +217,9 @@ nExprToC _ (SizedFloat d w)
   | w == 32 = pure $ "(MiVal){.type = MI_FLOAT32, .as.f32 = (float)" ++ cDoubleLit d ++ "}"
   | otherwise = pure $ "mi_float(" ++ cDoubleLit d ++ ")"
 
-nExprToC _ (StringLit s) = pure $ "mi_string(" ++ cStringLit (T.unpack s) ++ ")"
+-- (with its length, since a string may contain NUL bytes)
+nExprToC _ (StringLit s) =
+  pure $ "mi_stringn(" ++ cStringLit (T.unpack s) ++ ", " ++ show (BS.length (TE.encodeUtf8 s)) ++ ")"
 
 nExprToC st (Name n) =
   case Map.lookup n (ncgScope st) of
@@ -658,9 +660,8 @@ nExprToC st (Case scrut alts) = do
              buildTernaryChain altCodes ++ "; })"
 
 nExprToC st (Thunk body) = do
-  -- A thunk wraps its body in a MI_CLOSURE with param="_thunk_".
-  -- When mi_force encounters this, it evaluates the body expression,
-  -- which calls into a native C function that computes the actual value.
+  -- A thunk is an MI_THUNK: a native function (and its captured
+  -- variables) that mi_force calls to compute the value.
   cid <- freshId st
   let fvs = Set.toList (exprFreeVars body)
       isEffGlobal fv = Set.member fv (ncgGlobals st) &&
@@ -680,9 +681,7 @@ nExprToC st (Thunk body) = do
         , "}"
         , ""
         ]
-      pure $ "((MiVal){.type = MI_CLOSURE, .as.closure = {" ++
-             "mi_expr_app(mi_expr_val(mi_native(" ++ fnName ++ ")), mi_expr_int(0)), " ++
-             "\"_thunk_\", NULL}})"
+      pure $ "((MiVal){.type = MI_THUNK, .as.native = {" ++ fnName ++ ", NULL, 0}})"
     else do
       let innerScope = Map.fromList [(fv, "_env->" ++ sanitizeName fv) | fv <- capturedFvs]
           bodyScope = st { ncgScope = Map.union innerScope (ncgScope st) }
@@ -699,15 +698,13 @@ nExprToC st (Thunk body) = do
         , "}"
         , ""
         ]
-      -- Allocate env, populate captures, create MI_CLOSURE thunk
+      -- Allocate env, populate captures, create the MI_THUNK
       let nCaptures = length capturedFvs
       pure $ "({ " ++ envTypeName ++ " *_te = mi_nenv_alloc(sizeof(" ++ envTypeName ++ ")); " ++
              concatMap (\fv ->
                "_te->" ++ sanitizeName fv ++ " = " ++
                maybe (cVarName fv) id (Map.lookup fv (ncgScope st)) ++ "; ") capturedFvs ++
-             "(MiVal){.type = MI_CLOSURE, .as.closure = {" ++
-             "mi_expr_app(mi_expr_val(mi_native_env_n(" ++ fnName ++ ", _te, " ++ show nCaptures ++ ")), mi_expr_int(0)), " ++
-             "\"_thunk_\", NULL}}; })"
+             "(MiVal){.type = MI_THUNK, .as.native = {" ++ fnName ++ ", _te, " ++ show nCaptures ++ "}}; })"
 
 nExprToC st (ListLit es) = nExprToC st (listLitToCons es)
   where
@@ -794,10 +791,20 @@ tagMatchCond scrutVar tagVar =
 patternToC :: NCGState -> String -> Pat -> IO (String, [(String, String)])
 patternToC _ _ PWild = pure ("1", [])
 patternToC _ scrutVar (PVar v) = pure ("1", [(T.unpack v, scrutVar)])
-patternToC _ scrutVar (PLit (IntLit n)) =
-  pure ("(" ++ scrutVar ++ ".type == MI_INT && " ++ scrutVar ++ ".as.i == " ++ show n ++ ")", [])
+-- An integer pattern matches any integer value (plain or sized) equal to it.
+patternToC _ scrutVar (PLit (IntLit n))
+  | n >= -9223372036854775808 && n <= 9223372036854775807 =
+      let lit = cSizedBits n
+      in pure ("((" ++ scrutVar ++ ".type == MI_INT && " ++ scrutVar ++ ".as.i == " ++ lit ++ ") || (" ++
+               scrutVar ++ ".type == MI_SIZED_INT && !" ++ scrutVar ++ ".as.sized.is_big && " ++
+               scrutVar ++ ".as.sized.i == " ++ lit ++ "))", [])
+  | otherwise =
+      pure ("mi_vals_equal(" ++ scrutVar ++ ", mi_sized_big(mi_bn_from_str(\"" ++ show n ++ "\"), 1))", [])
+-- Strings compare by length and bytes (they may contain NUL).
 patternToC _ scrutVar (PLit (StringLit s)) =
-  pure ("(" ++ scrutVar ++ ".type == MI_STRING && strcmp(" ++ scrutVar ++ ".as.str.data, " ++ cStringLit (T.unpack s) ++ ") == 0)", [])
+  let n = BS.length (TE.encodeUtf8 s)
+  in pure ("(" ++ scrutVar ++ ".type == MI_STRING && " ++ scrutVar ++ ".as.str.len == " ++ show n ++
+           " && memcmp(" ++ scrutVar ++ ".as.str.data, " ++ cStringLit (T.unpack s) ++ ", " ++ show n ++ ") == 0)", [])
 patternToC _ scrutVar (PLit _) = pure ("0 /* unsupported literal pattern */", [])
 patternToC st scrutVar (PRec tag fieldPats) = do
   tagVar <- internTag st (T.unpack tag)
@@ -846,22 +853,7 @@ buildTernaryChain ((cond, body) : rest) =
 --
 -- Returns (condition, thenBranch, elseBranch) for direct emission.
 matchTruthiness :: Expr -> [Alt] -> Maybe (Expr, Expr, Expr)
-matchTruthiness (Case innerScrut innerAlts) [Alt (PLit (IntLit 0)) Nothing elseBr, Alt PWild Nothing thenBr]
-  | isTruthinessAlts innerAlts = Just (innerScrut, thenBr, elseBr)
-matchTruthiness _ _ = Nothing
-
--- | Check if alts match the canonical truthiness pattern:
--- [False→0, Nil→0, Nothing→0, 0→0, ""→0, _→1]
-isTruthinessAlts :: [Alt] -> Bool
-isTruthinessAlts
-  [ Alt (PRec "False" [])     Nothing (IntLit 0)
-  , Alt (PRec "Nil" [])       Nothing (IntLit 0)
-  , Alt (PRec "Nothing" [])   Nothing (IntLit 0)
-  , Alt (PLit (IntLit 0))     Nothing (IntLit 0)
-  , Alt (PLit (StringLit "")) Nothing (IntLit 0)
-  , Alt PWild                 Nothing (IntLit 1)
-  ] = True
-isTruthinessAlts _ = False
+matchTruthiness = isIfCase
 
 -- | Emit a truthiness check for a condition expression.
 -- Uses type inference to select the most efficient check:
@@ -924,7 +916,7 @@ nativeBinop op lc rc = case op of
       "mi_binop(" ++ cStringLit (T.unpack op) ++ ", _a, _b); })"
 
 -- | Check if an expression is already in WHNF (no thunk forcing needed).
--- Values produced by these expressions can never be MI_CLOSURE with _thunk_.
+-- Values produced by these expressions can never be thunks (MI_THUNK).
 isNativeWHNF :: Expr -> Bool
 isNativeWHNF (IntLit _) = True
 isNativeWHNF (FloatLit _) = True
@@ -1716,7 +1708,7 @@ nativeBuiltinCExprs = Map.fromList
   [ (T.pack n, v) | (n, v) <- builtinEntries ]
 
 -- | Generate a complete C program using native code generation.
--- Instead of building expression trees for mi_eval, this emits direct
+-- This emits direct
 -- C function calls and local variables.
 nativeCodegen :: Handle -> Set.Set Text -> Expr -> IO ()
 nativeCodegen h hidden expr = do
@@ -1734,7 +1726,6 @@ nativeCodegen h hidden expr = do
       pure $ unlines
         [ "int main(int argc, char **argv) {"
         , "  (void)argc; (void)argv;"
-        , "  MiEnv *_env = mi_env_new(NULL);"  -- keep for builtins that need it
         , "  mi_println_val(" ++ code ++ ");"
         , "  return 0;"
         , "}"
@@ -1754,6 +1745,25 @@ nativeCodegen h hidden expr = do
   mapM_ (hPutStr h) (reverse defs)
   hPutStrLn h ""
   hPutStr h mainCode
+
+-- | C source for the interpreter's FFI library: the runtime (without its
+-- crash handler: the library is loaded into the compiler's process), each
+-- C function as a value (`MiVal *mi_ffi_value_K(void)`, K its position in
+-- the list), and the given bridge code.
+ffiLibrarySource :: String -> [Expr] -> IO String
+ffiLibrarySource bridge cfuns = do
+  st <- newNCGState
+  codes <- mapM (nExprToC st) cfuns
+  incs <- readIORef (ncgIncludes st)
+  tagDecls <- emitTagDecls st
+  defs <- readIORef (ncgTopDefs st)
+  pure $ concat
+    [ "#define MI_NO_CRASH_HANDLER\n", runtimeSource, "\n"
+    , unlines (nub (reverse incs)), unlines tagDecls, "\n"
+    , concat (reverse defs), "\n", bridge, "\n"
+    , concat [ "MiVal *mi_ffi_value_" ++ show k ++ "(void) { return br_box(" ++ c ++ "); }\n"
+             | (k, c) <- zip [0 :: Int ..] codes ]
+    ]
 
 -- | Generate main() for a top-level Namespace (list of bindings)
 nativeNamespaceToC :: NCGState -> Set.Set Text -> [Binding] -> IO String
@@ -1860,7 +1870,6 @@ nativeNamespaceToC st hidden allBindings = do
   emit "\n"
   if hasMainWithArg
     then do
-      emit "  mi_in_eval = 1;\n"
       emit $ "  MiVal _world = mi_build_world(argc, argv);\n"
       emit $ "  MiVal _result = mi_apply(" ++ cVarName "main" ++ ", _world);\n"
       emit "  return (_result.type == MI_INT) ? (int)_result.as.i : 0;\n"

@@ -12,7 +12,7 @@ import qualified Data.Set as Set
 runtimeBuiltins :: [(Text, String)]
 runtimeBuiltins =
   [ ("if",          "mi_builtin_if")
-  , ("truthy",      "mi_builtin_truthy")
+  , ("_truthy",      "mi_builtin_truthy")
   , ("strlen",      "mi_builtin_len")
   , ("len",         "mi_builtin_len")
   , ("charAt",      "mi_builtin_charAt")

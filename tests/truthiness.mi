@@ -1,0 +1,9 @@
+-- Truthiness is the same whether a condition is known at compile time or
+-- only at run time, and agrees with the prelude's truthy and not:
+-- 0, 0.0, "", False, Nil and Nothing are falsy.
+main world =
+  one = len world.argv
+  dyn x = if (one == 1) x x
+  world.io.println ([if Nothing 1 0, if 0.0 1 0, if (Just 0) 1 0, if (UInt' 8 0) 1 0])
+  world.io.println ([if (dyn Nothing) 1 0, if (dyn 0.0) 1 0, if (dyn (Just 0)) 1 0, if (dyn (UInt' 8 0)) 1 0])
+  world.io.println ([truthy (dyn Nothing), truthy (dyn 0.0), not (dyn Nothing), not (dyn 0.0)])

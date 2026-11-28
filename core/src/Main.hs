@@ -29,7 +29,8 @@ import Core.Syntax
 import Core.Parser (parseProgram, parseExpr)
 import Text.Megaparsec (errorBundlePretty)
 import Core.Reduce (reduce, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, substExpr)
-import Core.Codegen (codegen)
+import Core.Eval (runInterpreted)
+import Core.FFIBridge (ffiHooks)
 import Core.Optimize (optimize)
 import Core.NativeCodegen (nativeCodegen)
 import Core.Builtins (runtimeBuiltinNames)
@@ -94,7 +95,6 @@ data RunOpts = RunOpts
 data CompileOpts = CompileOpts
   { compFile    :: FilePath
   , compOut     :: Maybe FilePath
-  , compInterpret :: Bool
   }
 
 data ReduceOpts = ReduceOpts
@@ -134,9 +134,9 @@ globalParser = GlobalOpts
 commandParser :: Parser Command
 commandParser = hsubparser
   (  command "run" (info runParser
-       (progDesc "Compile and run a .mi file (native codegen; use --interpret for interpreter)"))
+       (progDesc "Compile and run a .mi file (use --interpret to evaluate it without compiling)"))
   <> command "compile" (info compileParser
-       (progDesc "Compile a .mi file to C or a binary (native codegen; use --interpret for interpreter)"))
+       (progDesc "Compile a .mi file to C or a binary"))
   <> command "reduce" (info reduceParser
        (progDesc "Show AST (parsed, reduced, or as JSON IR)"))
   <> command "dump" (info dumpParser
@@ -153,7 +153,7 @@ runParser :: Parser Command
 runParser = fmap CmdRun $ RunOpts
   <$> argument str (metavar "FILE" <> help "Milang source file")
   <*> switch (long "keep-c" <> help "Keep generated C file after execution")
-  <*> switch (long "interpret" <> help "Use interpreter-based codegen instead of native")
+  <*> switch (long "interpret" <> help "Evaluate the program in the compiler instead of compiling it")
   <*> many (argument str (metavar "ARGS..." <> help "Arguments passed to the compiled program"))
 
 compileParser :: Parser Command
@@ -161,7 +161,6 @@ compileParser = fmap CmdCompile $ CompileOpts
   <$> argument str (metavar "FILE" <> help "Milang source file")
   <*> optional (strOption (short 'o' <> long "output" <> metavar "FILE"
         <> help "Output file (.c for C source, other for binary; default: <input>.c)"))
-  <*> switch (long "interpret" <> help "Use interpreter-based codegen instead of native")
 
 reduceParser :: Parser Command
 reduceParser = fmap CmdReduce $ ReduceOpts
@@ -225,9 +224,7 @@ main = do
     CmdRun opts
       | runInterpret opts -> cmdRun cc nc opts
       | otherwise         -> cmdRunNative cc nc opts
-    CmdCompile opts
-      | compInterpret opts -> cmdCompile cc nc opts
-      | otherwise          -> cmdCompileNative cc nc opts
+    CmdCompile opts -> cmdCompileNative cc nc opts
     CmdReduce opts  -> cmdReduce cc nc opts
     CmdPin opts     -> cmdPin cc nc opts
     CmdRepl         -> cmdRepl
@@ -1028,90 +1025,23 @@ cmdReduce cc noCache opts = do
     Just f  -> writeFile f (output ++ "\n")
 
 -- | compile: emit C
-cmdCompile :: String -> Bool -> CompileOpts -> IO ()
-cmdCompile cc noCache opts = do
-  let file = compFile opts
-  cwd <- getCurrentDirectory
-  (reduced, li) <- loadAndReduce cc noCache file
-  hidden <- scriptHidden file reduced
-  let stripped = optimize (stripDeepModules 3 reduced)
-      extraFlags = nub ("-lm" : linkFlags li)
-      extraSrcs  = nub (linkSources li)
-      extraIncls = nub (map ("-I" ++) (linkIncludes li))
-      extraCCFlags = nub (linkCCFlags li)
-  case compOut opts of
-    Just "-" -> codegen stdout hidden stripped
-    Just f | not (isCOutput f) -> do
-      -- Binary output: generate C to temp file next to source, compile with gcc
-      let cFile = dropExtension file ++ "_core.c"
-          gccArgs = ["-O2", "-o", f, cFile, "-I" ++ cwd] ++ extraIncls ++ extraSrcs ++ extraCCFlags ++ extraFlags
-      withFile cFile WriteMode $ \h -> do
-        emitCompileComment h cc cFile f extraIncls extraSrcs extraFlags
-        codegen h hidden stripped
-      (gccExit, _, gccErr) <- readProcessWithExitCode cc gccArgs ""
-      case gccExit of
-        ExitSuccess -> removeFile cFile
-        ExitFailure code -> do
-          hPutStrLn stderr $ "error: C compilation failed (" ++ cc ++ " exit " ++ show code ++ ")"
-          unless (null gccErr) $ hPutStrLn stderr gccErr
-          exitFailure
-    outSpec -> do
-      -- C output (default)
-      let f = case outSpec of
-                Just name -> name
-                Nothing   -> dropExtension file ++ ".c"
-          compileCmd = unwords ([cc, "-O2", "-o", dropExtension f, f, "-I" ++ cwd] ++ extraIncls ++ extraSrcs ++ extraCCFlags ++ extraFlags)
-      withFile f WriteMode $ \h -> do
-        hPutStrLn h $ "// Compile: " ++ compileCmd
-        hPutStrLn h ""
-        codegen h hidden stripped
-  where
-    isCOutput f = takeExtension f == ".c"
-    emitCompileComment h cc' cFile binFile incls srcs flags' = do
-      let cmd = unwords ([cc', "-O2", "-o", binFile, cFile] ++ incls ++ srcs ++ flags')
-      hPutStrLn h $ "// Compile: " ++ cmd
-      hPutStrLn h ""
+-- | Compiler arguments for a program's C dependencies.
+linkArgs :: LinkInfo -> [String]
+linkArgs li = nub (map ("-I" ++) (linkIncludes li)) ++ nub (linkSources li)
+              ++ nub (linkCCFlags li) ++ nub ("-lm" : linkFlags li)
 
--- | run: compile to C, invoke gcc, execute
+-- | run --interpret: evaluate the reduced program directly
 cmdRun :: String -> Bool -> RunOpts -> IO ()
 cmdRun cc noCache opts = do
   let file = runFile opts
-  cwd <- getCurrentDirectory
   (reduced, li) <- loadAndReduce cc noCache file
   hidden <- scriptHidden file reduced
   let stripped = optimize (stripDeepModules 3 reduced)
-      cFile = dropExtension file ++ "_core.c"
-      binBase = takeDirectory file </> (takeBaseName file ++ "_core")
-      extraFlags = nub ("-lm" : linkFlags li)
-      extraSrcs  = nub (linkSources li)
-      extraIncls = nub (map ("-I" ++) (linkIncludes li))
-      extraCCFlags = nub (linkCCFlags li)
-      gccArgs = ["-O2", "-o", binBase, cFile, "-I" ++ cwd] ++ extraIncls ++ extraSrcs ++ extraCCFlags ++ extraFlags
-      isWin = any (`isPrefixOf` os) ["mingw", "cygwin", "windows"]
-      exeExt = if isWin then ".exe" else ""
-      candidates = if exeExt /= "" then [binBase ++ exeExt, binBase] else [binBase]
-      findExisting [] = return (head candidates)
-      findExisting (p:ps) = do
-        e <- doesFileExist p
-        if e then return p else findExisting ps
-  withFile cFile WriteMode $ \h -> codegen h hidden stripped
-  (gccExit, _, gccErr) <- readProcessWithExitCode cc gccArgs ""
-  case gccExit of
-    ExitSuccess -> pure ()
-    ExitFailure code -> do
-      hPutStrLn stderr $ "error: C compilation failed (" ++ cc ++ " exit " ++ show code ++ ")"
-      unless (null gccErr) $ hPutStrLn stderr gccErr
-      existsC <- doesFileExist cFile
-      when existsC $ removeFile cFile
-      exitFailure
-  exeToRun <- findExisting candidates
-  runExit <- runProgram exeToRun (runArgs opts)
-  -- cleanup
-  unless (runKeepC opts) $ do
-    existsC2 <- doesFileExist cFile
-    when existsC2 $ removeFile cFile
-  mapM_ (\p -> do ex <- doesFileExist p; when ex $ removeFile p) candidates
-  exitWith runExit
+  -- (headers are found relative to the program, as when compiling it)
+  ffi <- ffiHooks cc (("-I" ++ takeDirectory file) : linkArgs li) stripped
+  hFlush stdout
+  ec <- runInterpreted ffi hidden (file : runArgs opts) stripped
+  exitWith ec
 
 -- | Run a compiled program with the terminal's stdin/stdout/stderr, so it can
 -- read input and its output streams in order.  A death by signal is reported

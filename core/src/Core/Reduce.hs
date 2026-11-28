@@ -2,7 +2,7 @@
 module Core.Reduce
   ( reduce, reduceWithEnv, Env, emptyEnv, builtinEnv
   , Warning(..), warnings
-  , exprFreeVars
+  , exprFreeVars, isIfCase
   , envInsert, envMap, envLookup
   , substExpr
   , nativeBuiltinNames
@@ -17,13 +17,14 @@ import qualified Data.Set as Set
 import Data.Graph (stronglyConnComp, SCC(..))
 import Data.List (isPrefixOf, foldl')
 import Text.Read (readMaybe)
-import Data.Char (isDigit, isUpper, ord, isAsciiLower, isAsciiUpper, toUpper, toLower)
-import qualified Data.ByteString as BS
+import Data.Char (isDigit, isUpper, ord)
 import Data.Text.Encoding (encodeUtf8, decodeUtf8')
-import Data.Bits (xor, (.&.), (.|.))
+import Data.Bits (xor)
 
 
 import Core.Syntax
+import Core.Value (Value(..), FoldStop(..), runFold, wrapSized, listToValue)
+import Core.Prim (Prim(..), lookupPrim, prims, binop, binopNames)
 import Core.Prelude (ffiNamespace)
 
 -- ── Environment ───────────────────────────────────────────────────
@@ -789,15 +790,11 @@ reduceApp d env (Lam p body) arg =
 -- When val is a literal, we clamp at compile time.
 -- When val is a residual, we emit a runtime clamp call.
 reduceApp _ _ (Record "Int'" [b]) val
-  | Just w <- intVal (bindBody b), Just n <- intVal val =
-      let w' = fromInteger w in if w' == 0 then SizedInt n w' True
-      else SizedInt (clampSigned w' n) w' True
+  | Just w <- intVal (bindBody b), Just n <- intVal val = sizedLit (fromInteger w) True n
   | Just w <- intVal (bindBody b) =
       App (App (Name "__sized_int") (IntLit w)) val
 reduceApp _ _ (Record "UInt'" [b]) val
-  | Just w <- intVal (bindBody b), Just n <- intVal val =
-      let w' = fromInteger w in if w' == 0 then SizedInt n w' False
-      else SizedInt (clampUnsigned w' n) w' False
+  | Just w <- intVal (bindBody b), Just n <- intVal val = sizedLit (fromInteger w) False n
   | Just w <- intVal (bindBody b) =
       App (App (Name "__sized_uint") (IntLit w)) val
 reduceApp _ _ (Record "Float'" [b]) val
@@ -811,6 +808,10 @@ reduceApp _ _ (Record tag fields) arg =
       newField = Binding { bindName = fieldName, bindParams = []
                          , bindBody = arg, bindDomain = Value, bindPos = Nothing }
   in Record tag (fields ++ [newField])
+-- A saturated builtin call on known values: computed with Core.Prim, the
+-- interpreter's own definitions.
+reduceApp _ _ f x
+  | (Name n, args) <- collectApp (App f x), Just r <- foldPrim (stripShadowPrefix n) args = r
 -- Builtin: tag extracts the tag name from a record
 reduceApp _ _ (Name "tag") (Record t _) = StringLit t
 -- Builtin: fields returns list of field values
@@ -838,47 +839,6 @@ reduceApp d env (App (App (Name "setField") rec) (StringLit name)) val =
                                     , bindBody = val, bindDomain = Value, bindPos = Nothing }]
       in Record tag bs'
     r -> App (App (App (Name "setField") r) (StringLit name)) val
--- String builtins operate on bytes (UTF-8), exactly like the C runtime.
--- A fold whose result would not be valid UTF-8 (a cut through a multi-byte
--- character) is left to the runtime.
--- Builtin: replace str old new (an empty `old` leaves the string unchanged)
-reduceApp _ _ (App (App (Name "replace") (StringLit s)) (StringLit old)) (StringLit new)
-  | T.null old = StringLit s
-  | otherwise  = StringLit (T.replace old new s)
--- Builtin: slice str start end (indices clamped to [0, len], start <= end)
-reduceApp _ _ e@(App (App (Name "slice") (StringLit s)) (IntLit i)) (IntLit j)
-  | Just r <- bytesLit (BS.take (fromIntegral (end - start)) (BS.drop (fromIntegral start) bs)) = r
-  | otherwise = App e (IntLit j)
-  where bs = encodeUtf8 s
-        n = fromIntegral (BS.length bs) :: Integer
-        end = max 0 (min n j)
-        start = min end (max 0 i)
--- Builtin: indexOf str substr (byte offset, -1 if absent, 0 for "")
-reduceApp _ _ (App (Name "indexOf") (StringLit s)) (StringLit sub) =
-  case BS.breakSubstring (encodeUtf8 sub) (encodeUtf8 s) of
-    (before, rest) | BS.null rest && not (T.null sub) -> IntLit (-1)
-                   | otherwise -> IntLit (fromIntegral (BS.length before))
--- Builtin: charAt str index (one byte, as Maybe)
-reduceApp _ _ e@(App (Name "charAt") (StringLit s)) (IntLit i)
-  | i < 0 || i >= fromIntegral (BS.length bs) = Record "Nothing" []
-  | Just r <- bytesLit (BS.singleton (BS.index bs (fromIntegral i))) = mkJust r
-  | otherwise = App e (IntLit i)
-  where bs = encodeUtf8 s
--- Builtin: split str delim (an empty delimiter splits into bytes)
-reduceApp _ _ e@(App (Name "split") (StringLit s)) (StringLit delim)
-  | not (T.null delim) = listToCons (map StringLit (T.splitOn delim s))
-  | Just parts <- mapM (bytesLit . BS.singleton) (BS.unpack (encodeUtf8 s)) = listToCons parts
-  | otherwise = App e (StringLit delim)
--- Builtin: byteAt str index (byte value as Maybe Int)
-reduceApp _ _ (App (Name "byteAt") (StringLit s)) (IntLit i)
-  | i < 0 || i >= fromIntegral (BS.length bs) = Record "Nothing" []
-  | otherwise = mkJust (IntLit (fromIntegral (BS.index bs (fromIntegral i))))
-  where bs = encodeUtf8 s
--- Builtin: bitAnd/bitOr/bitXor (infinite two's complement; sized operands
--- wrap like arithmetic)
-reduceApp _ _ (App (Name "bitAnd") l) r | Just a <- intVal l, Just b <- intVal r = sizedIntResult (a .&. b) l r
-reduceApp _ _ (App (Name "bitOr") l) r | Just a <- intVal l, Just b <- intVal r = sizedIntResult (a .|. b) l r
-reduceApp _ _ (App (Name "bitXor") l) r | Just a <- intVal l, Just b <- intVal r = sizedIntResult (xor a b) l r
 -- Builtin: join delim list
 reduceApp _ _ (App (Name "join") (StringLit delim)) lst
   | Just strs <- consToStrings lst = StringLit (T.intercalate delim strs)
@@ -887,14 +847,6 @@ reduceApp _ _ (App (Name "join") (StringLit delim)) lst
     consToStrings (Record "Cons" [hd, tl])
       | StringLit s <- bindBody hd = (s :) <$> consToStrings (bindBody tl)
     consToStrings _ = Nothing
--- Builtin: __sized_int w val — runtime signed int clamping
-reduceApp _ _ (App (Name "__sized_int") (IntLit w)) val
-  | Just n <- intVal val = let w' = fromInteger w in if w' == 0 then SizedInt n w' True
-    else SizedInt (clampSigned w' n) w' True
--- Builtin: __sized_uint w val — runtime unsigned int clamping
-reduceApp _ _ (App (Name "__sized_uint") (IntLit w)) val
-  | Just n <- intVal val = let w' = fromInteger w in if w' == 0 then SizedInt n w' False
-    else SizedInt (clampUnsigned w' n) w' False
 -- Builtin: __ffi_apply annotateExpr namespace
 -- Injects the backend-specific ffi object as first arg to the annotate function,
 -- applies it to the namespace, processes descriptors, and returns a modified namespace.
@@ -909,7 +861,7 @@ reduceApp _ _ f x = App f x
 -- reduceApp).  Used by evalBindings to exclude false SCC dependency edges
 -- when a module binding references a name that is also a builtin.
 builtinNames :: Set.Set Text
-builtinNames = Set.fromList
+builtinNames = Set.fromList (map primName prims) <> Set.fromList
   [ "len", "trim", "toUpper", "toLower", "toString", "toInt", "toFloat"
   , "abs", "float", "round", "floor", "ceil"
   , "tag", "fields", "fieldNames", "getField", "setField"
@@ -924,204 +876,119 @@ nativeBuiltinNames = runtimeBuiltinNames
 
 -- Builtins that should fire before env lookup (by original name)
 tryBuiltin1 :: Int -> Env -> Text -> Expr -> Maybe Expr
--- len: bytes of a string, elements of a list, 0/1 for Nothing/Just
--- (matches mi_builtin_len; anything else is left for the runtime to reject)
+-- truthiness of any constructor is known from its tag, whatever its fields
+tryBuiltin1 d env "_truthy" x = case reduceD d env x of
+  Record tag bs -> Just $ IntLit (if tag `elem` ["False", "Nil", "Nothing"] && null bs then 0 else 1)
+  Lam _ _ -> Just (IntLit 1)
+  rx -> foldPrim "_truthy" [rx]
+-- len of a list or Maybe built from unknown elements
 tryBuiltin1 d env "len" x = case reduceD d env x of
-  StringLit s -> Just $ IntLit (fromIntegral (utf8Length s))
-  Record "Nothing" [] -> Just $ IntLit 0
-  Record "Just" [_] -> Just $ IntLit 1
+  Record "Nothing" _ -> Just $ IntLit 0
+  Record "Just" _ -> Just $ IntLit 1
   rx | Just xs <- consToList rx -> Just $ IntLit (fromIntegral (length xs))
-  _ -> Nothing
--- trim/toUpper/toLower: ASCII only, like the C runtime
-tryBuiltin1 d env "trim" x = case reduceD d env x of
-  StringLit s -> Just $ StringLit (T.dropAround (`elem` (" \t\n\r" :: String)) s)
-  _           -> Nothing
-tryBuiltin1 d env "toUpper" x = case reduceD d env x of
-  StringLit s -> Just $ StringLit (T.map (\c -> if isAsciiLower c then toUpper c else c) s)
-  _           -> Nothing
-tryBuiltin1 d env "toLower" x = case reduceD d env x of
-  StringLit s -> Just $ StringLit (T.map (\c -> if isAsciiUpper c then toLower c else c) s)
-  _           -> Nothing
-tryBuiltin1 d env "toString" x = case reduceD d env x of
-  IntLit n      -> Just $ StringLit (T.pack (show n))
-  SizedInt n _ _ -> Just $ StringLit (T.pack (show n))
-  -- Floats are deliberately not folded: their text comes from the C runtime's
-  -- formatter (see mi_fmt_double), and leaving the call to the runtime keeps
-  -- the output identical whether or not an expression was constant.
-  StringLit s   -> Just $ StringLit s
-  Record "Nil" [] -> Just $ StringLit "[]"
-  Record tag [] -> Just $ StringLit tag
-  _             -> Nothing
--- toInt: an optionally signed run of decimal digits (nothing else, no
--- whitespace) parses to Just; a finite float truncates toward zero.
-tryBuiltin1 d env "toInt" x = case reduceD d env x of
-  StringLit s -> Just $ maybe (Record "Nothing" []) (mkJust . IntLit) (parseIntStrict s)
-  IntLit n -> Just $ mkJust (IntLit n)
-  SizedInt n _ _ -> Just $ mkJust (IntLit n)
-  rx | Just f <- floatVal rx ->
-    Just $ if isNaN f || isInfinite f then Record "Nothing" [] else mkJust (IntLit (truncate f))
-  _ -> Nothing
--- toFloat: only plain decimal literals are folded (they parse identically
--- here and with C strtod); anything else is left to the runtime.
-tryBuiltin1 d env "toFloat" x = case reduceD d env x of
-  StringLit s | Just f <- parseFloatPlain s -> Just $ mkJust (FloatLit f)
-  FloatLit f -> Just $ mkJust (FloatLit f)
-  IntLit n | exactDouble n -> Just $ mkJust (FloatLit (fromInteger n))
-  SizedInt n _ _ | exactDouble n -> Just $ mkJust (FloatLit (fromInteger n))
-  _ -> Nothing
+     | otherwise -> foldPrim "len" [rx]
 tryBuiltin1 d env "abs" x = case reduceD d env x of
   IntLit n      -> Just $ IntLit (Prelude.abs n)
   FloatLit f    -> Just $ FloatLit (Prelude.abs f)
-  SizedInt n w s -> Just $ sizedIntResult (Prelude.abs n) (SizedInt n w s) (SizedInt n w s)
+  SizedInt n w s -> Just $ sizedLit w s (Prelude.abs n)
   SizedFloat f w -> Just $ SizedFloat (Prelude.abs f) w
   _             -> Nothing
--- float: integers convert exactly only up to 2^53; larger ones are left to
--- the runtime so the rounding is done in one place.
-tryBuiltin1 d env "float" x = case reduceD d env x of
-  IntLit n       | exactDouble n -> Just $ FloatLit (fromInteger n)
-  SizedInt n _ _ | exactDouble n -> Just $ FloatLit (fromInteger n)
-  FloatLit f     -> Just $ FloatLit f
-  _              -> Nothing
--- error msg: a literal message becomes an Error node, which is reported at
--- compile time if it is certainly evaluated (a top-level constant) and
--- raised at runtime otherwise -- exactly like a constant division by zero.
-tryBuiltin1 d env "error" x = case reduceD d env x of
-  StringLit s -> Just (Error s)
-  _ -> Nothing
--- fromByte n: only ASCII bytes are folded (other single bytes are not valid
--- UTF-8 text, and NUL can't live in a C string literal)
-tryBuiltin1 d env "fromByte" x = case reduceD d env x of
-  rx | Just n <- intVal rx, n >= 1, n <= 127 -> Just (StringLit (T.singleton (toEnum (fromInteger n))))
-     | Just n <- intVal rx, n < 0 || n > 255 ->
-         Just (Error (T.concat ["fromByte: ", T.pack (show n), " is not a byte (0-255)"]))
-  _ -> Nothing
--- round (half away from zero), floor, ceil: Float -> Int, exact
-tryBuiltin1 d env "round" x = floatToIntFold "round" roundHalfAway (reduceD d env x)
-tryBuiltin1 d env "floor" x = floatToIntFold "floor" Prelude.floor (reduceD d env x)
-tryBuiltin1 d env "ceil" x = floatToIntFold "ceil" Prelude.ceiling (reduceD d env x)
-tryBuiltin1 _ _ _ _ = Nothing
-
-mkJust :: Expr -> Expr
-mkJust v = Record "Just" [mkBind "val" v]
-
--- | Length of a string in bytes (the runtime's notion of length).
-utf8Length :: Text -> Int
-utf8Length = BS.length . encodeUtf8
-
--- | A string literal from bytes, if they are valid UTF-8.
-bytesLit :: BS.ByteString -> Maybe Expr
-bytesLit b = either (const Nothing) (Just . StringLit) (decodeUtf8' b)
-
--- | Integers that convert to Double exactly (|n| <= 2^53).
-exactDouble :: Integer -> Bool
-exactDouble n = Prelude.abs n <= 9007199254740992
-
--- | toInt's string grammar: [+-]?[0-9]+
-parseIntStrict :: Text -> Maybe Integer
-parseIntStrict t = case T.uncons t of
-  Just ('-', r) -> negate <$> digits r
-  Just ('+', r) -> digits r
-  _             -> digits t
-  where digits r | not (T.null r) && T.all isDigit r = Just (read (T.unpack r))
-                 | otherwise = Nothing
-
--- | Plain decimal floats: [+-]?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?
-parseFloatPlain :: Text -> Maybe Double
-parseFloatPlain t =
-  let (sign, r0) = case T.uncons t of
-        Just ('-', r) -> (negate, r)
-        Just ('+', r) -> (id, r)
-        _             -> (id, t)
-      (intPart, r1) = T.span isDigit r0
-      (fracOk, r2) = case T.uncons r1 of
-        Just ('.', r) -> let (fd, r') = T.span isDigit r in (not (T.null fd), r')
-        _ -> (True, r1)
-      expOk = case T.uncons r2 of
-        Nothing -> True
-        Just (e, r) | e `elem` ("eE" :: String) ->
-          let r' = maybe r (\(c, rr) -> if c `elem` ("+-" :: String) then rr else r) (T.uncons r)
-          in not (T.null r') && T.all isDigit r'
-        _ -> False
-  in if not (T.null intPart) && fracOk && expOk
-       then sign <$> readMaybe (T.unpack (normalize r0))
-       else Nothing
-  where
-    -- Haskell's reader wants a digit after an exponent sign it accepts as-is
-    normalize = T.replace "e+" "e" . T.replace "E+" "e" . T.replace "E" "e"
-
-roundHalfAway :: Double -> Integer
-roundHalfAway f = let (n, r) = properFraction f :: (Integer, Double)
-                  in if Prelude.abs r >= 0.5 then n + (if f < 0 then -1 else 1) else n
-
--- | Shared fold for round/floor/ceil.  Ints pass through unchanged; NaN and
--- infinities are an error (as at runtime).
-floatToIntFold :: Text -> (Double -> Integer) -> Expr -> Maybe Expr
-floatToIntFold _ _ (IntLit n) = Just (IntLit n)
-floatToIntFold fn conv e
-  | Just f <- floatVal e =
-      if isNaN f || isInfinite f
-        then Just (Error (T.concat [fn, ": cannot convert ", nonFinite f, " to Int"]))
-        else Just (IntLit (conv f))
+tryBuiltin1 d env n x
+  | Just p <- lookupPrim n, primArity p == 1 = foldPrim n [reduceD d env x]
   | otherwise = Nothing
-  where nonFinite f | isNaN f = "nan" | f > 0 = "inf" | otherwise = "-inf"
+
+-- | Recognise `if` after the prelude's `truthy` is inlined:
+--   (truthy c) -> 0 = else; _ = then
+-- with truthy's cases [False, Nil, Nothing -> 0; v -> _truthy v], possibly
+-- inside a block binding the condition.  Returns (condition, then, else);
+-- backends compile it as one truthiness test (mi_truthy / Prim.truthy).
+isIfCase :: Expr -> [Alt] -> Maybe (Expr, Expr, Expr)
+isIfCase scrut [Alt (PLit (IntLit 0)) Nothing elseBr, Alt PWild Nothing thenBr] = case scrut of
+  Case c alts | truthyAlts alts -> Just (c, thenBr, elseBr)
+  With (Case c alts) bs | truthyAlts alts -> Just (With c bs, thenBr, elseBr)
+  _ -> Nothing
+  where
+    truthyAlts [ Alt (PRec "False" []) Nothing (IntLit 0)
+               , Alt (PRec "Nil" []) Nothing (IntLit 0)
+               , Alt (PRec "Nothing" []) Nothing (IntLit 0)
+               , Alt p Nothing (App t arg) ] = isTruthyFn t && boundBy p arg
+    truthyAlts _ = False
+    isTruthyFn (Builtin "_truthy") = True
+    isTruthyFn (Name n) = stripShadowPrefix n == "_truthy"
+    isTruthyFn _ = False
+    boundBy (PVar v) (Name a) = v == a
+    boundBy _ _ = False
+isIfCase _ _ = Nothing
+
+-- | Constant-fold a saturated builtin call whose arguments are known values,
+-- using Core.Prim (the interpreter's definitions, which match the C
+-- runtime).  A result that can't be
+-- written as a literal (e.g. a string that isn't valid UTF-8) is left for
+-- the runtime.  "if" and "toString" are prelude functions, not folded here.
+foldPrim :: Text -> [Expr] -> Maybe Expr
+foldPrim n args
+  | n `elem` ["if", "toString"] = Nothing
+  | Just p <- lookupPrim n, primArity p == length args, Just vs <- mapM exprToValue args =
+      case runFold (primRun p vs) of
+        Right v -> valueToExpr v
+        -- Builtins are recognised by name, and a program may define its own
+        -- function with a builtin's name (e.g. a module's `trim` on lists);
+        -- so a failing call is left alone (if it really is the builtin, the
+        -- runtime raises the same error).  `error` itself is the exception:
+        -- it becomes an Error node, reported at compile time when certain.
+        Left (FoldErr m) | n == "error" -> Just (Error m)
+        Left _ -> Nothing
+  | otherwise = Nothing
+
+-- | A known value, if the expression is one.
+exprToValue :: Expr -> Maybe Value
+exprToValue e = case e of
+  IntLit n -> Just (VInt n)
+  SizedInt n w s -> Just (if w == 0 then VInt n else wrapSized (fromIntegral w) s n)
+  FloatLit d -> Just (VFloat d)
+  SizedFloat d w -> Just (if w == 32 then VFloat32 (realToFrac d) else VFloat d)
+  StringLit t -> Just (VStr (encodeUtf8 t))
+  Record tag bs
+    | all (\b -> null (bindParams b) && bindDomain b `elem` [Value, Lazy]) bs ->
+        VRec tag <$> mapM (\b -> (,) (bindName b) <$> exprToValue (bindBody b)) bs
+  ListLit es -> listToValue <$> mapM exprToValue es
+  _ -> Nothing
+
+-- | A value as a literal expression, if it can be written as one.
+valueToExpr :: Value -> Maybe Expr
+valueToExpr v = case v of
+  VInt n -> Just (IntLit n)
+  VSized w s n -> Just (SizedInt n (fromIntegral w) s)
+  VFloat d -> Just (FloatLit d)
+  VFloat32 f -> Just (SizedFloat (realToFrac f) 32)
+  VStr b -> either (const Nothing) (Just . StringLit) (decodeUtf8' b)
+  VRec tag fs -> Record tag <$> mapM (\(n, fv) -> mkBind n <$> valueToExpr fv) fs
+  _ -> Nothing
+
+-- | A sized integer literal, wrapped exactly as the runtime wraps it.
+sizedLit :: Integer -> Bool -> Integer -> Expr
+sizedLit 0 s n = SizedInt n 0 s
+sizedLit w s n = case wrapSized (fromInteger w) s n of
+  VSized _ _ v -> SizedInt v w s
+  _ -> SizedInt n w s
 
 -- ── Binary operator reduction ─────────────────────────────────────
 
 reduceBinOp :: Text -> Expr -> Expr -> Expr
--- Int × Int (handles both IntLit and SizedInt)
-reduceBinOp "+"  l r | Just a <- intVal l, Just b <- intVal r = sizedIntResult (a + b) l r
-reduceBinOp "-"  l r | Just a <- intVal l, Just b <- intVal r = sizedIntResult (a - b) l r
-reduceBinOp "*"  l r | Just a <- intVal l, Just b <- intVal r = sizedIntResult (a * b) l r
--- Integer division truncates toward zero (C semantics), matching the runtime.
-reduceBinOp "/"  l r | Just a <- intVal l, Just b <- intVal r, b /= 0 = sizedIntResult (quot a b) l r
-reduceBinOp "%"  l r | Just a <- intVal l, Just b <- intVal r, b /= 0 = sizedIntResult (rem a b) l r
-reduceBinOp "**" l r | Just a <- intVal l, Just b <- intVal r, b >= 0  = sizedIntResult (a ^ b) l r
--- Float × Float (handles both FloatLit and SizedFloat)
-reduceBinOp "+"  l r | Just a <- floatVal l, Just b <- floatVal r = sizedFloatResult (a + b) l r
-reduceBinOp "-"  l r | Just a <- floatVal l, Just b <- floatVal r = sizedFloatResult (a - b) l r
-reduceBinOp "*"  l r | Just a <- floatVal l, Just b <- floatVal r = sizedFloatResult (a * b) l r
--- (IEEE semantics: dividing by 0.0 gives an infinity or NaN, as at runtime)
-reduceBinOp "/"  l r | Just a <- floatVal l, Just b <- floatVal r = sizedFloatResult (a / b) l r
--- String concat
-reduceBinOp "+" (StringLit a) (StringLit b) = StringLit (a <> b)
--- Int comparisons
-reduceBinOp "==" l r | Just a <- intVal l, Just b <- intVal r = IntLit (if a == b then 1 else 0)
-reduceBinOp "/=" l r | Just a <- intVal l, Just b <- intVal r = IntLit (if a /= b then 1 else 0)
-reduceBinOp "<"  l r | Just a <- intVal l, Just b <- intVal r = IntLit (if a < b then 1 else 0)
-reduceBinOp ">"  l r | Just a <- intVal l, Just b <- intVal r = IntLit (if a > b then 1 else 0)
-reduceBinOp "<=" l r | Just a <- intVal l, Just b <- intVal r = IntLit (if a <= b then 1 else 0)
-reduceBinOp ">=" l r | Just a <- intVal l, Just b <- intVal r = IntLit (if a >= b then 1 else 0)
--- Float comparisons
-reduceBinOp "==" l r | Just a <- floatVal l, Just b <- floatVal r = IntLit (if a == b then 1 else 0)
-reduceBinOp "/=" l r | Just a <- floatVal l, Just b <- floatVal r = IntLit (if a /= b then 1 else 0)
-reduceBinOp "<"  l r | Just a <- floatVal l, Just b <- floatVal r = IntLit (if a < b then 1 else 0)
-reduceBinOp ">"  l r | Just a <- floatVal l, Just b <- floatVal r = IntLit (if a > b then 1 else 0)
-reduceBinOp "<=" l r | Just a <- floatVal l, Just b <- floatVal r = IntLit (if a <= b then 1 else 0)
-reduceBinOp ">=" l r | Just a <- floatVal l, Just b <- floatVal r = IntLit (if a >= b then 1 else 0)
--- String comparison
-reduceBinOp "==" (StringLit a) (StringLit b) = IntLit (if a == b then 1 else 0)
-reduceBinOp "/=" (StringLit a) (StringLit b) = IntLit (if a /= b then 1 else 0)
-reduceBinOp "<"  (StringLit a) (StringLit b) = IntLit (if a < b then 1 else 0)
-reduceBinOp ">"  (StringLit a) (StringLit b) = IntLit (if a > b then 1 else 0)
-reduceBinOp "<=" (StringLit a) (StringLit b) = IntLit (if a <= b then 1 else 0)
-reduceBinOp ">=" (StringLit a) (StringLit b) = IntLit (if a >= b then 1 else 0)
--- Cons
+-- Cons builds a list cell from any expressions
 reduceBinOp ":" hd tl = Record "Cons" [mkBind "head" hd, mkBind "tail" tl]
--- Division by zero
-reduceBinOp "/" l r | Just _ <- intVal l, Just 0 <- intVal r = Error "division by zero"
-reduceBinOp "%" l r | Just _ <- intVal l, Just 0 <- intVal r = Error "division by zero"
-reduceBinOp "**" l r | Just _ <- intVal l, Just b <- intVal r, b < 0 = Error "negative exponent in integer **"
--- Type mismatches: string with arithmetic operators
-reduceBinOp op (StringLit _) r | isArith op, Just _ <- intVal r   = Error (T.concat ["cannot ", opVerb op, " string"])
-reduceBinOp op (StringLit _) r | isArith op, Just _ <- floatVal r = Error (T.concat ["cannot ", opVerb op, " string"])
-reduceBinOp op l (StringLit _) | isArith op, Just _ <- intVal l   = Error (T.concat ["cannot ", opVerb op, " string"])
-reduceBinOp op l (StringLit _) | isArith op, Just _ <- floatVal l = Error (T.concat ["cannot ", opVerb op, " string"])
--- Type mismatches: arithmetic/ordering on records, lists or functions
+-- Known operands: computed with Core.Prim (as the interpreter does)
+reduceBinOp op l r
+  | op `elem` binopNames, Just a <- exprToValue l, Just b <- exprToValue r =
+      case runFold (binop op a b) of
+        Right v | Just e <- valueToExpr v -> e
+        Left (FoldErr m) -> Error m
+        _ -> BinOp op l r
+-- Arithmetic or ordering on functions is a type error
 reduceBinOp op l r
   | isArith op || op `elem` ["<", ">", "<=", ">="]
   , Just ln <- valueKind l, Just rn <- valueKind r
-  , ln `notElem` ["Int", "Float"] || rn `notElem` ["Int", "Float"]
-  , not (ln == "String" && rn == "String")
+  , ln == "function" || rn == "function"
   = Error (T.concat ["type error: cannot apply operator ", op, " to ", ln, " and ", rn])
 -- Residual
 reduceBinOp op l r = BinOp op l r
@@ -1139,15 +1006,6 @@ valueKind _ = Nothing
 isArith :: Text -> Bool
 isArith op = op `elem` ["+", "-", "*", "/", "%", "**"]
 
-opVerb :: Text -> Text
-opVerb "+" = "add"
-opVerb "-" = "subtract from"
-opVerb "*" = "multiply"
-opVerb "/" = "divide"
-opVerb "%" = "modulo"
-opVerb "**" = "exponentiate"
-opVerb _ = "operate on"
-
 -- | Extract integer value from IntLit or SizedInt
 intVal :: Expr -> Maybe Integer
 intVal (IntLit n)       = Just n
@@ -1159,35 +1017,6 @@ floatVal :: Expr -> Maybe Double
 floatVal (FloatLit d)    = Just d
 floatVal (SizedFloat d _) = Just d
 floatVal _               = Nothing
-
--- | Produce a sized int result preserving width/signedness
-sizedIntResult :: Integer -> Expr -> Expr -> Expr
-sizedIntResult v (SizedInt _ w1 s1) (SizedInt _ w2 s2) =
-  let w = max w1 w2; s = s1 || s2
-  in if w == 0 then SizedInt v w s
-     else SizedInt (if s then clampSigned w v else clampUnsigned w v) w s
-sizedIntResult v (SizedInt _ w s) _ =
-  if w == 0 then SizedInt v w s
-  else SizedInt (if s then clampSigned w v else clampUnsigned w v) w s
-sizedIntResult v _ (SizedInt _ w s) =
-  if w == 0 then SizedInt v w s
-  else SizedInt (if s then clampSigned w v else clampUnsigned w v) w s
-sizedIntResult v _ _ = IntLit v
-
--- | Produce a sized float result preserving width
-sizedFloatResult :: Double -> Expr -> Expr -> Expr
-sizedFloatResult v (SizedFloat _ w1) (SizedFloat _ w2) = SizedFloat v (max w1 w2)
-sizedFloatResult v (SizedFloat _ w) _ = SizedFloat v w
-sizedFloatResult v _ (SizedFloat _ w) = SizedFloat v w
-sizedFloatResult v _ _ = FloatLit v
-
--- | Clamp to signed range
-clampSigned :: Integer -> Integer -> Integer
-clampSigned w v = let half = 2 ^ (w - 1) in ((v + half) `mod` (2 * half)) - half
-
--- | Clamp to unsigned range
-clampUnsigned :: Integer -> Integer -> Integer
-clampUnsigned w v = v `mod` (2 ^ w)
 
 -- ── Field access ──────────────────────────────────────────────────
 
