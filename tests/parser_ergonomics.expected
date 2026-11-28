@@ -1,11 +1,11 @@
 side effect 1
 side effect 2
-Maybe = _module_ {Just = <closure>, None = None {}}
+Maybe = _module_ {Just = <closure>, None = None}
 classify = <closure>
 r1 = zero
 r2 = one
 r3 = other
-None = None {}
+None = None
 describe = <closure>
 r4 = has 5
 r5 = nothing

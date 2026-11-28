@@ -1,0 +1,5 @@
+-- `error` in a top-level constant is reported at compile time, like any
+-- other error the compiler can prove will happen.
+limit = 10
+ok = if (limit > 5) limit (error "limit too small")
+bad = if (limit > 50) limit (error "limit must exceed 50")

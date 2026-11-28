@@ -1,5 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TemplateHaskell #-}
 module Main where
 
 import System.Exit (exitFailure, exitWith, ExitCode(..))
@@ -14,10 +15,12 @@ import qualified Data.ByteString.Lazy.Char8 as BSL
 import qualified Data.Text as T
 import Data.Char (isDigit)
 import qualified Data.Text.IO as TIO
+import qualified Data.Text.Encoding as TE
+import Data.FileEmbed (embedDir)
 import qualified Data.Set as Set
 import qualified Data.Map.Strict as Map
 import Data.IORef
-import Data.List (nub, isPrefixOf, isInfixOf, sort, sortOn)
+import Data.List (nub, isPrefixOf, isInfixOf, sort, sortOn, intercalate)
 import Control.Exception (catch, IOException)
 import Data.Aeson.Encode.Pretty (encodePretty)
 import Options.Applicative
@@ -555,6 +558,16 @@ resolveLocalImport _ctx _dir pathStr _expectedHash _standardImport _funFilter
   | pathStr == "prelude" = pure specialPrelude
   | pathStr == "build"   = pure (bindBody buildBinding)
   | pathStr == "ast"     = pure specialAst
+resolveLocalImport ctx _dir pathStr _expectedHash _standardImport _funFilter
+  | Just src <- lookup pathStr stdModules = do
+      let key = "<" ++ pathStr ++ ">"
+      cached <- readIORef (rcCache ctx)
+      case Map.lookup key cached of
+        Just e  -> pure e
+        Nothing -> loadModuleSource ctx key src
+  | "std/" `isPrefixOf` pathStr =
+      pure $ Error (T.pack ("unknown standard module: " ++ pathStr ++ " (available: "
+                            ++ intercalate ", " (map fst stdModules) ++ ")"))
 resolveLocalImport ctx dir pathStr _expectedHash standardImport funFilter = do
   let rawPath = dir </> pathStr
   -- Canonicalize to resolve symlinks, ../, etc. for consistent cache keys
@@ -598,48 +611,59 @@ resolveLocalImport ctx dir pathStr _expectedHash standardImport funFilter = do
                   then pure $ Error ("import not found: " <> T.pack pathStr)
                   else do
                     src <- TIO.readFile relPath
-                    case parseProgram relPath src of
-                      Left err -> pure $ Error (T.pack (errorBundlePretty err))
-                      Right ast -> do
-                        modifyIORef (rcInProgress ctx) (Set.insert relPath)
-                        resolved <- resolveExpr ctx (takeDirectory relPath) ast
-                        -- Pre-reduce module with its own prelude, then strip
-                        -- prelude bindings. This gives modules automatic access
-                        -- to prelude functions without leaking them into exports.
-                        -- Keep prelude bindings that are still referenced by module
-                        -- bodies (residual references), otherwise they'd resolve
-                        -- to the importer's scope and could be shadowed.
-                        let moduleNames = case resolved of
-                              Namespace bs -> Set.fromList [bindName b | b <- bs]
-                              _ -> Set.empty
-                            withPrelude = injectPrelude True resolved
-                            (reduced, _) = reduce builtinEnv withPrelude
-                            stripped = case reduced of
-                              Namespace bs ->
-                                let modBs = [b | b <- bs, bindName b `Set.member` moduleNames]
-                                    modFVs = Set.unions [exprFreeVars (bindBody b) | b <- modBs]
-                                    allNames = Set.fromList [bindName b | b <- bs]
-                                    neededPrelude = Set.intersection modFVs
-                                      (Set.difference allNames moduleNames)
-                                    -- References to prelude aliases of runtime
-                                    -- builtins are replaced by the builtin itself
-                                    -- rather than exported as module fields.
-                                    builtinAliases = [ (bindName b, bindBody b) | b <- bs
-                                                     , bindName b `Set.member` neededPrelude
-                                                     , isBuiltinNode (bindBody b) ]
-                                    aliasNames = Set.fromList (map fst builtinAliases)
-                                    inlineAliases e = foldr (\(n, v) acc -> substExpr n v acc) e builtinAliases
-                                    modBs' = [b { bindBody = inlineAliases (bindBody b) } | b <- modBs]
-                                    preBs = [b | b <- bs
-                                            , bindName b `Set.member` neededPrelude
-                                            , not (bindName b `Set.member` aliasNames)]
-                                    isBuiltinNode (Builtin _) = True
-                                    isBuiltinNode _ = False
-                                in Namespace (preBs ++ modBs')
-                              _ -> reduced
-                        modifyIORef (rcCache ctx) (Map.insert relPath stripped)
-                        modifyIORef (rcInProgress ctx) (Set.delete relPath)
-                        pure stripped
+                    loadModuleSource ctx relPath src
+
+-- | Bundled standard modules (core/std/NAME.mi), imported as "std/NAME".
+stdModules :: [(String, T.Text)]
+stdModules = [ ("std/" ++ dropExtension f, TE.decodeUtf8 bs)
+             | (f, bs) <- $(embedDir "std"), takeExtension f == ".mi" ]
+
+-- | Parse, resolve, pre-reduce (with the module's own prelude) and cache a
+-- module's source.  Used for files and for the bundled std/ modules.
+loadModuleSource :: ResCtx -> FilePath -> T.Text -> IO Expr
+loadModuleSource ctx relPath src =
+  case parseProgram relPath src of
+    Left err -> pure $ Error (T.pack (errorBundlePretty err))
+    Right ast -> do
+      modifyIORef (rcInProgress ctx) (Set.insert relPath)
+      resolved <- resolveExpr ctx (takeDirectory relPath) ast
+      -- Pre-reduce module with its own prelude, then strip
+      -- prelude bindings. This gives modules automatic access
+      -- to prelude functions without leaking them into exports.
+      -- Keep prelude bindings that are still referenced by module
+      -- bodies (residual references), otherwise they'd resolve
+      -- to the importer's scope and could be shadowed.
+      let moduleNames = case resolved of
+            Namespace bs -> Set.fromList [bindName b | b <- bs]
+            _ -> Set.empty
+          withPrelude = injectPrelude True resolved
+          (reduced, _) = reduce builtinEnv withPrelude
+          stripped = case reduced of
+            Namespace bs ->
+              let modBs = [b | b <- bs, bindName b `Set.member` moduleNames]
+                  modFVs = Set.unions [exprFreeVars (bindBody b) | b <- modBs]
+                  allNames = Set.fromList [bindName b | b <- bs]
+                  neededPrelude = Set.intersection modFVs
+                    (Set.difference allNames moduleNames)
+                  -- References to prelude aliases of runtime
+                  -- builtins are replaced by the builtin itself
+                  -- rather than exported as module fields.
+                  builtinAliases = [ (bindName b, bindBody b) | b <- bs
+                                   , bindName b `Set.member` neededPrelude
+                                   , isBuiltinNode (bindBody b) ]
+                  aliasNames = Set.fromList (map fst builtinAliases)
+                  inlineAliases e = foldr (\(n, v) acc -> substExpr n v acc) e builtinAliases
+                  modBs' = [b { bindBody = inlineAliases (bindBody b) } | b <- modBs]
+                  preBs = [b | b <- bs
+                          , bindName b `Set.member` neededPrelude
+                          , not (bindName b `Set.member` aliasNames)]
+                  isBuiltinNode (Builtin _) = True
+                  isBuiltinNode _ = False
+              in Namespace (preBs ++ modBs')
+            _ -> reduced
+      modifyIORef (rcCache ctx) (Map.insert relPath stripped)
+      modifyIORef (rcInProgress ctx) (Set.delete relPath)
+      pure stripped
 
 -- | Resolve a URL import with Merkle hash computation
 resolveURLImport :: ResCtx -> String -> Maybe String -> Bool -> IO Expr
@@ -876,11 +900,22 @@ preludeNames = Set.fromList names
 -- Names the program itself defines at top level are always shown.
 scriptHidden :: FilePath -> Expr -> IO (Set.Set T.Text)
 scriptHidden file expr = do
-  userNames <- topLevelNames <$> loadAndParse file
-  pure (Set.unions [preludeNames, runtimeBuiltinNames, internal] `Set.difference` userNames)
+  parsed <- loadAndParse file
+  let userBs = case parsed of { Namespace bs -> bs; _ -> [] }
+      -- `{a; b} = import "..."` binds a hidden _destruct_N record plus the
+      -- names it picks out; those are library functions, not results.
+      importTmps = Set.fromList [ bindName b | b <- userBs
+                                , "_destruct_" `T.isPrefixOf` bindName b, isImport (bindBody b) ]
+      imported = Set.fromList [ bindName b | b <- userBs
+                              , FieldAccess (Name t) _ <- [bindBody b], Set.member t importTmps ]
+      userNames = Set.fromList (map bindName userBs) `Set.difference` (imported <> importTmps)
+  pure (Set.unions [preludeNames, runtimeBuiltinNames, internal, importTmps, imported]
+          `Set.difference` userNames)
   where
-    topLevelNames (Namespace bs) = Set.fromList (map bindName bs)
-    topLevelNames _ = Set.empty
+    isImport (Import _) = True
+    isImport (App (Name "import'") _) = True
+    isImport (App (App (Name "import'") _) _) = True
+    isImport _ = False
     internal = case expr of
       Namespace bs -> Set.fromList [ bindName b | b <- bs, isInternal b ]
       _ -> Set.empty

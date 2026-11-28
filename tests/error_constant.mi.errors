@@ -1,0 +1,2 @@
+# compile-time error from the error builtin
+bad: limit must exceed 50

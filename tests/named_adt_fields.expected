@@ -1,7 +1,7 @@
-Shape = _module_ {Circle = <closure>, Rect = <closure>, Point = Point {}}
+Shape = _module_ {Circle = <closure>, Rect = <closure>, Point = Point}
 Circle = <closure>
 Rect = <closure>
-Point = Point {}
+Point = Point
 c1 = Circle {r = 5}
 r1 = 5
 r2 = 5
@@ -12,15 +12,15 @@ r5 = 3
 r6 = 4
 c2 = Circle {r = 10}
 r7 = 10
-p = Point {}
+p = Point
 area = <closure>
 r8 = 25
 r9 = 12
 r10 = 0
 r11 = 100
-Option = _module_ {Some = <closure>, None = None {}}
+Option = _module_ {Some = <closure>, None = None}
 Some = <closure>
-None = None {}
+None = None
 x = Some {val = 42}
 r12 = 42
 r13 = 42

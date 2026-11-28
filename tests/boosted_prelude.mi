@@ -1,4 +1,7 @@
 -- Test boosted prelude functions
+{flatMap; foldRight; groupBy; nub; sort} = import "std/list"
+{endsWith; startsWith; unwords; words} = import "std/string"
+{fst; on; snd; uncurry} = import "std/function"
 
 -- flatMap: map then flatten
 r1 = flatMap (\x -> [x, x * 10]) [1, 2, 3]

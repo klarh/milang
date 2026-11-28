@@ -1,0 +1,18 @@
+-- std/monad: do-notation-style blocks built with quote/splice.
+--   {monad; maybe} = import "std/monad"
+--
+-- `monad {bind; return}` returns a block processor: each statement's value
+-- is bound with `bind`; named statements bind their result to that name.
+
+_monad_then field rest = App {fn = App {fn = Var {name = "_m_bind"}; arg = field.val}; arg = Lam {param = "_"; body = rest}}
+_monad_bind field rest = App {fn = App {fn = Var {name = "_m_bind"}; arg = field.val}; arg = Lam {param = field.name; body = rest}}
+_monad_is_stmt name = slice name 0 6 == "_stmt_"
+_monad_go fields = fields -> Nil = Var {name = "_m_ret"}; Cons field (Nil) = App {fn = Var {name = "_m_ret"}; arg = field.val}; Cons field rest = if (_monad_is_stmt field.name) (_monad_then field (_monad_go rest)) (_monad_bind field (_monad_go rest))
+
+monad defn #block = $(_monad_go block.fields)
+  _m_bind = defn.bind
+  _m_ret = defn.return
+
+-- Maybe monad: short-circuits on Nothing
+_maybe_bind val f = val -> Nothing = Nothing; Just {_0 = x} = f x
+maybe = monad ({bind = _maybe_bind; return = \v -> Just v})

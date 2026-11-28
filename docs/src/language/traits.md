@@ -19,7 +19,7 @@ greet world = world.io.println "hello"
 
 | Effect | Capabilities covered |
 |--------|---------------------|
-| `console` | `println`, `print`, `readLine` |
+| `console` | `println`, `print`, `eprintln`, `eprint`, `readLine` |
 | `fs.read` | `readFile`, `exists` |
 | `fs.write` | `writeFile`, `appendFile`, `remove` |
 | `exec` | `process.exec` |

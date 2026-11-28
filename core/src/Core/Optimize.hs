@@ -58,9 +58,9 @@ fuseFoldMap
 
 fuseFoldMap
   -- fold f acc (range start end) → _foldRange f acc start end
-  -- After reduction, range is expanded to range_helper start end Nil
+  -- After reduction, range is expanded to _range_acc start end Nil
   (App (App (App (Name "fold") f) acc)
-       (App (App (App (Name "range_helper") start) end) (Record "Nil" [])))
+       (App (App (App (Name "_range_acc") start) end) (Record "Nil" [])))
   = App (App (App (App (Name "_foldRange") f) acc) start) end
 
 fuseFoldMap

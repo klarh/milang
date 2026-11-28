@@ -1,5 +1,5 @@
 sum = 23
 p = Point {x = 3, y = 4}
 q = Point {x = 10, y = 20}
-anon =  {a = 1, b = 2}
+anon = {a = 1, b = 2}
 anonSum = 26

@@ -1,2 +1,10 @@
 -- Test world.getEnv and world.process.exec
-main world = done {home = world.getEnv "HOME"; _p = world.io.println home.value; result = world.process.exec "echo" ["hello from exec"]; _q = world.io.println result.value; done = 0}
+main world =
+  -- getEnv: Just the value, Nothing when unset
+  home = world.getEnv "HOME"
+  world.io.println (len (default "" home) > 0)
+  world.io.println (world.getEnv "MILANG_SURELY_UNSET_VARIABLE")
+  -- exec: Ok output / Err message; arguments are passed literally
+  world.io.println (world.process.exec "echo" ["hello from exec"])
+  world.io.println (world.process.exec "echo" ["it's; $HOME `x` *"])
+  world.io.println (world.process.exec "false" [])

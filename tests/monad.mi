@@ -1,5 +1,6 @@
 -- Monad system test: => operator, prelude monad, Maybe monad
 -- Tests that monad/maybe from prelude work for short-circuiting
+{maybe; monad} = import "std/monad"
 
 -- Value collector using #block
 collect #block = go_collect block.fields

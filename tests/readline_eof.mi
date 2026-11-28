@@ -1,0 +1,8 @@
+-- readLine gives Just a line, or Nothing at end of input (the test runner
+-- provides empty stdin)
+describe line = line -> Nothing = "end of input"; Just s = "read: " + s
+
+main world =
+  line = world.io.readLine ""
+  world.io.println (describe line)
+  world.io.println (toString line)

@@ -1,4 +1,5 @@
 -- Test higher-order prelude functions: curry, uncurry, on, fst, snd, flip, const, id
+{curry; fst; on; snd; uncurry} = import "std/function"
 
 add_pair p = p.fst + p.snd
 curried_add = curry add_pair

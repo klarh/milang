@@ -1,0 +1,9 @@
+-- Lazy list tails (`Cons x ~rest`) must be forced when pattern matched, in
+-- the native backend as well as the interpreter.
+nat n = Cons n ~(nat (n + 1))
+
+main world =
+  k = len world.argv
+  world.io.println (take 3 (nat k))
+  world.io.println (take 4 (drop 10 (nat k)))
+  world.io.println (head (nat (k * 100)))

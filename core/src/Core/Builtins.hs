@@ -37,6 +37,12 @@ runtimeBuiltins =
   , ("getField",    "mi_builtin_getField")
   , ("setField",    "mi_builtin_setField")
   , ("gc_manage",   "mi_builtin_gc_manage")
+  , ("error",       "mi_builtin_error")
+  , ("byteAt",      "mi_builtin_byteAt")
+  , ("fromByte",    "mi_builtin_fromByte")
+  , ("bitAnd",      "mi_builtin_bitAnd")
+  , ("bitOr",       "mi_builtin_bitOr")
+  , ("bitXor",      "mi_builtin_bitXor")
   , ("__sized_int", "mi_builtin_sized_int")
   , ("__sized_uint","mi_builtin_sized_uint")
   ]

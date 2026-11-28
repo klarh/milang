@@ -7,6 +7,9 @@
 #include <stdarg.h>
 #include <ctype.h>
 #include <math.h>
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
 
 // ── Safe allocation wrappers (abort on OOM) ──
 static void *mi_safe_malloc(size_t size) {
@@ -1212,46 +1215,27 @@ static int64_t mi_truthy(MiVal v);
 
 // ── Printing ──
 static int mi_is_cons_list(MiVal v);
-static void mi_print_cons_items(MiVal v, int first);
 
-static void mi_print_val(MiVal v) {
+// Printing uses the same formatter as toString (mi_format_val_buf), so a
+// value prints exactly as its string conversion reads.
+static void mi_format_val_buf(MiVal v, char **buf, int *len, int *cap);
+static void mi_fput_val(FILE *f, MiVal v) {
   v = mi_force(v, NULL);
-  switch (v.type) {
-    case MI_INT:    printf("%" PRId64, v.as.i); break;
-    case MI_SIZED_INT: if (v.as.sized.is_big) { int bsz = v.as.sized.big->len*10+16; char *t = (char*)mi_alloc(bsz); mi_bn_tostr(v.as.sized.big, t, bsz); printf("%s", t); } else printf("%" PRId64, v.as.sized.i); break;
-    case MI_FLOAT:  { char _t[64]; mi_fmt_double(_t, sizeof(_t), v.as.f); fputs(_t, stdout); } break;
-    case MI_FLOAT32: { char _t[64]; mi_fmt_double(_t, sizeof(_t), (double)v.as.f32); fputs(_t, stdout); } break;
-    case MI_STRING: printf("%.*s", v.as.str.len, v.as.str.data); break;
-    case MI_RECORD:
-      if (mi_is_cons_list(v)) {
-        printf("["); mi_print_cons_items(v, 1); printf("]");
-      } else {
-        printf("%s {", v.as.rec.tag);
-        for (int i = 0; i < v.as.rec.nfields; i++) {
-          if (i > 0) printf(", ");
-          if (v.as.rec.names) printf("%s = ", v.as.rec.names[i]);
-          mi_print_val(v.as.rec.fields[i]);
-        }
-        printf("}");
-      }
-      break;
-    case MI_CLOSURE: printf("<closure>"); break;
-    case MI_NATIVE:  printf("<closure>"); break;
-    case MI_POINTER: printf("<ptr:%p>", v.as.ptr); break;
-    case MI_MANAGED: printf("<managed:%p>", mi_raw_ptr(v)); break;
-  }
+  if (v.type == MI_STRING) { fwrite(v.as.str.data, 1, v.as.str.len, f); return; }
+  int len = 0, cap = 256; char *buf = mi_safe_malloc(cap); buf[0] = 0;
+  mi_format_val_buf(v, &buf, &len, &cap);
+  fwrite(buf, 1, len, f); free(buf);
 }
+static void mi_print_val(MiVal v) { mi_fput_val(stdout, v); }
 static int mi_is_cons_list(MiVal v) {
-  if (v.type != MI_RECORD) return 0;
-  if (strcmp(v.as.rec.tag, "Nil") == 0 && v.as.rec.nfields == 0) return 1;
-  if (strcmp(v.as.rec.tag, "Cons") == 0 && v.as.rec.nfields == 2) return mi_is_cons_list(v.as.rec.fields[1]);
-  return 0;
-}
-static void mi_print_cons_items(MiVal v, int first) {
-  if (strcmp(v.as.rec.tag, "Nil") == 0) return;
-  if (!first) printf(", ");
-  mi_print_val(v.as.rec.fields[0]);
-  mi_print_cons_items(v.as.rec.fields[1], 0);
+  // Iterative (long lists must not recurse); forces lazy tails, which
+  // printing the list would force anyway.
+  for (;;) {
+    if (v.type != MI_RECORD) return 0;
+    if (strcmp(v.as.rec.tag, "Nil") == 0) return v.as.rec.nfields == 0;
+    if (strcmp(v.as.rec.tag, "Cons") != 0 || v.as.rec.nfields != 2) return 0;
+    v = mi_force(v.as.rec.fields[1], NULL);
+  }
 }
 static void mi_println_val(MiVal v) { mi_print_val(v); printf("\n"); }
 
@@ -1268,6 +1252,10 @@ static MiVal mi_apply(MiVal f, MiVal arg) {
 }
 
 // ── Force thunk ──
+// Weak head normal form for pattern matching: only closures can be thunks,
+// so everything else skips the call.
+static inline MiVal mi_whnf(MiVal v) { return v.type == MI_CLOSURE ? mi_force(v, NULL) : v; }
+
 static MiVal mi_force(MiVal v, MiEnv *env) {
   (void)env;
   // A thunk may evaluate to another thunk (e.g. `~acc` where acc is itself
@@ -1704,6 +1692,9 @@ static int64_t mi_truthy(MiVal v) {
 static MiVal mi_builtin_truthy(MiVal v, void *e) { (void)e; return mi_int(mi_truthy(v)); }
 static MiVal mi_builtin_print(MiVal v, void *e) { (void)e; mi_print_val(v); return mi_int(0); }
 static MiVal mi_builtin_println(MiVal v, void *e) { (void)e; mi_println_val(v); return mi_int(0); }
+// stderr: flush stdout first so interleaved output keeps its order
+static MiVal mi_builtin_eprint(MiVal v, void *e) { (void)e; fflush(stdout); mi_fput_val(stderr, v); return mi_int(0); }
+static MiVal mi_builtin_eprintln(MiVal v, void *e) { (void)e; fflush(stdout); mi_fput_val(stderr, v); fputc('\n', stderr); return mi_int(0); }
 
 // if: 3-arg curried
 struct mi_if_env2 { MiVal cond; MiVal then_val; };
@@ -1954,6 +1945,8 @@ static void mi_format_val_buf(MiVal v, char **buf, int *len, int *cap) {
           cur = mi_force(cur.as.rec.fields[1], NULL); first = 0;
         }
         mi_buf_append(buf,len,cap,"]");
+      } else if (v.as.rec.tag[0] && v.as.rec.nfields == 0) {
+        mi_buf_append(buf,len,cap,v.as.rec.tag);  // e.g. Nothing, True (as the compiler folds it)
       } else {
         if (v.as.rec.tag[0]) { mi_buf_append(buf,len,cap,v.as.rec.tag); mi_buf_append(buf,len,cap," {"); }
         else mi_buf_append(buf,len,cap,"{");
@@ -2066,6 +2059,110 @@ static MiVal mi_float_to_int(MiVal v, const char *fn, double (*conv)(double)) {
 static MiVal mi_builtin_round(MiVal v, void *env) { (void)env; return mi_float_to_int(v, "round", round); }
 static MiVal mi_builtin_floor(MiVal v, void *env) { (void)env; return mi_float_to_int(v, "floor", floor); }
 static MiVal mi_builtin_ceil(MiVal v, void *env) { (void)env; return mi_float_to_int(v, "ceil", ceil); }
+
+// error msg: abort with a message (a non-string message is converted with
+// toString)
+static MiVal mi_builtin_toString(MiVal v, void *env);
+static MiVal mi_builtin_error(MiVal msg, void *env) {
+  (void)env;
+  msg = mi_force(msg, NULL);
+  if (msg.type != MI_STRING) msg = mi_builtin_toString(msg, NULL);
+  mi_error(NULL, msg.as.str.data);
+}
+
+// byteAt s i: the byte at index i as an Int (0-255), as Maybe
+struct mi_byteAt_env { MiVal str; };
+static MiVal mi_builtin_byteAt2(MiVal idx, void *env) {
+  struct mi_byteAt_env *e = (struct mi_byteAt_env *)env;
+  int64_t i = mi_expect_index(idx, "byteAt");
+  if (i < 0 || i >= e->str.as.str.len) return mi_nothing();
+  return mi_just(mi_int((unsigned char)e->str.as.str.data[i]));
+}
+static MiVal mi_builtin_byteAt(MiVal str, void *env) {
+  (void)env; struct mi_byteAt_env *e = mi_alloc(sizeof(struct mi_byteAt_env));
+  e->str = mi_expect_string(str, "byteAt"); return mi_native_env(mi_builtin_byteAt2, e);
+}
+
+// fromByte n: a one-byte string (n must be 0-255)
+static MiVal mi_builtin_fromByte(MiVal n, void *env) {
+  (void)env;
+  n = mi_force(n, NULL);
+  if (n.type != MI_INT && n.type != MI_SIZED_INT)
+    mi_errorf(NULL, "type error: fromByte expects an Int, got %s", mi_type_name(n));
+  int64_t v = mi_expect_index(n, "fromByte");
+  if (v < 0 || v > 255) {
+    char tmp[512]; int len = 0, cap = sizeof(tmp);
+    char *buf = mi_safe_malloc(cap); buf[0] = 0;
+    mi_format_val_buf(n, &buf, &len, &cap);
+    snprintf(tmp, sizeof(tmp), "fromByte: %s is not a byte (0-255)", buf); free(buf);
+    mi_error(NULL, tmp);
+  }
+  char c = (char)(unsigned char)v;
+  return mi_stringn(&c, 1);
+}
+
+// ── Bitwise and / or / xor ──
+// Integers behave as infinite two's complement (like Haskell's Integer);
+// fixed-width operands follow the arithmetic rules (result takes the sized
+// operand's width/signedness and wraps).
+static void mi_bn_to_twos(MiBignum *b, uint32_t *out, int n) {
+  for (int i = 0; i < n; i++) out[i] = i < b->len ? b->digits[i] : 0;
+  if (b->sign) {  // negate: invert, add one
+    uint64_t carry = 1;
+    for (int i = 0; i < n; i++) { uint64_t v = (uint64_t)(uint32_t)~out[i] + carry; out[i] = (uint32_t)v; carry = v >> 32; }
+  }
+}
+static MiBignum *mi_bn_from_twos(const uint32_t *in, int n) {
+  MiBignum *r = mi_bn_alloc(n);
+  int neg = (in[n - 1] >> 31) & 1;
+  uint64_t carry = 1;
+  for (int i = 0; i < n; i++) {
+    if (neg) { uint64_t v = (uint64_t)(uint32_t)~in[i] + carry; r->digits[i] = (uint32_t)v; carry = v >> 32; }
+    else r->digits[i] = in[i];
+  }
+  r->len = n; r->sign = neg; mi_bn_trim(r); return r;
+}
+static uint64_t mi_bitop64(char op, uint64_t a, uint64_t b) {
+  return op == '&' ? (a & b) : op == '|' ? (a | b) : (a ^ b);
+}
+static MiVal mi_bitop(char op, const char *fn, MiVal a, MiVal b) {
+  a = mi_force(a, NULL); b = mi_force(b, NULL);
+  if (!mi_is_int_val(a) || !mi_is_int_val(b))
+    mi_errorf(NULL, "type error: %s expects Ints, got %s and %s", fn, mi_type_name(a), mi_type_name(b));
+  if (a.type == MI_INT && b.type == MI_INT)
+    return mi_int((int64_t)mi_bitop64(op, (uint64_t)a.as.i, (uint64_t)b.as.i));
+  int a_sized = a.type == MI_SIZED_INT, b_sized = b.type == MI_SIZED_INT;
+  int w = 0, s = 1;
+  if (a_sized && b_sized) {
+    w = a.as.sized.width > b.as.sized.width ? a.as.sized.width : b.as.sized.width;
+    s = a.as.sized.is_signed || b.as.sized.is_signed;
+  } else if (a_sized) { w = a.as.sized.width; s = a.as.sized.is_signed; }
+  else { w = b.as.sized.width; s = b.as.sized.is_signed; }
+  int a_big = a_sized && a.as.sized.is_big, b_big = b_sized && b.as.sized.is_big;
+  if (w != 0) {
+    uint64_t ua = a_big ? mi_bn_low64(a.as.sized.big) : (uint64_t)mi_int_val_i64(a);
+    uint64_t ub = b_big ? mi_bn_low64(b.as.sized.big) : (uint64_t)mi_int_val_i64(b);
+    return mi_sized_wrap(mi_bitop64(op, ua, ub), w, s);
+  }
+  if (!a_big && !b_big)
+    return mi_sized_big(mi_bn_from_i64((int64_t)mi_bitop64(op, (uint64_t)mi_int_val_i64(a), (uint64_t)mi_int_val_i64(b))), s);
+  MiBignum *ba = a_big ? a.as.sized.big : mi_bn_from_i64(mi_int_val_i64(a));
+  MiBignum *bb = b_big ? b.as.sized.big : mi_bn_from_i64(mi_int_val_i64(b));
+  int n = (ba->len > bb->len ? ba->len : bb->len) + 1;
+  uint32_t *ta = mi_safe_malloc(n * sizeof(uint32_t)), *tb = mi_safe_malloc(n * sizeof(uint32_t));
+  mi_bn_to_twos(ba, ta, n); mi_bn_to_twos(bb, tb, n);
+  for (int i = 0; i < n; i++) ta[i] = (uint32_t)mi_bitop64(op, ta[i], tb[i]);
+  MiBignum *r = mi_bn_from_twos(ta, n);
+  free(ta); free(tb);
+  return mi_sized_big(r, s);
+}
+#define MI_BITOP_BUILTIN(name, opch) \
+  static MiVal mi_builtin_##name##2(MiVal b, void *env) { return mi_bitop(opch, #name, *(MiVal *)env, b); } \
+  static MiVal mi_builtin_##name(MiVal a, void *env) { \
+    (void)env; MiVal *e = mi_alloc(sizeof(MiVal)); *e = a; return mi_native_env(mi_builtin_##name##2, e); }
+MI_BITOP_BUILTIN(bitAnd, '&')
+MI_BITOP_BUILTIN(bitOr, '|')
+MI_BITOP_BUILTIN(bitXor, '^')
 
 // ── Sized integer runtime builtins ──
 struct mi_sized_env { int width; };
@@ -2194,121 +2291,173 @@ static MiVal mi_err(const char *msg) {
   r.as.rec.fields = mi_alloc(sizeof(MiVal)); r.as.rec.fields[0] = mi_string(msg);
   return r;
 }
-static MiVal mi_none(void) {
-  MiVal r; r.type = MI_RECORD; r.as.rec.tag = "None";
-  r.as.rec.nfields = 0; r.as.rec.names = NULL; r.as.rec.fields = NULL;
-  return r;
-}
 
 static MiVal mi_world_readFile(MiVal path, void *env) {
   (void)env;
-  FILE *f = fopen(path.as.str.data, "r");
+  path = mi_expect_string(path, "fs.read.file");
+  FILE *f = fopen(path.as.str.data, "rb");
   if (!f) {
     char buf[512]; snprintf(buf, sizeof(buf), "Cannot open file: %s", path.as.str.data);
     return mi_err(buf);
   }
-  fseek(f, 0, SEEK_END); long len = ftell(f); fseek(f, 0, SEEK_SET);
-  char *contents = mi_alloc(len + 1);
-  long nread = fread(contents, 1, len, f); contents[nread] = '\0'; fclose(f);
-  return mi_ok(mi_stringn(contents, (int)nread));
+  size_t cap = 65536, total = 0, n;
+  char *contents = mi_safe_malloc(cap);
+  while ((n = fread(contents + total, 1, cap - total, f)) > 0) {
+    total += n;
+    if (total == cap) { cap *= 2; contents = mi_safe_realloc(contents, cap); }
+  }
+  fclose(f);
+  MiVal r = mi_ok(mi_stringn(contents, (int)total));
+  free(contents);
+  return r;
 }
 
 struct mi_wf_env { MiVal path; };
-static MiVal mi_world_writeFile2(MiVal contents, void *env) {
-  struct mi_wf_env *e = (struct mi_wf_env *)env;
-  FILE *f = fopen(e->path.as.str.data, "w");
+static MiVal mi_write_file(MiVal pathv, MiVal contents, const char *mode, const char *fn, const char *what) {
+  contents = mi_expect_string(contents, fn);
+  FILE *f = fopen(pathv.as.str.data, mode);
   if (!f) {
-    char buf[512]; snprintf(buf, sizeof(buf), "Cannot write file: %s", e->path.as.str.data);
+    char buf[512]; snprintf(buf, sizeof(buf), "Cannot %s file: %s", what, pathv.as.str.data);
     return mi_err(buf);
   }
-  fwrite(contents.as.str.data, 1, contents.as.str.len, f); fclose(f);
+  size_t written = fwrite(contents.as.str.data, 1, contents.as.str.len, f);
+  int closed = fclose(f);
+  if (written != (size_t)contents.as.str.len || closed != 0) {
+    char buf[512]; snprintf(buf, sizeof(buf), "Cannot %s file: %s", what, pathv.as.str.data);
+    return mi_err(buf);
+  }
   return mi_ok(mi_int(0));
+}
+static MiVal mi_world_writeFile2(MiVal contents, void *env) {
+  return mi_write_file(((struct mi_wf_env *)env)->path, contents, "wb", "fs.write.file", "write");
 }
 static MiVal mi_world_writeFile(MiVal path, void *env) {
   (void)env; struct mi_wf_env *e = mi_alloc(sizeof(struct mi_wf_env));
-  e->path = path; return mi_native_env(mi_world_writeFile2, e);
+  e->path = mi_expect_string(path, "fs.write.file"); return mi_native_env(mi_world_writeFile2, e);
 }
-
 static MiVal mi_world_appendFile2(MiVal contents, void *env) {
-  struct mi_wf_env *e = (struct mi_wf_env *)env;
-  FILE *f = fopen(e->path.as.str.data, "a");
-  if (!f) {
-    char buf[512]; snprintf(buf, sizeof(buf), "Cannot append file: %s", e->path.as.str.data);
-    return mi_err(buf);
-  }
-  fwrite(contents.as.str.data, 1, contents.as.str.len, f); fclose(f);
-  return mi_ok(mi_int(0));
+  return mi_write_file(((struct mi_wf_env *)env)->path, contents, "ab", "fs.write.append", "append to");
 }
 static MiVal mi_world_appendFile(MiVal path, void *env) {
   (void)env; struct mi_wf_env *e = mi_alloc(sizeof(struct mi_wf_env));
-  e->path = path; return mi_native_env(mi_world_appendFile2, e);
+  e->path = mi_expect_string(path, "fs.write.append"); return mi_native_env(mi_world_appendFile2, e);
 }
 
 static MiVal mi_world_exists(MiVal path, void *env) {
-  (void)env; FILE *f = fopen(path.as.str.data, "r");
+  (void)env;
+  path = mi_expect_string(path, "fs.read.exists");
+  FILE *f = fopen(path.as.str.data, "r");
   if (f) { fclose(f); return mi_int(1); }
   return mi_int(0);
 }
 
 static MiVal mi_world_remove(MiVal path, void *env) {
   (void)env;
+  path = mi_expect_string(path, "fs.write.remove");
   if (remove(path.as.str.data) == 0) return mi_ok(mi_int(0));
   char buf[512]; snprintf(buf, sizeof(buf), "Cannot remove: %s", path.as.str.data);
   return mi_err(buf);
 }
 
+// readLine prompt: Just the next line of stdin (without its newline), or
+// Nothing at end of input.  A non-empty String prompt is printed first.
 static MiVal mi_world_readLine(MiVal prompt, void *env) {
   (void)env;
+  prompt = mi_force(prompt, NULL);
   if (prompt.type == MI_STRING && prompt.as.str.len > 0) {
-    printf("%.*s", prompt.as.str.len, prompt.as.str.data); fflush(stdout);
+    fwrite(prompt.as.str.data, 1, prompt.as.str.len, stdout);
   }
-  char buf[4096];
-  if (fgets(buf, sizeof(buf), stdin)) {
-    size_t len = strlen(buf);
-    if (len > 0 && buf[len-1] == '\n') buf[len-1] = '\0';
-    return mi_string(buf);
+  fflush(stdout);
+  size_t cap = 256, len = 0;
+  char *buf = mi_safe_malloc(cap);
+  int c, got_any = 0;
+  while ((c = fgetc(stdin)) != EOF) {
+    got_any = 1;
+    if (c == '\n') break;
+    if (len + 1 >= cap) { cap *= 2; buf = mi_safe_realloc(buf, cap); }
+    buf[len++] = (char)c;
   }
-  return mi_string("");
+  if (!got_any) { free(buf); return mi_nothing(); }
+  if (len > 0 && buf[len - 1] == '\r') len--;  // tolerate CRLF input
+  MiVal r = mi_just(mi_stringn(buf, (int)len));
+  free(buf);
+  return r;
 }
 
+// getEnv name: Just the value, or Nothing if unset
 static MiVal mi_world_getEnv(MiVal name, void *env) {
   (void)env;
+  name = mi_expect_string(name, "getEnv");
   const char *val = getenv(name.as.str.data);
-  if (val) return mi_ok(mi_string(val));
-  return mi_none();
+  if (val) return mi_just(mi_string(val));
+  return mi_nothing();
 }
 
+// exec cmd args: run `cmd` through the shell with each argument passed
+// literally (single-quoted), and return Ok output or Err message.
 struct mi_exec_env { MiVal cmd; };
+static void mi_sb_append(char **buf, size_t *len, size_t *cap, const char *s, size_t n) {
+  while (*len + n + 1 > *cap) { *cap *= 2; *buf = mi_safe_realloc(*buf, *cap); }
+  memcpy(*buf + *len, s, n); *len += n; (*buf)[*len] = '\0';
+}
 static MiVal mi_world_exec2(MiVal args, void *env) {
   struct mi_exec_env *e = (struct mi_exec_env *)env;
-  char cmdline[8192];
-  int pos = snprintf(cmdline, sizeof(cmdline), "%s", e->cmd.as.str.data);
-  MiVal cur = args;
-  while (cur.type == MI_RECORD && strcmp(cur.as.rec.tag, "Cons") == 0 && pos < (int)sizeof(cmdline)-1) {
-    MiVal a = cur.as.rec.fields[0];
-    pos += snprintf(cmdline + pos, sizeof(cmdline) - pos, " %s", a.as.str.data);
-    cur = cur.as.rec.fields[1];
+  size_t cap = 256, len = 0;
+  char *cmdline = mi_safe_malloc(cap); cmdline[0] = '\0';
+  mi_sb_append(&cmdline, &len, &cap, e->cmd.as.str.data, e->cmd.as.str.len);
+  MiVal cur = mi_force(args, NULL);
+  while (mi_is_tag(cur, "Cons")) {
+    MiVal a = mi_expect_string(cur.as.rec.fields[0], "process.exec");
+#ifdef _WIN32
+    mi_sb_append(&cmdline, &len, &cap, " \"", 2);
+    for (int i = 0; i < a.as.str.len; i++) {
+      if (a.as.str.data[i] == '"') mi_sb_append(&cmdline, &len, &cap, "\\\"", 2);
+      else mi_sb_append(&cmdline, &len, &cap, a.as.str.data + i, 1);
+    }
+    mi_sb_append(&cmdline, &len, &cap, "\"", 1);
+#else
+    mi_sb_append(&cmdline, &len, &cap, " '", 2);
+    for (int i = 0; i < a.as.str.len; i++) {
+      if (a.as.str.data[i] == '\'') mi_sb_append(&cmdline, &len, &cap, "'\\''", 4);
+      else mi_sb_append(&cmdline, &len, &cap, a.as.str.data + i, 1);
+    }
+    mi_sb_append(&cmdline, &len, &cap, "'", 1);
+#endif
+    cur = mi_force(cur.as.rec.fields[1], NULL);
   }
+  fflush(stdout);
   FILE *p = popen(cmdline, "r");
+  free(cmdline);
   if (!p) return mi_err("Failed to execute command");
-  char *output = mi_alloc(65536); size_t total = 0; size_t n;
-  while ((n = fread(output + total, 1, 65536 - total - 1, p)) > 0) total += n;
-  output[total] = '\0';
+  size_t ocap = 65536, total = 0, n;
+  char *output = mi_safe_malloc(ocap);
+  while ((n = fread(output + total, 1, ocap - total, p)) > 0) {
+    total += n;
+    if (total == ocap) { ocap *= 2; output = mi_safe_realloc(output, ocap); }
+  }
   int status = pclose(p);
+#ifndef _WIN32
+  if (status != -1 && WIFEXITED(status)) status = WEXITSTATUS(status);
+#endif
   if (status != 0) {
+    free(output);
     char buf[512]; snprintf(buf, sizeof(buf), "Command exited with status %d", status);
     return mi_err(buf);
   }
-  return mi_ok(mi_stringn(output, (int)total));
+  MiVal r = mi_ok(mi_stringn(output, (int)total));
+  free(output);
+  return r;
 }
 static MiVal mi_world_exec(MiVal cmd, void *env) {
   (void)env; struct mi_exec_env *e = mi_alloc(sizeof(struct mi_exec_env));
-  e->cmd = cmd; return mi_native_env(mi_world_exec2, e);
+  e->cmd = mi_expect_string(cmd, "process.exec"); return mi_native_env(mi_world_exec2, e);
 }
 
 static MiVal mi_world_exit(MiVal code, void *env) {
-  (void)env; exit((int)code.as.i);
-  return mi_int(0);
+  (void)env;
+  int64_t c = mi_expect_index(code, "process.exit");
+  fflush(stdout);
+  exit((int)c);
 }
 
 static MiVal mi_make_record(const char *tag, int n, const char **names, MiVal *fields) {
@@ -2321,12 +2470,14 @@ static MiVal mi_build_world(int argc, char **argv) {
   MiVal argvList = mi_nil();
   for (int i = argc - 1; i >= 0; i--) argvList = mi_cons(mi_string(argv[i]), argvList);
 
-  const int io_n = 3;
+  const int io_n = 5;
   const char **io_names = mi_alloc(io_n * sizeof(const char*));
   MiVal *io_fields = mi_alloc(io_n * sizeof(MiVal));
   io_names[0] = "println";  io_fields[0] = mi_native(mi_builtin_println);
   io_names[1] = "print";    io_fields[1] = mi_native(mi_builtin_print);
   io_names[2] = "readLine"; io_fields[2] = mi_native(mi_world_readLine);
+  io_names[3] = "eprintln"; io_fields[3] = mi_native(mi_builtin_eprintln);
+  io_names[4] = "eprint";   io_fields[4] = mi_native(mi_builtin_eprint);
   MiVal io_rec = mi_make_record("_io_", io_n, io_names, io_fields);
 
   const int fsr_n = 2;

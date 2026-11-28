@@ -1,4 +1,4 @@
-maybe ok: App {fn = App {fn = Var {name = _m_bind}, arg = App {fn = App {fn = Var {name = safediv}, arg = Int {val = 10}}, arg = Int {val = 2}}}, arg = Lam {param = x, body = App {fn = App {fn = Var {name = _m_bind}, arg = App {fn = App {fn = Var {name = safediv}, arg = Var {name = x}}, arg = Int {val = 1}}}, arg = Lam {param = y, body = App {fn = Var {name = _m_ret}, arg = Var {name = y}}}}}}
-maybe fail: App {fn = App {fn = Var {name = _m_bind}, arg = App {fn = App {fn = Var {name = safediv}, arg = Int {val = 10}}, arg = Int {val = 0}}}, arg = Lam {param = x, body = App {fn = App {fn = Var {name = _m_bind}, arg = App {fn = App {fn = Var {name = safediv}, arg = Var {name = x}}, arg = Int {val = 5}}}, arg = Lam {param = y, body = App {fn = Var {name = _m_ret}, arg = Var {name = y}}}}}}
-identity: App {fn = App {fn = Var {name = _m_bind}, arg = Int {val = 10}}, arg = Lam {param = x, body = App {fn = App {fn = Var {name = _m_bind}, arg = Op {op = +, left = Var {name = x}, right = Int {val = 5}}}, arg = Lam {param = y, body = App {fn = Var {name = _m_ret}, arg = Op {op = *, left = Var {name = y}, right = Int {val = 2}}}}}}}
+maybe ok: Just(5)
+maybe fail: Nothing
+identity: 30
 collect: [3, 12, 10]

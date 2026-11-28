@@ -1,0 +1,8 @@
+-- `error msg` aborts at runtime when it can't be decided at compile time;
+-- output printed before it is still flushed.
+checked n = if (n > 0) n (error ("expected a positive number, got " + toString n))
+
+main world =
+  world.io.println (checked 5)
+  world.io.println (checked (len world.argv - 1))
+  world.io.println "not reached"

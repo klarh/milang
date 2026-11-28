@@ -28,6 +28,20 @@ circle_area r = pi * r * r
 circumference r = 2 * pi * r
 ```
 
+## Standard Modules
+
+The prelude stays small; more utilities ship with the compiler as modules
+named `std/...` (`std/list`, `std/string`, `std/function`, `std/monad`).
+They are imported like files, and are usually destructured:
+
+```milang,run
+{sort; nub} = import "std/list"
+
+result = sort (nub [3, 1, 3, 2])
+```
+
+See the [Standard Library Reference](./stdlib.md#standard-modules) for their contents.
+
 ## URL Imports
 
 Remote modules are imported the same way — just use a URL:

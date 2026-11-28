@@ -1,4 +1,5 @@
 -- Test nubBy and nub: remove duplicates
+{nub; nubBy} = import "std/list"
 
 deduped = nub [3, 1, 2, 3, 1, 4, 2]
 

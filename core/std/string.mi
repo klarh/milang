@@ -1,0 +1,20 @@
+-- std/string: string utilities beyond the builtins.
+--   {words; startsWith} = import "std/string"
+
+startsWith str prefix = slice str 0 (len prefix) == prefix
+startsWith :: Str : Str : Num
+
+endsWith str suffix = slice str (len str - len suffix) (len str) == suffix
+endsWith :: Str : Str : Num
+
+words str = split str " "
+words :: Str : List
+
+lines str = split str "\n"
+lines :: Str : List
+
+unwords lst = join " " lst
+unwords :: List : Str
+
+unlines lst = join "\n" lst
+unlines :: List : Str

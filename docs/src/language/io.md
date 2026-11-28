@@ -17,7 +17,7 @@ main world =
 
 | Path | Description |
 |------|-------------|
-| `world.io` | Console IO (println, print, readLine) |
+| `world.io` | Console IO (println, print, eprintln, eprint, readLine) |
 | `world.fs.read` | Read-only filesystem (file, exists) |
 | `world.fs.write` | Write filesystem (file, append, remove) |
 | `world.fs` | Full filesystem access (read + write) |
@@ -28,9 +28,22 @@ main world =
 ## Console IO
 
 ```milang
-world.io.println msg          -- print with trailing newline
-world.io.print msg            -- print without newline
-line = world.io.readLine      -- read one line from stdin
+world.io.println msg          -- print to stdout with trailing newline
+world.io.print msg            -- print to stdout without newline
+world.io.eprintln msg         -- print to stderr with trailing newline
+world.io.eprint msg           -- print to stderr without newline
+line = world.io.readLine "> " -- show a prompt ("" for none), read one line
+```
+
+Values print exactly as `toString` formats them, except that strings are
+printed without quotes.
+
+`readLine` returns `Just` the line (without its trailing newline) or
+`Nothing` at end of input, so a program can tell an empty line from the end
+of the input:
+
+```milang
+echoAll io = (io.readLine "") -> Nothing = 0; Just line = io.println line + echoAll io
 ```
 
 ## File IO
@@ -38,20 +51,32 @@ line = world.io.readLine      -- read one line from stdin
 File operations are split by capability: `world.fs.read` for reading and
 `world.fs.write` for writing. This enables fine-grained trait annotations.
 
+Operations that can fail return a `Result` (declared in the prelude as
+`Result = {Ok value; Err msg}`):
+
 ```milang
-content = world.fs.read.file "data.txt"
-world.fs.write.file "out.txt" content
-world.fs.write.append "log.txt" "new line\n"
-exists = world.fs.read.exists "data.txt"     -- returns 1 or 0
-world.fs.write.remove "tmp.txt"
+content = world.fs.read.file "data.txt"      -- Ok contents / Err msg
+world.fs.write.file "out.txt" "text"         -- Ok 0 / Err msg
+world.fs.write.append "log.txt" "new line\n" -- Ok 0 / Err msg
+exists = world.fs.read.exists "data.txt"     -- 1 or 0
+world.fs.write.remove "tmp.txt"              -- Ok 0 / Err msg
+```
+
+```milang
+showFile io fs path = (fs.file path) -> Ok {value} = io.println value; Err {msg} = io.eprintln msg
 ```
 
 ## Process
 
 ```milang
-output = world.process.exec "ls -la"      -- run shell command, return output
-world.process.exit 1                       -- exit immediately with status code
+output = world.process.exec "ls" ["-la", "my dir"]  -- Ok stdout / Err msg
+world.process.exit 1                                -- exit immediately with a status code
 ```
+
+`exec` runs the command through the shell, passing each argument
+literally (quoted, so spaces, `$` and `;` in arguments are not
+interpreted). It returns `Ok` with the command's standard output, or
+`Err` if the command exits with a non-zero status.
 
 ## Command-Line Arguments and Environment
 
@@ -62,10 +87,11 @@ main world =
   world.io.println (len world.argv)
 ```
 
-`world.getEnv` reads an environment variable by name:
+`world.getEnv` reads an environment variable by name, giving `Just` the
+value or `Nothing` if it is unset:
 
 ```milang
-home = world.getEnv "HOME"
+home = default "/" (world.getEnv "HOME")
 ```
 
 ## Capability Restriction
@@ -80,6 +106,16 @@ main world =
 ```
 
 `greet` receives `world.io` and can print, but it structurally cannot access `world.process` — there is no way for it to execute shell commands or exit the process.
+
+## Errors
+
+`error msg` stops the program with a message on stderr and exit status 1.
+If the compiler can see that a top-level constant always reaches an
+`error`, it reports it at compile time instead:
+
+```milang
+positive n = if (n > 0) n (error ("expected a positive number, got " + toString n))
+```
 
 ## Exit Code
 

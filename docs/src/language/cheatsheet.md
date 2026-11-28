@@ -176,16 +176,17 @@ IO uses capability-based design. `main` receives `world`:
 main world =
   world.io.println "hello"              -- print line
   world.io.print "no newline"           -- print without newline
-  line = world.io.readLine              -- read line from stdin
-  contents = world.fs.read.file "f"     -- read file
-  world.fs.write.file "f" "data"        -- write file
+  world.io.eprintln "oops"              -- print line to stderr
+  line = world.io.readLine "> "         -- Just line, or Nothing at EOF
+  contents = world.fs.read.file "f"     -- read file: Ok text / Err msg
+  world.fs.write.file "f" "data"        -- write file: Ok 0 / Err msg
   world.fs.write.append "f" "more"      -- append to file
-  exists = world.fs.read.exists "f"     -- check file exists
+  exists = world.fs.read.exists "f"     -- check file exists (1 or 0)
   world.fs.write.remove "f"             -- delete file
-  result = world.process.exec "ls"      -- run shell command
+  result = world.process.exec "ls" ["-l"]  -- run command: Ok stdout / Err msg
   world.process.exit 1                  -- exit with code
   args = world.argv                     -- command-line args (list)
-  val = world.getEnv "PATH"             -- environment variable
+  val = world.getEnv "PATH"             -- Just value, or Nothing
   0
 
 -- Pass restricted capabilities to helpers
@@ -306,6 +307,12 @@ f #param = $param       -- auto-quote param: compiler quotes arg at call site
 - `trim s` — strip whitespace
 - `toUpper s` / `toLower s` — case conversion
 - `replace s old new` — string replacement
+- `byteAt s i` — byte value (0–255) at index, as `Maybe`
+- `fromByte n` — one-byte string from a byte value
+
+### Integers and errors
+- `bitAnd a b` / `bitOr a b` / `bitXor a b` — bitwise operations (two's complement)
+- `error msg` — stop with an error message
 
 ### List (prelude)
 - `head xs` / `tail xs` / `last xs` / `init xs` — return `Maybe` (`Just` value or `Nothing`)
@@ -316,7 +323,12 @@ f #param = $param       -- auto-quote param: compiler quotes arg at call site
 - `sum xs` / `product xs` / `join sep xs`
 - `any f xs` / `all f xs` / `contains x xs`
 - `at lst i` / `at' i lst` — element at index (returns `Maybe`)
-- `sort xs` / `sortBy f xs`
+
+### Standard modules (`import "std/..."`)
+- `std/list` — `sort`, `sortBy`, `nub`, `nubBy`, `groupBy`, `partition`, `flatMap`, `foldRight`, `scanLeft`, `unfold`, `iterate`
+- `std/string` — `startsWith`, `endsWith`, `words`, `lines`, `unwords`, `unlines`
+- `std/function` — `curry`, `uncurry`, `on`, `fst`, `snd`
+- `std/monad` — `monad`, `maybe`
 
 ### Record introspection
 - `fields r` — list of `{name, value}` records

@@ -68,7 +68,9 @@ def invoke(milang, cc, mode, filename, timeout):
         cmd += ["--interpret"]
     cmd += [filename]
     try:
-        r = subprocess.run(cmd, timeout=timeout, capture_output=True, text=True)
+        # stdin is empty, so programs that read it see end-of-input
+        r = subprocess.run(cmd, timeout=timeout, capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL)
         return r.returncode, r.stdout, r.stderr
     except subprocess.TimeoutExpired:
         return None, "", ""

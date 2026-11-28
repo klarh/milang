@@ -1,0 +1,7 @@
+-- world.io.eprint/eprintln write to stderr
+main world =
+  world.io.println "to stdout"
+  world.io.eprintln "to stderr"
+  world.io.eprint "no newline"
+  world.io.eprintln (Just 3)
+  0

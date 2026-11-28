@@ -1,5 +1,6 @@
 -- Test scanLeft: running accumulator over a list
 -- scanLeft (+) 0 [1,2,3] = [0, 1, 3, 6]
+{scanLeft} = import "std/list"
 
 sums = scanLeft (\acc x -> acc + x) 0 [1, 2, 3, 4]
 

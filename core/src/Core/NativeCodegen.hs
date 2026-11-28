@@ -653,7 +653,8 @@ nExprToC st (Case scrut alts) = do
       cid <- freshId st
       let scrutVar = "_cs_" ++ show cid
       altCodes <- mapM (nAltToC st scrutVar) alts
-      pure $ "({ MiVal " ++ scrutVar ++ " = " ++ sc ++ "; " ++
+      -- the scrutinee may be a lazy value (e.g. the tail of `Cons x ~rest`)
+      pure $ "({ MiVal " ++ scrutVar ++ " = mi_whnf(" ++ sc ++ "); " ++
              buildTernaryChain altCodes ++ "; })"
 
 nExprToC st (Thunk body) = do
@@ -1492,7 +1493,8 @@ nTailBodyToC st funcName nparams paramVars label (Case scrut alts) = do
       cid <- freshId st
       let scrutVar = "_cs_" ++ show cid
       altCodes <- mapM (nTailAltToC st funcName nparams paramVars label scrutVar) alts
-      pure $ "({ MiVal " ++ scrutVar ++ " = " ++ sc ++ "; " ++
+      -- the scrutinee may be a lazy value (e.g. the tail of `Cons x ~rest`)
+      pure $ "({ MiVal " ++ scrutVar ++ " = mi_whnf(" ++ sc ++ "); " ++
              buildTernaryChain altCodes ++ "; })"
 
 nTailBodyToC st funcName nparams paramVars label (With body bindings) = do

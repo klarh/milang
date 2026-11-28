@@ -1,7 +1,7 @@
 # Standard Library Reference
 
 This page documents all functions available in the milang prelude, C builtins,
-and operators. Functions marked "extensible" can be extended for user-defined
+operators, and the bundled `std/` modules. Functions marked "extensible" can be extended for user-defined
 types via [open function chaining](./open-functions.md).
 
 ## Types
@@ -10,6 +10,7 @@ types via [open function chaining](./open-functions.md).
 Bool = {True; False}
 List = {Nil; Cons head tail}
 Maybe = {Nothing; Just val}
+Result = {Ok value; Err msg}   -- returned by IO operations that can fail
 
 -- Sized numeric type aliases (Int', UInt', Float' are primitive constructors)
 Int = Int' 0        -- arbitrary-precision signed integer
@@ -69,7 +70,6 @@ These functions work on `List` values. Functions marked with † also work on `M
 | `map` † | `(a : b) : List : List` | Apply function to each element (or to `Just` value). |
 | `filter` † | `(a : Num) : List : List` | Keep elements where predicate is `truthy` (or filter `Just` value). |
 | `concat` † | `List : List : List` | Concatenate two lists (or combine two `Maybe`s, preferring first `Just`). |
-| `flatMap` † | `(a : List) : List : List` | Map then flatten (or chain `Maybe` computations). |
 | `push` | `List : a : List` | Append element to end of list. |
 | `at` | `List : Num : Maybe` | Get element at index (zero-based); returns `Nothing` if out of bounds. `at'` takes index first. |
 | `sum` | `List : Num` | Sum of numeric list. |
@@ -115,6 +115,23 @@ compile time with exactly the same rules.
 | `toUpper` | `Str : Str` | Convert ASCII letters to uppercase. |
 | `toLower` | `Str : Str` | Convert ASCII letters to lowercase. |
 | `replace` | `Str : Str : Str : Str` | Replace all occurrences: `replace str old new` (an empty `old` changes nothing). |
+| `byteAt` | `Str : Num : Maybe` | The byte at an index as an integer (0–255): `Just` when the index is in range, `Nothing` otherwise. |
+| `fromByte` | `Num : Str` | A one-byte string; the argument must be 0–255. |
+
+## Integer and Error Builtins
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `bitAnd` | `Int : Int : Int` | Bitwise AND. |
+| `bitOr` | `Int : Int : Int` | Bitwise OR. |
+| `bitXor` | `Int : Int : Int` | Bitwise XOR. |
+| `error` | `Str : a` | Stop with an error message (non-strings are converted with `toString`). Reported at compile time when a top-level constant certainly reaches it. |
+
+The bitwise operations treat integers as infinite two's complement (so
+`bitAnd (0 - 6) 13` is `8`), work on integers of any size, and follow the
+arithmetic rules for fixed-width values: the result takes the width of the
+sized operand and wraps (`bitXor (UInt' 8 240) 255` is `15`). Shifts are
+multiplication and division by powers of two.
 
 ## Type Conversion Builtins
 
@@ -149,28 +166,34 @@ Functions for inspecting and modifying record structure at runtime:
 |----------|-----------|-------------|
 | `values` | `List : List` | Block-to-list collector. When used with `=>`, collects each line of the block as a list element. Used by the FFI annotation DSL. |
 
-## Monads
+## Standard Modules
 
-Milang provides a lightweight monad system using quote/splice. The `bind` function sequences computations that may fail or produce multiple results:
-
-| Function | Signature | Description |
-|----------|-----------|-------------|
-| `bind` | `m : (a : m) : m` | Monadic bind. Dispatches to `list_bind` or `maybe_bind` based on the input type. |
-| `list_bind` | `List : (a : List) : List` | FlatMap for lists. |
-| `maybe_bind` | `Maybe : (a : Maybe) : Maybe` | Chain Maybe computations; short-circuits on `Nothing`. |
+Functions beyond the prelude live in modules bundled with the compiler.
+Import what you need:
 
 ```milang
--- Maybe monad: short-circuits on Nothing
-result = bind (Just 5) \x ->
-  bind (Just (x + 1)) \y ->
-    Just (x + y)
--- result = Just 11
+{sort; nub} = import "std/list"
+str = import "std/string"
+```
 
--- List monad: cartesian product
-pairs = bind [1, 2] \x ->
-  bind [10, 20] \y ->
-    [x + y]
--- pairs = [11, 21, 12, 22]
+| Module | Functions |
+|--------|-----------|
+| `std/list` | `sort xs`, `sortBy cmp xs` (merge sort; `cmp` returns negative / 0 / positive), `nub xs`, `nubBy eq xs`, `groupBy eq xs`, `partition pred xs` (`{yes; no}`), `flatMap f xs` (also on `Maybe`), `foldRight f z xs`, `scanLeft f acc xs`, `unfold f seed` (`f` returns `Nothing` or `Just ({fst = elem; snd = nextSeed})`), `iterate f x` (lazy, infinite) |
+| `std/string` | `startsWith s prefix`, `endsWith s suffix`, `words s`, `lines s`, `unwords xs`, `unlines xs` |
+| `std/function` | `curry f a b`, `uncurry f pair`, `on f g a b`, `fst pair`, `snd pair` (pairs are `{fst; snd}` records) |
+| `std/monad` | `monad {bind; return}` builds a do-block processor; `maybe` is the `Maybe` monad |
+
+```milang,run
+{maybe} = import "std/monad"
+
+safeDiv a b = if (b == 0) Nothing (Just (a / b))
+
+main world =
+  r = maybe =>
+    x = safeDiv 100 5
+    y = safeDiv x 2
+    x + y
+  world.io.println r
 ```
 
 ## Memory Management

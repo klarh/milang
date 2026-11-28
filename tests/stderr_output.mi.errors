@@ -1,0 +1,3 @@
+# stderr output
+to stderr
+no newlineJust {val = 3}

@@ -73,7 +73,7 @@ back-end:
 
 ```milang
 main world =
-  line = world.io.readLine    -- runtime IO — cannot reduce
+  line = world.io.readLine ""  -- runtime IO — cannot reduce
   world.io.println line       -- emitted as C call
 ```
 

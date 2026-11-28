@@ -1,7 +1,7 @@
-Maybe = _module_ {Just = <closure>, None = None {}}
-None = None {}
+Maybe = _module_ {Just = <closure>, None = None}
+None = None
 a = Just {_0 = 42}
-b = None {}
+b = None
 unwrap = <closure>
 result = 42
 Either = _module_ {Left = <closure>, Right = <closure>}

@@ -20,7 +20,7 @@ import Text.Read (readMaybe)
 import Data.Char (isDigit, isUpper, ord, isAsciiLower, isAsciiUpper, toUpper, toLower)
 import qualified Data.ByteString as BS
 import Data.Text.Encoding (encodeUtf8, decodeUtf8')
-import Data.Bits (xor)
+import Data.Bits (xor, (.&.), (.|.))
 
 
 import Core.Syntax
@@ -869,6 +869,16 @@ reduceApp _ _ e@(App (Name "split") (StringLit s)) (StringLit delim)
   | not (T.null delim) = listToCons (map StringLit (T.splitOn delim s))
   | Just parts <- mapM (bytesLit . BS.singleton) (BS.unpack (encodeUtf8 s)) = listToCons parts
   | otherwise = App e (StringLit delim)
+-- Builtin: byteAt str index (byte value as Maybe Int)
+reduceApp _ _ (App (Name "byteAt") (StringLit s)) (IntLit i)
+  | i < 0 || i >= fromIntegral (BS.length bs) = Record "Nothing" []
+  | otherwise = mkJust (IntLit (fromIntegral (BS.index bs (fromIntegral i))))
+  where bs = encodeUtf8 s
+-- Builtin: bitAnd/bitOr/bitXor (infinite two's complement; sized operands
+-- wrap like arithmetic)
+reduceApp _ _ (App (Name "bitAnd") l) r | Just a <- intVal l, Just b <- intVal r = sizedIntResult (a .&. b) l r
+reduceApp _ _ (App (Name "bitOr") l) r | Just a <- intVal l, Just b <- intVal r = sizedIntResult (a .|. b) l r
+reduceApp _ _ (App (Name "bitXor") l) r | Just a <- intVal l, Just b <- intVal r = sizedIntResult (xor a b) l r
 -- Builtin: join delim list
 reduceApp _ _ (App (Name "join") (StringLit delim)) lst
   | Just strs <- consToStrings lst = StringLit (T.intercalate delim strs)
@@ -905,6 +915,7 @@ builtinNames = Set.fromList
   , "tag", "fields", "fieldNames", "getField", "setField"
   , "replace", "slice", "indexOf", "charAt", "split", "join"
   , "concat"
+  , "error", "byteAt", "fromByte", "bitAnd", "bitOr", "bitXor"
   ]
 
 -- | Builtins implemented by the C runtime (see Core.Builtins).
@@ -971,6 +982,19 @@ tryBuiltin1 d env "float" x = case reduceD d env x of
   SizedInt n _ _ | exactDouble n -> Just $ FloatLit (fromInteger n)
   FloatLit f     -> Just $ FloatLit f
   _              -> Nothing
+-- error msg: a literal message becomes an Error node, which is reported at
+-- compile time if it is certainly evaluated (a top-level constant) and
+-- raised at runtime otherwise -- exactly like a constant division by zero.
+tryBuiltin1 d env "error" x = case reduceD d env x of
+  StringLit s -> Just (Error s)
+  _ -> Nothing
+-- fromByte n: only ASCII bytes are folded (other single bytes are not valid
+-- UTF-8 text, and NUL can't live in a C string literal)
+tryBuiltin1 d env "fromByte" x = case reduceD d env x of
+  rx | Just n <- intVal rx, n >= 1, n <= 127 -> Just (StringLit (T.singleton (toEnum (fromInteger n))))
+     | Just n <- intVal rx, n < 0 || n > 255 ->
+         Just (Error (T.concat ["fromByte: ", T.pack (show n), " is not a byte (0-255)"]))
+  _ -> Nothing
 -- round (half away from zero), floor, ceil: Float -> Int, exact
 tryBuiltin1 d env "round" x = floatToIntFold "round" roundHalfAway (reduceD d env x)
 tryBuiltin1 d env "floor" x = floatToIntFold "floor" Prelude.floor (reduceD d env x)
@@ -2524,7 +2548,7 @@ checkOperands tenv0 pos0 name expr0 = snd (go pos0 tenv0 0 expr0)
             App (App (Name "if") _) thenBr ->
               let thenTy = inferExprE tenv thenBr
                   elseTy = xty
-              in if thenTy /= TAny && elseTy /= TAny
+              in if thenTy /= TAny && elseTy /= TAny && not (differentCtors thenTy elseTy)
                  then snd (checkCompatWith Map.empty pos name thenTy elseTy)
                  else []
             _ -> []
@@ -2551,13 +2575,20 @@ checkOperands tenv0 pos0 name expr0 = snd (go pos0 tenv0 0 expr0)
               in if t0 == TAny then []
                  else concatMap (\e ->
                    let ti = inferExprE tenv e
-                   in if ti == TAny then []
+                   in if ti == TAny || differentCtors t0 ti then []
                       else snd (checkCompatWith Map.empty pos name t0 ti)) rest
             _ -> []
       in (c1, elemErrs ++ consistencyErrs)
     go pos tenv c (FieldAccess e _) = go pos tenv c e
     go pos tenv c (Thunk e)       = go pos tenv c e
     go _ _ c _             = (c, [])
+
+-- | Two values built with different constructors (`Nothing` / `Just x`)
+-- are alternatives of a sum type, so branches or list elements may differ
+-- this way without being a type error.
+differentCtors :: MiType -> MiType -> Bool
+differentCtors (TRecord a _) (TRecord b _) = a /= b
+differentCtors _ _ = False
 
 -- | Freshen type variables with a counter to give each call site unique type vars
 freshenType :: Int -> MiType -> (MiType, Int)

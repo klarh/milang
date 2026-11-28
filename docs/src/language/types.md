@@ -191,7 +191,7 @@ map :: (a : b) : Maybe : Maybe
 map f xs = ...
 ```
 
-This lets a single function work across different types without a trait system. The prelude uses additive annotations for functions like `map`, `fold`, `filter`, `concat`, and `flatMap` so they work on both `List` and `Maybe` values.
+This lets a single function work across different types without a trait system. The prelude uses additive annotations for functions like `map`, `fold`, `filter`, and `concat` so they work on both `List` and `Maybe` values.
 
 Additive annotations are purely additive — each `::` line adds an alternative, it never replaces a previous one. This is useful for extending prelude functions in your own code:
 

@@ -94,7 +94,28 @@ main world =
     c "uint64 to int64" (Int' 64 (UInt' 64 18000000000000000000)) (Int' 64 (UInt' 64 (dyn 18000000000000000000))),
     c "int8 wrap" (Int' 8 200) (Int' 8 (dyn 200)),
     c "uint8 wrap" (UInt' 8 (0 - 1)) (UInt' 8 (dyn (0 - 1))),
-    c "int8 mul wrap" (Int' 8 100 * 3) (Int' 8 (dyn 100) * 3)
+    c "int8 mul wrap" (Int' 8 100 * 3) (Int' 8 (dyn 100) * 3),
+    -- byteAt / fromByte
+    c "byteAt ascii" (byteAt "hello" 1) (byteAt (dyn "hello") 1),
+    c "byteAt utf8" (byteAt "héllo" 1) (byteAt (dyn "héllo") 1),
+    c "byteAt out of range" (byteAt "hello" 5) (byteAt (dyn "hello") 5),
+    c "fromByte ascii" (fromByte 65) (fromByte (dyn 65)),
+    c "fromByte high" (byteAt (fromByte 233) 0) (byteAt (fromByte (dyn 233)) 0),
+    c "fromByte nul" (len (fromByte 0)) (len (fromByte (dyn 0))),
+    c "bytes round trip" (fromByte (default 0 (byteAt "z" 0))) (fromByte (default 0 (byteAt (dyn "z") 0))),
+    -- bitAnd / bitOr / bitXor (two's complement for negatives)
+    c "bitAnd" (bitAnd 12 10) (bitAnd (dyn 12) 10),
+    c "bitOr" (bitOr 12 10) (bitOr (dyn 12) 10),
+    c "bitXor" (bitXor 12 10) (bitXor (dyn 12) 10),
+    c "bitAnd neg" (bitAnd (0 - 6) 13) (bitAnd (dyn (0 - 6)) 13),
+    c "bitOr neg" (bitOr (0 - 6) 13) (bitOr (dyn (0 - 6)) 13),
+    c "bitXor neg neg" (bitXor (0 - 6) (0 - 13)) (bitXor (dyn (0 - 6)) (0 - 13)),
+    c "bitAnd big" (bitAnd (2 ** 70 + 5) (2 ** 70 + 3)) (bitAnd (dyn (2 ** 70 + 5)) (2 ** 70 + 3)),
+    c "bitOr big neg" (bitOr (0 - 2 ** 70) 7) (bitOr (dyn (0 - 2 ** 70)) 7),
+    c "bitXor big neg" (bitXor (0 - 2 ** 70) (2 ** 65)) (bitXor (dyn (0 - 2 ** 70)) (2 ** 65)),
+    c "bitXor uint8" (bitXor (UInt' 8 240) 255) (bitXor (UInt' 8 (dyn 240)) 255),
+    c "bitAnd int8 neg" (bitAnd (Int' 8 (0 - 1)) 200) (bitAnd (Int' 8 (dyn (0 - 1))) 200),
+    c "bitOr uint64 high" (bitOr (UInt' 64 18000000000000000000) 1) (bitOr (UInt' 64 (dyn 18000000000000000000)) 1)
   ]
   bad = sum results
   world.io.println (if (bad == 0) "ok" "FAILED")

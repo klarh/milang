@@ -5,6 +5,7 @@ synopsis:           Milang compiler with unified reduction architecture
 license:            BSD-3-Clause
 build-type:         Simple
 extra-source-files: runtime/*.c
+                    std/*.mi
 
 executable milang-core
   main-is:          Main.hs
