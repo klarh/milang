@@ -5,6 +5,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Char (isUpper, isDigit)
 import Data.Void (Void)
+import Data.Maybe (fromMaybe)
 import qualified Data.Map.Strict as Map
 import Control.Monad.Trans.Reader (Reader, ask, runReader)
 import Control.Monad.Trans.Class (lift)
@@ -187,21 +188,22 @@ pValueBinding ref = do
       let lastParam = last params
       inlineAlts <- try (pMatchAlt `sepBy1` symbol ";") <|> pure []
       let body = Case (Name lastParam) inlineAlts
-      body' <- pIndentedChildren ref body
+      body' <- pIndentedChildren ref (Just body)
       pure $ Binding Value name params body' (Just pos)
     _ -> do
       dom <- pBindOp
-      body <- try pExpr <|> pure (IntLit 0)
+      -- Nothing: no expression after `=` (the body comes from the block)
+      mBody <- optional (try pExpr)
       mMatch <- optional (try pMatchArrow)
       let body' = case mMatch of
-            Just alts -> Case body alts
-            Nothing   -> body
+            Just alts -> Just (Case (fromMaybe (IntLit 0) mBody) alts)
+            Nothing   -> mBody
       mWith <- optional (try pBraceWith)
       let body'' = case mWith of
             Nothing -> body'
             Just bs
-              | IntLit 0 <- body', all isNamedBind bs -> Record "" bs
-              | otherwise -> With body' bs
+              | Nothing <- body', all isNamedBind bs -> Just (Record "" bs)
+              | otherwise -> Just (With (fromMaybe (IntLit 0) body') bs)
       body''' <- pIndentedChildren ref body''
       pure $ Binding dom name params body''' (Just pos)
 
@@ -214,9 +216,9 @@ isNamedBind b = not ("_stmt_" `T.isPrefixOf` bindName b)
 
 -- ── Indented children ─────────────────────────────────────────────
 
-pIndentedChildren :: Pos -> Expr -> Parser Expr
-pIndentedChildren ref body = case body of
-  Case scrut existingAlts -> do
+pIndentedChildren :: Pos -> Maybe Expr -> Parser Expr
+pIndentedChildren ref mBody = case mBody of
+  Just (Case scrut existingAlts) -> do
     alts <- many $ try $ do
       scn
       _ <- L.indentGuard sc GT ref
@@ -231,7 +233,8 @@ pIndentedChildren ref body = case body of
         pure $ App body (Record "" children)
       Nothing ->
         if null children then pure body
-        else pure $ buildScope children body
+        else pure $ buildScope children mBody
+  where body = fromMaybe (IntLit 0) mBody
 
 pIndentedStatements :: Pos -> Parser [Binding]
 pIndentedStatements ref = do
@@ -259,15 +262,21 @@ pBareExpr = do
     Nothing ->
       pure [Binding Value name [] e (Just pos)]
 
-buildScope :: [Binding] -> Expr -> Expr
-buildScope children body = case body of
-  IntLit 0 ->
-    let named = filter isNamedBind children
-        -- Reference names from scope instead of duplicating expressions
-        refs = map (\b -> b { bindBody = Name (bindName b) }) named
-        result = if null named then IntLit 0 else Record "" refs
-    in With result children
-  _ -> With body children
+-- | Combine a block of statements with the binding's body.  With no explicit
+-- body, a trailing bare expression is the block's value; otherwise the named
+-- bindings form an implicit record (or 0 if there are none).
+buildScope :: [Binding] -> Maybe Expr -> Expr
+buildScope children mBody = case mBody of
+  Just body -> With body children
+  Nothing
+    | not (null children), not (isNamedBind (last children)) ->
+      With (Name (bindName (last children))) children
+    | otherwise ->
+      let named = filter isNamedBind children
+          -- Reference names from scope instead of duplicating expressions
+          refs = map (\b -> b { bindBody = Name (bindName b) }) named
+          result = if null named then IntLit 0 else Record "" refs
+      in With result children
 
 -- ── Match alternatives ────────────────────────────────────────────
 
@@ -595,7 +604,7 @@ pBraceBinding = do
           pure $ App body'' (Record "" children)
         Nothing ->
           if null children then pure body''
-          else pure $ buildScope children body''
+          else pure $ buildScope children (Just body'')
   pure $ Binding dom name params body''' (Just pos)
 
 pStringLit :: Parser Expr

@@ -12,10 +12,10 @@ sumSq5 = fold (\acc i -> acc + i * i) 0 (range 1 6)
 -- (map fusion fires first, then range fusion)
 sumDoubled = fold (\acc x -> acc + x) 0 (map (\x -> x * 2) (range 1 6))
 
-main world =
-  assert "sum 1..10" 55 sum10
-  assert "sum of squares 1..5" 55 sumSq5
-  assert "sum doubled 1..5" 30 sumDoubled
-  world.io.println "ok"
+-- Returns 1 (and reports) on mismatch; main's result is the exit code.
+check label expected actual world = if (expected == actual) 0 (world.io.println (label + ": expected " + toString expected + " got " + toString actual) + 1)
 
-assert label expected actual = if (expected == actual) 0 (error (label ++ ": expected " ++ (toString expected) ++ " got " ++ (toString actual)))
+main world =
+  bad = check "sum 1..10" 55 sum10 world + check "sum of squares 1..5" 55 sumSq5 world + check "sum doubled 1..5" 30 sumDoubled world
+  world.io.println (if (bad == 0) "ok" "FAILED")
+  bad

@@ -80,6 +80,8 @@ exprToJSON (CFunction hdr name ret params stdImport) = object
 exprToJSON (Error msg) = object
   [ "tag" .= ("error" :: T.Text)
   , "message" .= msg ]
+exprToJSON (Builtin n) = object
+  [ "tag" .= ("builtin" :: T.Text), "value" .= n ]
 
 bindingToJSON :: Binding -> Value
 bindingToJSON (Binding dom name params body pos) = object $

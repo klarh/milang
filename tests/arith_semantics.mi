@@ -1,0 +1,66 @@
+-- Regression test: integer/float arithmetic must give the same answers when
+-- folded at compile time and when computed at runtime (native fast paths,
+-- unboxed TCO loops, and the generic runtime).
+--
+-- `one` comes from world.argv, so the compiler can't fold expressions that
+-- use it; the literal versions are folded by the partial evaluator.
+
+-- Tail-recursive loops (compiled to unboxed int64/double loops when possible)
+fact acc n = if (n == 0) acc (fact (acc * n) (n - 1))
+sumTo acc n = if (n == 0) acc (sumTo (acc + n) (n - 1))
+halve x n = if (n == 0) x (halve (x * 1.5) (n / 2))
+countDown x n = if (n == 0) n (countDown (x + 0.5) (n - 1))
+powLoop acc b e = if (e == 0) acc (powLoop (acc * b) b (e - 1))
+
+check label expected actual world =
+  if (toString expected == toString actual) 0 (world.io.println ("FAIL " + label + ": expected " + toString expected + ", got " + toString actual) + 1)
+
+main world =
+  one = len world.argv
+  zero = one - 1
+  big = 9223372036854775800
+
+  -- Overflow promotes to bignum (compile time vs runtime)
+  a1 = check "add overflow (const)" 9223372036854775810 (big + 10) world
+  a2 = check "add overflow (runtime)" 9223372036854775810 (big + zero + 10) world
+  a3 = check "mul overflow (runtime)" 27670116110564327400 ((big + zero) * 3) world
+  a4 = check "sub overflow (runtime)" (0 - 9223372036854775810) ((zero - big) - 10) world
+
+  -- Integer division truncates toward zero everywhere
+  d1 = check "div neg (const)" (0 - 3) ((0 - 7) / 2) world
+  d2 = check "div neg (runtime)" (0 - 3) ((zero - 7) / 2) world
+  d3 = check "mod neg (const)" (0 - 1) ((0 - 7) % 2) world
+  d4 = check "mod neg (runtime)" (0 - 1) ((zero - 7) % 2) world
+  d5 = check "mod neg divisor (const)" 1 (7 % (0 - 2)) world
+  d6 = check "mod neg divisor (runtime)" 1 ((7 + zero) % (zero - 2)) world
+  d7 = check "INT64_MIN / -1 (runtime)" 9223372036854775808 ((zero - 9223372036854775807 - 1) / (zero - 1)) world
+
+  -- Float division follows IEEE 754 (no error), folded or not
+  f1 = check "fdiv by zero (const)" "inf" (1.0 / 0.0) world
+  f2 = check "fdiv by zero (runtime)" "inf" (1.0 / float zero) world
+  f3 = check "neg fdiv by zero (runtime)" "-inf" ((0.0 - 1.0) / float zero) world
+  f4 = check "0/0 is nan (runtime)" 0 (if ((0.0 / float zero) == (0.0 / float zero)) 1 0) world
+  f5 = check "0/0 is nan (const)" 0 (if ((0.0 / 0.0) == (0.0 / 0.0)) 1 0) world
+
+  -- Float text must not depend on whether the compiler folded the value
+  -- (2.408915 is a rounding-tie case where two formatters can disagree)
+  t1 = check "toString float fold-invariant" (toString 2.408915) (toString (2.408915 * one)) world
+  t2 = check "toString inf fold-invariant" (toString (1.0 / 0.0)) (toString (1.0 / float zero)) world
+
+  -- Exponentiation
+  p1 = check "pow (const)" 1267650600228229401496703205376 (2 ** 100) world
+  p2 = check "pow (runtime)" 1267650600228229401496703205376 ((one + 1) ** (99 + one)) world
+  p3 = check "float pow neg exp (runtime)" 0.25 ((one + 1.0) ** (zero - 2)) world
+
+  -- Tail-recursive loops: int64 overflow must deoptimize, not wrap
+  l1 = check "fact 25 (const args)" 15511210043330985984000000 (fact 1 25) world
+  l2 = check "fact 25 (runtime args)" 15511210043330985984000000 (fact one (24 + one)) world
+  l3 = check "sumTo (runtime args)" 5050 (sumTo zero (100 * one)) world
+  l4 = check "powLoop overflow" 1267650600228229401496703205376 (powLoop one 2 (100 * one)) world
+  -- Float loops must keep int parameters as ints (n / 2 is integer division)
+  l5 = check "float loop int counter" 3.375 (halve 1.0 (5 * one)) world
+  l6 = check "float loop int result" 0 (countDown 1.0 (5 * one)) world
+
+  bad = a1 + a2 + a3 + a4 + d1 + d2 + d3 + d4 + d5 + d6 + d7 + f1 + f2 + f3 + f4 + f5 + t1 + t2 + p1 + p2 + p3 + l1 + l2 + l3 + l4 + l5 + l6
+  world.io.println (if (bad == 0) "ok" "FAILED")
+  bad

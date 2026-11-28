@@ -1,0 +1,4 @@
+-- Arithmetic on a non-number (here a Maybe) is a type error, not garbage
+main world =
+  n = toInt (toString (len world.argv))
+  world.io.println (n + 1)

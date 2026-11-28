@@ -1,0 +1,32 @@
+-- A block with no expression after `=` evaluates to its trailing bare
+-- expression; with only named bindings it is an implicit record.  An explicit
+-- body (even the literal 0) is always the value.
+
+trailing x =
+  y = x * 2
+  y + 1
+
+explicitZero x = 0
+  y = x
+
+implicitRecord x =
+  doubled = x * 2
+  tripled = x * 3
+
+effectThenValue world x =
+  world.io.println "computing"
+  x * 10
+
+check label expected actual world =
+  if (toString expected == toString actual) 0 (world.io.println ("FAIL " + label + ": expected " + toString expected + ", got " + toString actual) + 1)
+
+main world =
+  one = len world.argv
+  b1 = check "trailing expr" 7 (trailing (2 + one)) world
+  b2 = check "explicit 0 body" 0 (explicitZero (4 + one)) world
+  b3 = check "implicit record" 10 ((implicitRecord (4 + one)).doubled) world
+  b4 = check "effect then value" 50 (effectThenValue world (4 + one)) world
+  bad = b1 + b2 + b3 + b4
+  world.io.println (if (bad == 0) "ok" "FAILED")
+  -- main's trailing expression is the process exit code
+  bad

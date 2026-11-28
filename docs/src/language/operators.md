@@ -31,6 +31,20 @@ a = 7.0 / 2.0
 b = 3.14 * 2.0
 ```
 
+These rules hold identically whether an expression is evaluated at compile
+time by the partial evaluator or at runtime:
+
+- `Int` arithmetic never overflows: results that don't fit in 64 bits are
+  promoted to bignums.
+- Integer `/` and `%` truncate toward zero (as in C): `-7 / 2` is `-3` and
+  `-7 % 2` is `-1`.
+- Integer division or modulo by zero is an error. Float division follows
+  IEEE 754, as in most languages: `1.0 / 0.0` is `inf` and `0.0 / 0.0` is `nan`.
+- An integer `**` with a negative exponent is an error; a float base accepts a
+  negative integer exponent (`2.0 ** -2` is `0.25`).
+- Arithmetic or ordering operators applied to non-numbers (for example a
+  `Maybe` returned by `toInt`) are a type error.
+
 ## Comparison
 
 Comparison operators return `1` (true) or `0` (false). `==` and `/=` work

@@ -67,7 +67,7 @@ def main(n_workers, milang, timeout, test_dir, cc):
     milang = os.path.abspath(milang)
 
     tests = []
-    for item in os.listdir(test_dir):
+    for item in sorted(os.listdir(test_dir)):
         if not item.endswith(".mi"):
             continue
         tests.append(os.path.join(test_dir, item))
@@ -96,7 +96,9 @@ def main(n_workers, milang, timeout, test_dir, cc):
             print(value)
         print(8 * "-")
 
-    sys.exit(counts[0])
+    passed, failed = counts[True], counts[False]
+    print("{} passed, {} failed ({} total)".format(passed, failed, passed + failed))
+    sys.exit(1 if failed else 0)
 
 
 if __name__ == "__main__":

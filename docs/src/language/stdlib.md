@@ -117,7 +117,7 @@ String operations provided by the C runtime:
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `toString` | `a : Str` | Convert to string (extensible — see above). |
+| `toString` | `a : Str` | Convert to string (extensible — see above). Floats are formatted `%g`-style (about 6 significant digits; `inf`, `-inf`, `nan`); the exact digits come from the platform's C library, so don't rely on them for exact output. |
 | `toInt` | `a : Maybe` | Convert to integer; returns `Just` on success (parsing or conversion), `Nothing` on failure. |
 | `toFloat` | `a : Maybe` | Convert to float; returns `Just` on success, `Nothing` on failure. |
 

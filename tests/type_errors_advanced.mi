@@ -8,7 +8,6 @@ bad_nested = negate (negate "hello")
 /* Division by zero — compile-time constant */
 bad_div = 10 / 0
 bad_mod = 10 % 0
-bad_fdiv = 5.0 / 0.0
 
 /* String arithmetic errors */
 bad_mul = "hello" * 3

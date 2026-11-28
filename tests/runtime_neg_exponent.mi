@@ -1,0 +1,4 @@
+-- Integer ** with a negative runtime exponent is an error
+main world =
+  zero = len world.argv - 1
+  world.io.println (2 ** (zero - 1))

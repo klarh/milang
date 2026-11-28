@@ -1,16 +1,17 @@
 {-# LANGUAGE OverloadedStrings #-}
-module Core.NativeCodegen (nativeCodegen) where
+module Core.NativeCodegen (nativeCodegen, runtimeBuiltinNames) where
 
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Set as Set
 import qualified Data.Map.Strict as Map
 import Data.IORef
+import Data.Int (Int64)
 import Data.List (intercalate, nub, partition)
 import Text.Read (readMaybe)
 import Control.Monad (when, unless, forM, foldM_)
 import Core.Syntax
-import Core.Codegen (emitPreamble, CGState(..), cfunctionToC, cRetTypeName)
+import Core.Codegen (emitPreamble, CGState(..), cfunctionToC, cRetTypeName, cDoubleLit)
 import Core.Reduce (exprFreeVars)
 import System.IO (Handle, hPutStr, hPutStrLn)
 
@@ -33,6 +34,7 @@ data NCGState = NCGState
   , ncgTags     :: IORef (Set.Set String) -- interned record tag strings
   , ncgFlatFns  :: IORef (Map.Map Text (String, Int))  -- milang name → (flatFnCName, arity)
   , ncgCurrentFlatFn :: Maybe Text     -- name of function whose flat body we're compiling
+  , ncgDeopt :: Maybe String           -- inside an unboxed int loop: label to jump to on overflow
   }
 
 newNCGState :: IO NCGState
@@ -57,6 +59,7 @@ newNCGState = do
     , ncgTags = tags
     , ncgFlatFns = flatFns
     , ncgCurrentFlatFn = Nothing
+    , ncgDeopt = Nothing
     }
 
 freshId :: NCGState -> IO Int
@@ -99,17 +102,24 @@ knownFloatSet :: NCGState -> Set.Set Text
 knownFloatSet st = Map.keysSet $ Map.filter (== NFloat) (ncgKnownTypes st)
 
 -- | Infer the compile-time type of an expression from its structure.
+-- NInt means "statically known to be a small MI_INT (int64) at runtime" and
+-- NFloat means "known to be MI_FLOAT (double)": code relying on these reads
+-- .as.i / .as.f directly, so they must be sound.  Results of + - * / on ints
+-- may be promoted to bignums on overflow, so they are not NInt.
 inferType :: NCGState -> Expr -> NType
-inferType _  (IntLit _)    = NInt
-inferType _  (SizedInt {}) = NInt
+inferType _  (IntLit n)
+  | n >= toInteger (minBound :: Int64) && n <= toInteger (maxBound :: Int64) = NInt
+  | otherwise = NUnknown
+inferType _  (SizedInt {}) = NUnknown  -- MI_SIZED_INT, not MI_INT
 inferType _  (FloatLit _)  = NFloat
-inferType _  (SizedFloat {}) = NFloat
+inferType _  (SizedFloat _ w) | w == 64 = NFloat
+inferType _  (SizedFloat {}) = NUnknown  -- MI_FLOAT32
 inferType _  (StringLit _) = NString
 inferType _  (Lam _ _)     = NClosure
 inferType st (Name n)      = Map.findWithDefault NUnknown n (ncgKnownTypes st)
 inferType st (BinOp op l r)
   | op `elem` ["==", "/=", "<", ">", "<=", ">="] = NInt  -- comparisons always return 0/1
-  | op `elem` ["+", "-", "*", "/", "%"]
+  | op == "%"
   , inferType st l == NInt, inferType st r == NInt = NInt
   | op `elem` ["+", "-", "*", "/"]
   , inferType st l == NFloat || inferType st r == NFloat = NFloat
@@ -192,9 +202,9 @@ nExprToC :: NCGState -> Expr -> IO String
 nExprToC _ (IntLit n)
   | n > 9223372036854775807 || n < (-9223372036854775808) =
     pure $ "mi_sized_big(mi_bn_from_str(" ++ cStringLit (show n) ++ "), 1)"
-  | otherwise = pure $ "mi_int(" ++ show n ++ ")"
+  | otherwise = pure $ "mi_int(" ++ cIntLit n ++ ")"
 
-nExprToC _ (FloatLit d) = pure $ "mi_float(" ++ show d ++ ")"
+nExprToC _ (FloatLit d) = pure $ "mi_float(" ++ cDoubleLit d ++ ")"
 
 nExprToC _ (SizedInt n w s)
   | w == 0 && (n > 9223372036854775807 || n < (-9223372036854775808)) =
@@ -203,8 +213,8 @@ nExprToC _ (SizedInt n w s)
   where showBool True = "1"; showBool False = "0"
 
 nExprToC _ (SizedFloat d w)
-  | w == 32 = pure $ "(MiVal){.type = MI_FLOAT32, .as.f32 = " ++ show (realToFrac d :: Float) ++ "f}"
-  | otherwise = pure $ "mi_float(" ++ show d ++ ")"
+  | w == 32 = pure $ "(MiVal){.type = MI_FLOAT32, .as.f32 = (float)" ++ cDoubleLit d ++ "}"
+  | otherwise = pure $ "mi_float(" ++ cDoubleLit d ++ ")"
 
 nExprToC _ (StringLit s) = pure $ "mi_string(" ++ cStringLit (T.unpack s) ++ ")"
 
@@ -238,8 +248,9 @@ nExprToC st (BinOp op l r)
   | isBuiltinOp op = do
     let lt = inferType st l
         rt = inferType st r
-    -- When both operands are known-int, skip type check entirely
-    if lt == NInt && rt == NInt && op `elem` ["+","-","*","/","%","==","/=","<",">","<=",">="]
+    -- When both operands are known MI_INT, comparisons need no type check.
+    -- (Arithmetic still goes through nativeBinop for overflow/zero checks.)
+    if lt == NInt && rt == NInt && op `elem` ["==","/=","<",">","<=",">="]
       then do
         lc <- nExprToC st l
         rc <- nExprToC st r
@@ -253,7 +264,7 @@ nExprToC st (BinOp op l r)
         rc <- safeExprToFloat st r rt
         if op `elem` ["==","/=","<",">","<=",">="]
           then pure $ "mi_int((" ++ lc ++ ") " ++ floatCOp op ++ " (" ++ rc ++ "))"
-          else pure $ "mi_float((" ++ lc ++ ") " ++ floatCOp op ++ " (" ++ rc ++ "))"
+          else pure $ "mi_float(" ++ floatArith op lc rc ++ ")"
       else if mayTriggerGC l || mayTriggerGC r
       then do
         -- Sequentialize operands with GC root registration to prevent
@@ -518,68 +529,88 @@ nExprToC st (With body bindings)
     cid <- freshId st
     let label = "_tco_" ++ show cid
         paramVars = [label ++ "_" ++ show i | i <- [0::Int .. length params - 1]]
+        initVars = [label ++ "_in" ++ show i | i <- [0::Int .. length params - 1]]
         resultVar = "_tco_res_" ++ show cid
         loopScope = Map.fromList (zip params paramVars)
         bodyScope = withScope st loopScope
-        -- Check if this loop can be fully unboxed (int64_t variables)
+        nparams = length params
+        -- Check if this loop can be fully unboxed (int64_t / double variables)
         paramSet = Set.fromList params
-        bodyIsInt = isIntBody paramSet loopName (length params) loopBody
+        bodyIsInt = isIntBody paramSet loopName nparams loopBody
         bodyIsFloat = not bodyIsInt &&
-                      isFloatBody paramSet loopName (length params) loopBody
-    if bodyIsInt
+                      isFloatBody paramSet loopName nparams loopBody
+        arenaMarkVar = label ++ "_am"
+        -- Evaluate the initial arguments into rooted MiVal variables (rooted
+        -- interleaved so a later init arg can't collect an earlier one).
+        evalInits = do
+          initCs <- mapM (nExprToC st) initArgs
+          pure $ concat [ "MiVal " ++ iv ++ " = " ++ ic ++ "; mi_gc_root_push(&" ++ iv ++ "); "
+                        | (iv, ic) <- zip initVars initCs ]
+        popInits = "mi_gc_root_count -= " ++ show nparams ++ "; "
+    if bodyIsInt || bodyIsFloat
       then do
-        -- Fully unboxed int loop: int64_t variables, direct arithmetic
-        initCs <- mapM (nExprToC st) initArgs
-        let intTypes = [(p, NInt) | p <- params]
-            intScope = withKnownTypes bodyScope intTypes
-            unboxedScope = intScope { ncgUnboxed = Set.union paramSet (ncgUnboxed intScope) }
-            initDecls = concat [ "int64_t " ++ pv ++ " = (" ++ ic ++ ").as.i; "
-                               | (pv, ic) <- zip paramVars initCs ]
-            arenaMarkVar = label ++ "_am"
-        bodyC <- nTailBodyToIntC unboxedScope loopName (length params) paramVars label loopBody
+        -- Unboxed loop, guarded at runtime: it only runs while every loop
+        -- variable is a plain MI_INT (resp. MI_FLOAT).  Otherwise -- or, for
+        -- int loops, when a value stops fitting in int64 -- the current
+        -- values are re-boxed and the generic MiVal loop takes over, so
+        -- results always match the unoptimized semantics.
+        initDecls <- evalInits
+        let (cty, tyTag, field, boxFn) = if bodyIsInt
+              then ("int64_t", "MI_INT", "i", "mi_int")
+              else ("double", "MI_FLOAT", "f", "mi_float")
+            deopt = label ++ "_deopt"
+            done = label ++ "_done"
+            guardC = intercalate " && " [iv ++ ".type == " ++ tyTag | iv <- initVars]
+            unboxDecls = concat [ cty ++ " " ++ pv ++ " = " ++ iv ++ ".as." ++ field ++ "; "
+                                | (pv, iv) <- zip paramVars initVars ]
+            rebox = concat [ iv ++ " = " ++ boxFn ++ "(" ++ pv ++ "); "
+                           | (pv, iv) <- zip paramVars initVars ]
+            pTypes = [(p, if bodyIsInt then NInt else NFloat) | p <- params]
+            unboxedScope = (withKnownTypes bodyScope pTypes)
+              { ncgUnboxed = Set.union paramSet (ncgUnboxed bodyScope)
+              , ncgDeopt = if bodyIsInt then Just deopt else ncgDeopt bodyScope }
+        bodyC <- if bodyIsInt
+          then nTailBodyToIntC unboxedScope loopName nparams paramVars label loopBody
+          else nTailBodyToFloatC unboxedScope loopName nparams paramVars label loopBody
+        genericC <- genericLoop (map (const NUnknown) params) initVars
         pure $ "({ " ++ initDecls ++ "MiVal " ++ resultVar ++ "; " ++
+               "if (" ++ guardC ++ ") { " ++ unboxDecls ++
                "MiArenaMark " ++ arenaMarkVar ++ " = mi_arena_mark(); " ++
                label ++ ": " ++ resultVar ++ " = " ++ bodyC ++ "; " ++
-               resultVar ++ "; })"
-      else if bodyIsFloat
-      then do
-        -- Fully unboxed float loop: double variables, direct arithmetic
-        initCs <- mapM (nExprToC st) initArgs
-        let floatTypes = [(p, NFloat) | p <- params]
-            floatScope = withKnownTypes bodyScope floatTypes
-            unboxedScope = floatScope { ncgUnboxed = Set.union paramSet (ncgUnboxed floatScope) }
-            initDecl pv ic arg = case inferType st arg of
-              NInt   -> "double " ++ pv ++ " = (double)(" ++ ic ++ ").as.i; "
-              NFloat -> "double " ++ pv ++ " = (" ++ ic ++ ").as.f; "
-              -- Unknown type: check at runtime (int args need .as.i cast, not .as.f)
-              _      -> "double " ++ pv ++ " = (" ++ ic ++ ").type == MI_INT ? (double)(" ++ ic ++ ").as.i : (" ++ ic ++ ").as.f; "
-            initDecls = concat [ initDecl pv ic arg
-                               | (pv, ic, arg) <- zip3 paramVars initCs initArgs ]
-            arenaMarkVar = label ++ "_am"
-        bodyC <- nTailBodyToFloatC unboxedScope loopName (length params) paramVars label loopBody
-        pure $ "({ " ++ initDecls ++ "MiVal " ++ resultVar ++ "; " ++
-               "MiArenaMark " ++ arenaMarkVar ++ " = mi_arena_mark(); " ++
-               label ++ ": " ++ resultVar ++ " = " ++ bodyC ++ "; " ++
-               resultVar ++ "; })"
+               "goto " ++ done ++ "; " ++
+               (if bodyIsInt then deopt ++ ": " ++ rebox else "") ++
+               "} " ++
+               resultVar ++ " = " ++ genericC ++ "; " ++
+               done ++ ": " ++ popInits ++ resultVar ++ "; })"
       else do
-        -- Standard MiVal loop — but propagate any known types for params
-        let paramTypes = [(p, inferType st arg) | (p, arg) <- zip params initArgs]
-            typedScope = withKnownTypes bodyScope paramTypes
-            arenaMarkVar = label ++ "_am"
         initCs <- mapM (nExprToC st) initArgs
-        bodyC <- nTailBodyToC typedScope loopName (length params) paramVars label loopBody
-        -- Interleave init declarations with GC root registration so that
-        -- evaluating a later init arg can't collect an earlier arg's arena data
-        let initDecls = concat [ "MiVal " ++ pv ++ " = " ++ ic ++ "; " ++
-                                 "mi_gc_root_push(&" ++ pv ++ "); "
-                               | (pv, ic) <- zip paramVars initCs ]
-            rootPop = "mi_nenv_pop_mark(); mi_gc_root_count -= " ++ show (length paramVars) ++ "; "
-            gcCheck = "if (mi_arena_total > mi_arena_gc_next) mi_gc_collect_arena(); "
-        pure $ "({ " ++ initDecls ++ "MiVal " ++ resultVar ++ "; " ++
-               "mi_nenv_push_mark(); " ++
-               "MiArenaMark " ++ arenaMarkVar ++ " = mi_arena_mark(); " ++
-               label ++ ": " ++ gcCheck ++ resultVar ++ " = " ++ bodyC ++ "; " ++
-               rootPop ++ resultVar ++ "; })"
+        genericLoop (map (inferType st) initArgs) initCs
+  where
+    -- Standard MiVal loop.  A parameter's known type is propagated only if
+    -- every tail call preserves it, not just the initial argument.
+    genericLoop initTypes initCs = do
+      Just (loopName, params, _, loopBody) <- pure (matchNativeTailLoop (With body bindings))
+      gid <- freshId st
+      let glabel = "_tco_" ++ show gid
+          gParamVars = [glabel ++ "_" ++ show i | i <- [0::Int .. length params - 1]]
+          gResultVar = "_tco_res_" ++ show gid
+          gScope = withScope st (Map.fromList (zip params gParamVars))
+          paramTypes = stableParamTypes gScope loopName params loopBody initTypes
+          typedScope = withKnownTypes gScope [(p, t) | (p, t) <- paramTypes, t /= NUnknown]
+          gMark = glabel ++ "_am"
+      bodyC <- nTailBodyToC typedScope loopName (length params) gParamVars glabel loopBody
+      -- Interleave init declarations with GC root registration so that
+      -- evaluating a later init arg can't collect an earlier arg's arena data
+      let initDecls = concat [ "MiVal " ++ pv ++ " = " ++ ic ++ "; " ++
+                               "mi_gc_root_push(&" ++ pv ++ "); "
+                             | (pv, ic) <- zip gParamVars initCs ]
+          rootPop = "mi_nenv_pop_mark(); mi_gc_root_count -= " ++ show (length gParamVars) ++ "; "
+          gcCheck = "if (mi_arena_total > mi_arena_gc_next) mi_gc_collect_arena(); "
+      pure $ "({ " ++ initDecls ++ "MiVal " ++ gResultVar ++ "; " ++
+             "mi_nenv_push_mark(); " ++
+             "MiArenaMark " ++ gMark ++ " = mi_arena_mark(); " ++
+             glabel ++ ": " ++ gcCheck ++ gResultVar ++ " = " ++ bodyC ++ "; " ++
+             rootPop ++ gResultVar ++ "; })"
 
 nExprToC st (With body bindings) = do
   let runtimeBs = filter (not . skipBinding) bindings
@@ -856,11 +887,11 @@ emitCondCheck st cond = case inferType st cond of
 -- emit direct C with fast-path for int operands.
 nativeBinop :: Text -> String -> String -> String
 nativeBinop op lc rc = case op of
-  "+"  -> intFastMath "+" lc rc
-  "-"  -> intFastMath "-" lc rc
-  "*"  -> intFastMath "*" lc rc
-  "/"  -> intFastMath "/" lc rc
-  "%"  -> intFastMath "%" lc rc
+  "+"  -> intFastOverflow "add" lc rc
+  "-"  -> intFastOverflow "sub" lc rc
+  "*"  -> intFastOverflow "mul" lc rc
+  "/"  -> intFastDiv "/" lc rc
+  "%"  -> intFastDiv "%" lc rc
   "==" -> intFastCmp "==" lc rc
   "/=" -> intFastCmp "!=" lc rc
   "<"  -> intFastCmp "<" lc rc
@@ -872,9 +903,17 @@ nativeBinop op lc rc = case op of
   where
     -- Fast path: if both operands are MI_INT, do the op directly.
     -- Uses statement expression to avoid evaluating operands twice.
-    intFastMath cop a b =
+    -- + - *: on int64 overflow, defer to mi_binop which promotes to bignum.
+    intFastOverflow bop a b =
+      "({ MiVal _a = " ++ a ++ ", _b = " ++ b ++ "; int64_t _r; " ++
+      "_a.type == MI_INT && _b.type == MI_INT && " ++
+      "!__builtin_" ++ bop ++ "_overflow(_a.as.i, _b.as.i, &_r) ? " ++
+      "mi_int(_r) : " ++
+      "mi_binop(" ++ cStringLit (T.unpack op) ++ ", _a, _b); })"
+    -- / %: divisor 0 (error) and -1 (INT64_MIN overflow) go through mi_binop.
+    intFastDiv cop a b =
       "({ MiVal _a = " ++ a ++ ", _b = " ++ b ++ "; " ++
-      "_a.type == MI_INT && _b.type == MI_INT ? " ++
+      "_a.type == MI_INT && _b.type == MI_INT && _b.as.i != 0 && _b.as.i != -1 ? " ++
       "mi_int(_a.as.i " ++ cop ++ " _b.as.i) : " ++
       "mi_binop(" ++ cStringLit (T.unpack op) ++ ", _a, _b); })"
     intFastCmp cop a b =
@@ -1025,12 +1064,20 @@ emitFlatFn st name allParams innerBody = do
 -- | Check if an expression is guaranteed to produce an int value,
 -- given a set of variable names known to be int-typed.
 isKnownInt :: Set.Set Text -> Expr -> Bool
-isKnownInt _    (IntLit _) = True
+isKnownInt _    (IntLit n) = n >= toInteger (minBound :: Int64) && n <= toInteger (maxBound :: Int64)
 isKnownInt ints (Name n)   = Set.member n ints
 isKnownInt ints (BinOp op l r)
   | op `elem` ["+","-","*","/","%","==","/=","<",">","<=",">="]
   = isKnownInt ints l && isKnownInt ints r
 isKnownInt _ _ = False
+
+-- | Literals, names and builtin operators over them: no calls, so evaluating
+-- it twice has no observable effect.
+isSimpleOperand :: Expr -> Bool
+isSimpleOperand (IntLit _) = True
+isSimpleOperand (Name _) = True
+isSimpleOperand (BinOp op l r) = isBuiltinOp op && op /= ":" && isSimpleOperand l && isSimpleOperand r
+isSimpleOperand _ = False
 
 -- | Check that an expression contains no float literals.
 -- Used to reject int-typed TCO loops when conditions compare against floats.
@@ -1048,7 +1095,9 @@ isIntBody ints funcName nparams = go
   where
     go (Case scrut alts)
       | Just (cond, thenBr, elseBr) <- matchTruthiness scrut alts
-      = noFloatLits cond && go thenBr && go elseBr
+      -- The condition must be side-effect free: on overflow the unboxed loop
+      -- re-runs the current iteration in the generic loop.
+      = noFloatLits cond && isSimpleOperand cond && go thenBr && go elseBr
     go (Case scrut alts)
       -- Non-truthiness case: scrutinee must be int, patterns must be int-compatible
       | isKnownInt ints scrut
@@ -1067,19 +1116,49 @@ isIntBody ints funcName nparams = go
     isIntAlt _ = False
 
 -- | Emit an expression as an int64_t value (no MiVal boxing).
--- Only valid when the expression is known to produce MI_INT.
+-- Only used inside unboxed int loops (ncgDeopt is set): whenever the result
+-- would not be a plain int64 -- arithmetic overflow (needs a bignum), a zero
+-- or -1 divisor, or a non-MI_INT operand -- control jumps to the loop's
+-- deopt label, which re-runs the iteration in the generic MiVal loop.
 nExprToInt :: NCGState -> Expr -> IO String
-nExprToInt _  (IntLit n) = pure (show n)
-nExprToInt st (Name n) = case Map.lookup n (ncgScope st) of
-  Just cname -> pure cname
-  Nothing    -> pure $ "/* unbound " ++ T.unpack n ++ " */ 0"
-nExprToInt st (BinOp op l r) = do
-  lc <- nExprToInt st l
-  rc <- nExprToInt st r
-  pure $ "(" ++ lc ++ " " ++ intCOp op ++ " " ++ rc ++ ")"
+nExprToInt _  (IntLit n)
+  | n >= toInteger (minBound :: Int64) && n <= toInteger (maxBound :: Int64) = pure (cIntLit n)
+nExprToInt st (Name n)
+  | Set.member n (ncgUnboxed st), Just cname <- Map.lookup n (ncgScope st) = pure cname
+nExprToInt st (BinOp op l r)
+  | op `elem` ["==","/=","<",">","<=",">="] = do
+    lc <- nExprToInt st l
+    rc <- nExprToInt st r
+    pure $ "(int64_t)(" ++ lc ++ " " ++ intCOp op ++ " " ++ rc ++ ")"
+  | Just bop <- lookup op [("+","add"),("-","sub"),("*","mul")] = do
+    lc <- nExprToInt st l
+    rc <- nExprToInt st r
+    pure $ "({ int64_t _r; if (__builtin_" ++ bop ++ "_overflow(" ++ lc ++ ", " ++ rc ++
+           ", &_r)) goto " ++ deoptLabel st ++ "; _r; })"
+  | op == "/" || op == "%" = do
+    lc <- nExprToInt st l
+    rc <- nExprToInt st r
+    cid <- freshId st
+    let dv = "_dv" ++ show cid
+    pure $ "({ int64_t " ++ dv ++ " = " ++ rc ++ "; if (" ++ dv ++ " == 0 || " ++ dv ++
+           " == -1) goto " ++ deoptLabel st ++ "; (" ++ lc ++ ") " ++ intCOp op ++ " " ++ dv ++ "; })"
 nExprToInt st expr = do
   c <- nExprToC st expr
-  pure $ "(" ++ c ++ ").as.i"
+  cid <- freshId st
+  let v = "_iv" ++ show cid
+  pure $ "({ MiVal " ++ v ++ " = " ++ c ++ "; if (" ++ v ++ ".type != MI_INT) goto " ++
+         deoptLabel st ++ "; " ++ v ++ ".as.i; })"
+
+deoptLabel :: NCGState -> String
+deoptLabel st = case ncgDeopt st of
+  Just l  -> l
+  Nothing -> error "nExprToInt used outside an unboxed int loop"
+
+-- | An int64 C literal (INT64_MIN cannot be written directly as a literal).
+cIntLit :: Integer -> String
+cIntLit n
+  | n == toInteger (minBound :: Int64) = "INT64_MIN"
+  | otherwise = show n ++ "LL"
 
 intCOp :: Text -> String
 intCOp "==" = "=="; intCOp "/=" = "!="; intCOp "<" = "<"; intCOp ">" = ">"
@@ -1106,25 +1185,20 @@ isFloatBody floats funcName nparams = go
     go (Case scrut alts)
       | Just (_, thenBr, elseBr) <- matchTruthiness scrut alts
       = go thenBr && go elseBr
-    go (Case scrut alts)
-      | isKnownFloat floats scrut || isKnownInt (Set.empty) scrut
-      , all isNumAlt alts = all (\(Alt _ _ b) -> go b) alts
-      | otherwise = False
+    -- (Non-truthiness cases are not supported by nTailBodyToFloatC.)
+    go (Case _ _) = False
     go (With b bs)
       = all (\bi -> isKnownFloat floats (bindBody bi) || isKnownInt Set.empty (bindBody bi)) bs && go b
     go e
+      -- Every argument must be a float for certain (a bare int literal would
+      -- make the parameter an int, with int semantics, in the generic loop).
       | Just args <- matchCallChain funcName e
-      , length args == nparams = all (isKnownFloat floats) args
+      , length args == nparams = all (isFloatStrict floats) args
     go e = isKnownFloat floats e
-
-    isNumAlt (Alt (PLit (IntLit _)) _ _) = True
-    isNumAlt (Alt (PLit (FloatLit _)) _ _) = True
-    isNumAlt (Alt PWild _ _) = True
-    isNumAlt _ = False
 
 -- | Emit an expression as a double value (no MiVal boxing)
 nExprToFloat :: NCGState -> Expr -> IO String
-nExprToFloat _ (FloatLit f) = pure (show f)
+nExprToFloat _ (FloatLit f) = pure (cDoubleLit f)
 nExprToFloat _ (IntLit n)   = pure (show n ++ ".0")
 nExprToFloat st (Name n)
   | Set.member n (ncgUnboxed st) =
@@ -1134,17 +1208,37 @@ nExprToFloat st (Name n)
   | otherwise = do
     c <- nExprToC st (Name n)
     pure $ miAsFloat c
-nExprToFloat st (BinOp op l r) = do
-  lc <- nExprToFloat st l
-  rc <- nExprToFloat st r
-  pure $ "(" ++ lc ++ " " ++ floatCOp op ++ " " ++ rc ++ ")"
+nExprToFloat st (BinOp op l r)
+  -- Only genuinely float arithmetic may be done in double; an all-int
+  -- subexpression (e.g. `n / 2` on an int) keeps int semantics via nExprToC.
+  | isFloatStrict (knownFloatSet st) (BinOp op l r) = do
+    lc <- nExprToFloat st l
+    rc <- nExprToFloat st r
+    pure $ floatArith op lc rc
 nExprToFloat st expr = do
   c <- nExprToC st expr
   pure $ miAsFloat c
 
--- | Safe MiVal-to-double conversion: handles both MI_INT and MI_FLOAT at runtime.
+-- | Safe MiVal-to-double conversion: handles every numeric representation at
+-- runtime and raises a type error otherwise (evaluates c exactly once).
 miAsFloat :: String -> String
-miAsFloat c = "((" ++ c ++ ").type == MI_INT ? (double)(" ++ c ++ ").as.i : (" ++ c ++ ").as.f)"
+miAsFloat c = "mi_as_double(" ++ c ++ ")"
+
+-- | Emit a double arithmetic or comparison (IEEE semantics: x / 0.0 is inf/nan).
+floatArith :: Text -> String -> String -> String
+floatArith op lc rc = "(" ++ lc ++ " " ++ floatCOp op ++ " " ++ rc ++ ")"
+
+-- | Is this expression float-valued for certain, given the set of names
+-- known to hold doubles?  Unlike isKnownFloat, int literals don't count
+-- on their own: an arithmetic op is float only if some operand is float.
+isFloatStrict :: Set.Set Text -> Expr -> Bool
+isFloatStrict _      (FloatLit _) = True
+isFloatStrict floats (Name n)     = Set.member n floats
+isFloatStrict floats (BinOp op l r)
+  | op `elem` ["+","-","*","/"]
+  = isKnownFloat floats l && isKnownFloat floats r
+    && (isFloatStrict floats l || isFloatStrict floats r)
+isFloatStrict _ _ = False
 
 floatCOp :: Text -> String
 floatCOp "+" = "+"; floatCOp "-" = "-"; floatCOp "*" = "*"; floatCOp "/" = "/"
@@ -1154,7 +1248,7 @@ floatCOp op = error $ "floatCOp: unsupported " ++ T.unpack op
 
 -- | Emit expression as a bare double, handling both unboxed and MiVal variables correctly.
 safeExprToFloat :: NCGState -> Expr -> NType -> IO String
-safeExprToFloat _ (FloatLit f) _ = pure (show f)
+safeExprToFloat _ (FloatLit f) _ = pure (cDoubleLit f)
 safeExprToFloat _ (IntLit n)   _ = pure (show n ++ ".0")
 safeExprToFloat st (Name n) NFloat
   | Set.member n (ncgUnboxed st) =
@@ -1163,12 +1257,13 @@ safeExprToFloat st (Name n) NFloat
       Nothing    -> pure "0.0"
   | otherwise = do c <- nExprToC st (Name n); pure $ "(" ++ c ++ ").as.f"
 safeExprToFloat st expr NInt = do c <- nExprToC st expr; pure $ "(double)(" ++ c ++ ").as.i"
-safeExprToFloat st (BinOp op l r) _ = do
+safeExprToFloat st (BinOp op l r) NFloat
+  | op `elem` ["+","-","*","/"] = do
   let lt = inferType st l
       rt = inferType st r
   lc <- safeExprToFloat st l lt
   rc <- safeExprToFloat st r rt
-  pure $ "(" ++ lc ++ " " ++ floatCOp op ++ " " ++ rc ++ ")"
+  pure $ floatArith op lc rc
 safeExprToFloat st expr NUnknown = do c <- nExprToC st expr; pure $ miAsFloat c
 safeExprToFloat st expr _ = do c <- nExprToC st expr; pure $ "(" ++ c ++ ").as.f"
 
@@ -1266,10 +1361,32 @@ nTailBodyToFloatC st funcName nparams paramVars label (With body bindings) = do
       pure $ "({ " ++ concat bindDecls ++ bodyC ++ "; })"
 
 nTailBodyToFloatC st _ _ _ _ expr
-  | isKnownFloat (knownFloatSet st) expr = do
+  | isFloatStrict (knownFloatSet st) expr = do
     c <- nExprToFloat st expr
     pure $ "mi_float(" ++ c ++ ")"
   | otherwise = nExprToC st expr
+
+-- | Types of loop parameters that hold on every iteration: start from the
+-- initial arguments' types and drop any that some recursive call's argument
+-- doesn't preserve, until nothing changes.
+stableParamTypes :: NCGState -> Text -> [Text] -> Expr -> [NType] -> [(Text, NType)]
+stableParamTypes st funcName params body = go
+  where
+    calls = [args | args <- collectSelfCalls funcName body, length args == length params]
+    go tys =
+      let st' = withKnownTypes st [(p, t) | (p, t) <- zip params tys, t /= NUnknown]
+          tys' = [ if t /= NUnknown && all (\args -> inferType st' (args !! i) == t) calls
+                     then t else NUnknown
+                 | (i, t) <- zip [0..] tys ]
+      in if tys' == tys then zip params tys else go tys'
+
+-- | All call chains to funcName anywhere in an expression (over-approximation
+-- of the recursive calls; shadowing is ignored, which only makes it stricter).
+collectSelfCalls :: Text -> Expr -> [[Expr]]
+collectSelfCalls funcName = go
+  where
+    go e = here e ++ concatMap go (exprChildren e)
+    here e = maybe [] pure (matchCallChain funcName e)
 
 -- | Match a tail-recursive With pattern produced by wrapTailRecBindings.
 -- Returns (loopName, paramNames, initArgExprs, loopBody)
@@ -1550,7 +1667,7 @@ emitBindings st bindings = do
 -- | Operators handled by the C runtime's mi_binop
 isBuiltinOp :: Text -> Bool
 isBuiltinOp op = op `elem`
-  [ "+", "-", "*", "/", "%", "<", ">", "<=", ">=", "==", "/="
+  [ "+", "-", "*", "/", "%", "**", "<", ">", "<=", ">=", "==", "/="
   , ":" ]
 
 -- | Skip type/trait/doc/parse annotations and module refs
@@ -1588,6 +1705,10 @@ isMainBinding b = bindName b == "main" &&
     isLam _         = False
 
 -- | Built-in functions registered in main()
+-- | Names the generated runtime binds as builtins.
+runtimeBuiltinNames :: Set.Set Text
+runtimeBuiltinNames = Set.fromList (map (T.pack . fst) builtinEntries)
+
 builtinEntries :: [(String, String)]
 builtinEntries =
   [ ("if",          "mi_native(mi_builtin_if)")

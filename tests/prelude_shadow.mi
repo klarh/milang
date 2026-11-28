@@ -5,16 +5,17 @@ concat a b = len a + len b
 
 main world =
   -- User's concat works for user code
-  assert "user concat" (concat "hi" "world" == 7)
+  a = assert "user concat" (concat "hi" "world" == 7) world
 
   -- Prelude's push still works (uses internal concat, not user's)
   items = push [1, 2, 3] 4
-  assert "push works" (len items == 4)
+  b = assert "push works" (len items == 4) world
 
   -- Prelude's sortBy still works
   sorted = sortBy (\a b -> a - b) [3, 1, 2]
-  assert "sortBy works" (len sorted == 3)
+  c = assert "sortBy works" (len sorted == 3) world
 
-  0
+  -- Exit code: number of failed assertions
+  a + b + c
 
-assert msg cond = if cond 0 (error msg)
+assert msg cond world = if cond 0 (world.io.println ("FAIL: " + msg) + 1)

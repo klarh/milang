@@ -108,6 +108,22 @@ data Alt = Alt
   , altBody  :: Expr
   } deriving (Show, Eq)
 
+-- | Immediate subexpressions (binding bodies, case guards and bodies, ...).
+exprChildren :: Expr -> [Expr]
+exprChildren (BinOp _ l r) = [l, r]
+exprChildren (App f x) = [f, x]
+exprChildren (Lam _ b) = [b]
+exprChildren (Record _ bs) = map bindBody bs
+exprChildren (FieldAccess e _) = [e]
+exprChildren (Namespace bs) = map bindBody bs
+exprChildren (Case sc alts) = sc : concat [maybe [] pure g ++ [b] | Alt _ g b <- alts]
+exprChildren (Thunk e) = [e]
+exprChildren (ListLit es) = es
+exprChildren (With e bs) = e : map bindBody bs
+exprChildren (Quote e) = [e]
+exprChildren (Splice e) = [e]
+exprChildren _ = []
+
 -- ── Pretty printing ───────────────────────────────────────────────
 
 prettyExpr :: Int -> Expr -> String

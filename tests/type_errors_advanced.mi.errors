@@ -6,7 +6,6 @@ bad_nested: expected Int, got Str
 # Division by zero (compile-time constants)
 bad_div: division by zero
 bad_mod: division by zero
-bad_fdiv: division by zero
 
 # String arithmetic errors
 bad_mul: cannot multiply string

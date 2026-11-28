@@ -1,0 +1,6 @@
+-- References to undefined names are reported at compile time, with the
+-- binding's location, even on code paths that never run
+helper x = if (x > 100) (frobnicate x) x
+
+main world =
+  world.io.println (helper (len world.argv))

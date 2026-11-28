@@ -1,0 +1,4 @@
+-- Integer modulo by a runtime zero is an error
+main world =
+  zero = len world.argv - 1
+  world.io.println (10 % zero)

@@ -4,7 +4,7 @@ module Main where
 
 import System.Exit (exitFailure, exitWith, ExitCode(..))
 import System.IO (hPutStrLn, stderr, withFile, IOMode(..), stdout, hFlush, hSetBuffering, BufferMode(..))
-import System.Process (readProcessWithExitCode)
+import System.Process (readProcessWithExitCode, createProcess, proc, waitForProcess, CreateProcess(delegate_ctlc))
 import System.Directory (removeFile, doesFileExist, getCurrentDirectory, findExecutable, canonicalizePath, makeAbsolute)
 import System.Info (os, arch)
 import System.FilePath (dropExtension, takeDirectory, takeExtension, takeBaseName, (</>), normalise)
@@ -16,7 +16,7 @@ import qualified Data.Text.IO as TIO
 import qualified Data.Set as Set
 import qualified Data.Map.Strict as Map
 import Data.IORef
-import Data.List (nub, isPrefixOf, isInfixOf, sort)
+import Data.List (nub, isPrefixOf, isInfixOf, sort, sortOn)
 import Control.Exception (catch, IOException)
 import Data.Aeson.Encode.Pretty (encodePretty)
 import Options.Applicative
@@ -24,10 +24,10 @@ import Options.Applicative
 import Core.Syntax
 import Core.Parser (parseProgram, parseExpr)
 import Text.Megaparsec (errorBundlePretty)
-import Core.Reduce (reduce, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, exprFreeVars)
+import Core.Reduce (reduce, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars)
 import Core.Codegen (codegen)
 import Core.Optimize (optimize)
-import Core.NativeCodegen (nativeCodegen)
+import Core.NativeCodegen (nativeCodegen, runtimeBuiltinNames)
 import Core.Prelude (preludeBindings)
 import Core.CHeader (parseCHeader, parseCHeaderInclude, CFunSig(..), CEnumConst(..))
 import Core.Remote (fetchRemote, hashFile, hashBytes, isURL, urlDirName, resolveURL)
@@ -301,13 +301,54 @@ loadAndReduce cc noCache file = do
       fmtWarn (TraitWarning pos name msg) =
         (pos, T.unpack name <> ": " <> T.unpack msg)
       fmtWarn (GeneralWarning pos msg) = (pos, T.unpack msg)
-      msgs = dedupByLine (map fmtWarn userWarns)
+      msgs = dedupByLine (map fmtWarn userWarns ++ unboundNameErrors reduced)
   mapM_ (\(pos, msg) -> hPutStrLn stderr $ "error: " ++ fmtLoc file pos ++ ": " ++ msg) msgs
   if not (null msgs)
     then do
       hPutStrLn stderr $ show (length msgs) ++ " error(s)"
       exitFailure
     else pure (reduced, li)
+
+-- | Names a user binding refers to that are bound nowhere (not a local, a
+-- top-level binding, or a builtin).  Without this check they only surface
+-- at runtime -- and only if the code path executes.
+unboundNameErrors :: Expr -> [(Maybe SrcPos, String)]
+unboundNameErrors (Namespace bs) = go Set.empty perBinding
+  where
+    perBinding =
+      [ (b, names)
+      | b <- sortOn (fmap (\p -> (srcLine p, srcCol p)) . bindPos) bs
+      , bindDomain b `elem` [Value, Lazy]
+      , maybe False (not . ("<prelude>" `isPrefixOf`) . srcFile) (bindPos b)
+      , not (hasMeta (bindBody b))
+      , let names = filter isCheckable . Set.toList $
+              Set.difference (Set.difference (exprFreeVars (wrapLams (bindParams b) (bindBody b))) topNames) knownNames
+      ]
+    -- Report each name once, at its first binding: inlining copies a
+    -- function's body (and its bad reference) into its callers.
+    go _ [] = []
+    go seen ((b, names) : rest) =
+      let new = filter (`Set.notMember` seen) names
+          seen' = Set.union seen (Set.fromList names)
+      in [ (bindPos b, T.unpack (bindName b) ++ ": undefined name" ++ plural new ++ ": " ++
+                       T.unpack (T.intercalate ", " new))
+         | not (null new) ] ++ go seen' rest
+    topNames = Set.fromList (map bindName bs)
+    knownNames = Set.unions [ Map.keysSet (envMap builtinEnv), builtinNames, nativeBuiltinNames
+                            , runtimeBuiltinNames, Set.fromList ["world"] ]
+    wrapLams ps body = foldr Lam body ps
+    -- Capitalized names are auto-constructors; "__" names are compiler-internal.
+    isCheckable n = case T.uncons n of
+      Just (c, _) -> not (c >= 'A' && c <= 'Z') && not ("__" `T.isPrefixOf` n) && n /= "_"
+      Nothing -> False
+    plural [_] = ""
+    plural _ = "s"
+    -- Quoted code legitimately mentions names that aren't in scope.
+    hasMeta e = case e of
+      Quote _ -> True
+      Splice _ -> True
+      _ -> any hasMeta (exprChildren e)
+unboundNameErrors _ = []
 
 -- | Check if a warning originates from the prelude
 isPreludeWarning :: Warning -> Bool
@@ -991,15 +1032,35 @@ cmdRun cc noCache opts = do
       when existsC $ removeFile cFile
       exitFailure
   exeToRun <- findExisting candidates
-  (runExit, runOut, runErr) <- readProcessWithExitCode exeToRun (runArgs opts) ""
+  runExit <- runProgram exeToRun (runArgs opts)
   -- cleanup
   unless (runKeepC opts) $ do
     existsC2 <- doesFileExist cFile
     when existsC2 $ removeFile cFile
   mapM_ (\p -> do ex <- doesFileExist p; when ex $ removeFile p) candidates
-  putStr runOut
-  if not (null runErr) then hPutStrLn stderr runErr else pure ()
   exitWith runExit
+
+-- | Run a compiled program with the terminal's stdin/stdout/stderr, so it can
+-- read input and its output streams in order.  A death by signal is reported
+-- (the shell would normally do this) and mapped to the usual 128+N status.
+runProgram :: FilePath -> [String] -> IO ExitCode
+runProgram exe args = do
+  hFlush stdout
+  (_, _, _, ph) <- createProcess (proc exe args) { delegate_ctlc = True }
+  ec <- waitForProcess ph
+  case ec of
+    ExitFailure n | n < 0 -> do
+      let sig = negate n
+      hPutStrLn stderr $ "error: program terminated by signal " ++ show sig ++ signalHint sig
+      pure (ExitFailure (128 + sig))
+    _ -> pure ec
+  where
+    signalHint 11 = " (segmentation fault)"
+    signalHint 8  = " (arithmetic exception)"
+    signalHint 6  = " (aborted)"
+    signalHint 9  = " (killed)"
+    signalHint 2  = " (interrupted)"
+    signalHint _  = ""
 
 -- | Emit C using native function codegen
 cmdCompileNative :: String -> Bool -> CompileOpts -> IO ()
@@ -1072,13 +1133,11 @@ cmdRunNative cc noCache opts = do
       when existsC $ removeFile cFile
       exitFailure
   exeToRun <- findExisting candidates
-  (runExit, runOut, runErr) <- readProcessWithExitCode exeToRun (runArgs opts) ""
+  runExit <- runProgram exeToRun (runArgs opts)
   unless (runKeepC opts) $ do
     existsC2 <- doesFileExist cFile
     when existsC2 $ removeFile cFile
   mapM_ (\p -> do ex <- doesFileExist p; when ex $ removeFile p) candidates
-  putStr runOut
-  if not (null runErr) then hPutStrLn stderr runErr else pure ()
   exitWith runExit
 
 -- ── REPL ─────────────────────────────────────────────────────────

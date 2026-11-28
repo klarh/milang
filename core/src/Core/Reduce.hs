@@ -568,8 +568,6 @@ reduceD d env (Splice e) =
               Just expr -> reduceD d env expr
               Nothing   -> Splice val  -- can't splice non-AST value
 
-reduceD _ _ (Error msg) = Error msg
-
 -- CFunction is already fully concrete
 reduceD _ _ e@(CFunction {}) = e
 
@@ -928,9 +926,10 @@ tryBuiltin1 d env "toLower" x = case reduceD d env x of
   _           -> Nothing
 tryBuiltin1 d env "toString" x = case reduceD d env x of
   IntLit n      -> Just $ StringLit (T.pack (show n))
-  FloatLit f    -> Just $ StringLit (T.pack (show f))
   SizedInt n _ _ -> Just $ StringLit (T.pack (show n))
-  SizedFloat f _ -> Just $ StringLit (T.pack (show f))
+  -- Floats are deliberately not folded: their text comes from the C runtime's
+  -- formatter (see mi_fmt_double), and leaving the call to the runtime keeps
+  -- the output identical whether or not an expression was constant.
   StringLit s   -> Just $ StringLit s
   Record "Nil" [] -> Just $ StringLit "[]"
   Record tag [] -> Just $ StringLit tag
@@ -979,14 +978,16 @@ reduceBinOp :: Text -> Expr -> Expr -> Expr
 reduceBinOp "+"  l r | Just a <- intVal l, Just b <- intVal r = sizedIntResult (a + b) l r
 reduceBinOp "-"  l r | Just a <- intVal l, Just b <- intVal r = sizedIntResult (a - b) l r
 reduceBinOp "*"  l r | Just a <- intVal l, Just b <- intVal r = sizedIntResult (a * b) l r
-reduceBinOp "/"  l r | Just a <- intVal l, Just b <- intVal r, b /= 0 = sizedIntResult (div a b) l r
-reduceBinOp "%"  l r | Just a <- intVal l, Just b <- intVal r, b /= 0 = sizedIntResult (mod a b) l r
+-- Integer division truncates toward zero (C semantics), matching the runtime.
+reduceBinOp "/"  l r | Just a <- intVal l, Just b <- intVal r, b /= 0 = sizedIntResult (quot a b) l r
+reduceBinOp "%"  l r | Just a <- intVal l, Just b <- intVal r, b /= 0 = sizedIntResult (rem a b) l r
 reduceBinOp "**" l r | Just a <- intVal l, Just b <- intVal r, b >= 0  = sizedIntResult (a ^ b) l r
 -- Float × Float (handles both FloatLit and SizedFloat)
 reduceBinOp "+"  l r | Just a <- floatVal l, Just b <- floatVal r = sizedFloatResult (a + b) l r
 reduceBinOp "-"  l r | Just a <- floatVal l, Just b <- floatVal r = sizedFloatResult (a - b) l r
 reduceBinOp "*"  l r | Just a <- floatVal l, Just b <- floatVal r = sizedFloatResult (a * b) l r
-reduceBinOp "/"  l r | Just a <- floatVal l, Just b <- floatVal r, b /= 0 = sizedFloatResult (a / b) l r
+-- (IEEE semantics: dividing by 0.0 gives an infinity or NaN, as at runtime)
+reduceBinOp "/"  l r | Just a <- floatVal l, Just b <- floatVal r = sizedFloatResult (a / b) l r
 -- String concat
 reduceBinOp "+" (StringLit a) (StringLit b) = StringLit (a <> b)
 -- Int comparisons
@@ -1015,14 +1016,31 @@ reduceBinOp ":" hd tl = Record "Cons" [mkBind "head" hd, mkBind "tail" tl]
 -- Division by zero
 reduceBinOp "/" l r | Just _ <- intVal l, Just 0 <- intVal r = Error "division by zero"
 reduceBinOp "%" l r | Just _ <- intVal l, Just 0 <- intVal r = Error "division by zero"
-reduceBinOp "/" l r | Just _ <- floatVal l, Just 0 <- floatVal r = Error "division by zero"
+reduceBinOp "**" l r | Just _ <- intVal l, Just b <- intVal r, b < 0 = Error "negative exponent in integer **"
 -- Type mismatches: string with arithmetic operators
 reduceBinOp op (StringLit _) r | isArith op, Just _ <- intVal r   = Error (T.concat ["cannot ", opVerb op, " string"])
 reduceBinOp op (StringLit _) r | isArith op, Just _ <- floatVal r = Error (T.concat ["cannot ", opVerb op, " string"])
 reduceBinOp op l (StringLit _) | isArith op, Just _ <- intVal l   = Error (T.concat ["cannot ", opVerb op, " string"])
 reduceBinOp op l (StringLit _) | isArith op, Just _ <- floatVal l = Error (T.concat ["cannot ", opVerb op, " string"])
+-- Type mismatches: arithmetic/ordering on records, lists or functions
+reduceBinOp op l r
+  | isArith op || op `elem` ["<", ">", "<=", ">="]
+  , Just ln <- valueKind l, Just rn <- valueKind r
+  , ln `notElem` ["Int", "Float"] || rn `notElem` ["Int", "Float"]
+  , not (ln == "String" && rn == "String")
+  = Error (T.concat ["type error: cannot apply operator ", op, " to ", ln, " and ", rn])
 -- Residual
 reduceBinOp op l r = BinOp op l r
+
+-- | The runtime type name of a fully-known value (as reported by runtime
+-- type errors), or Nothing if the expression isn't a concrete value.
+valueKind :: Expr -> Maybe Text
+valueKind e | Just _ <- intVal e = Just "Int"
+valueKind e | Just _ <- floatVal e = Just "Float"
+valueKind (StringLit _) = Just "String"
+valueKind (Record tag _) = Just (if T.null tag then "record" else tag)
+valueKind (Lam _ _) = Just "function"
+valueKind _ = Nothing
 
 isArith :: Text -> Bool
 isArith op = op `elem` ["+", "-", "*", "/", "%", "**"]
@@ -2397,9 +2415,12 @@ checkExprAgainst tenv pos name expected expr =
 
 -- | Walk an expression and report operand type mismatches
 checkOperands :: TypeEnv -> Maybe SrcPos -> Text -> Expr -> [Warning]
-checkOperands tenv0 pos name expr0 = snd (go tenv0 0 expr0)
+checkOperands tenv0 pos0 name expr0 = snd (go pos0 tenv0 0 expr0)
   where
-    go tenv c (BinOp op l r) =
+    -- `pos` is the innermost enclosing binding with a source position, so an
+    -- error inside a block statement points at that statement's line.
+    bpos pos b = maybe pos Just (bindPos b)
+    go pos tenv c (BinOp op l r) =
       let lt = inferExprE tenv l
           rt = inferExprE tenv r
           (opErrs, c1) = case Map.lookup op tenv of
@@ -2412,10 +2433,10 @@ checkOperands tenv0 pos name expr0 = snd (go tenv0 0 expr0)
                   in (errs1 ++ errs2, c')
                 _ -> ([], c')
             _ -> ([], c)
-          (c2, errs1) = go tenv c1 l
-          (c3, errs2) = go tenv c2 r
+          (c2, errs1) = go pos tenv c1 l
+          (c3, errs2) = go pos tenv c2 r
       in (c3, opErrs ++ errs1 ++ errs2)
-    go tenv c (App f x) =
+    go pos tenv c (App f x) =
       let fty0 = inferExprE tenv f
           xty = inferExprE tenv x
           (fty, c1) = freshenType c fty0
@@ -2437,22 +2458,22 @@ checkOperands tenv0 pos name expr0 = snd (go tenv0 0 expr0)
                  then snd (checkCompatWith Map.empty pos name thenTy elseTy)
                  else []
             _ -> []
-          (c2, errs1) = go tenv c1 f
-          (c3, errs2) = go tenv c2 x
+          (c2, errs1) = go pos tenv c1 f
+          (c3, errs2) = go pos tenv c2 x
       in (c3, argErrs ++ ifErrs ++ errs1 ++ errs2)
-    go tenv c (Lam p body) = go (Map.delete p tenv) c body
-    go tenv c (With body bs)  =
-      let (c1, e1) = go tenv c body
-          (c2, e2) = foldl (\(ci, ei) b -> let (ci', ei') = go tenv ci (bindBody b) in (ci', ei ++ ei')) (c1, []) bs
+    go pos tenv c (Lam p body) = go pos (Map.delete p tenv) c body
+    go pos tenv c (With body bs)  =
+      let (c1, e1) = go pos tenv c body
+          (c2, e2) = foldl (\(ci, ei) b -> let (ci', ei') = go (bpos pos b) tenv ci (bindBody b) in (ci', ei ++ ei')) (c1, []) bs
       in (c2, e1 ++ e2)
-    go tenv c (Case scrut alts) =
-      let (c1, bodyErrs) = foldl (\(ci, ei) (Alt _ _ body) -> let (ci', ei') = go tenv ci body in (ci', ei ++ ei')) (c, []) alts
+    go pos tenv c (Case scrut alts) =
+      let (c1, bodyErrs) = foldl (\(ci, ei) (Alt _ _ body) -> let (ci', ei') = go pos tenv ci body in (ci', ei ++ ei')) (c, []) alts
           exhaustErrs = checkExhaustiveness tenv pos name scrut alts
       in (c1, bodyErrs ++ exhaustErrs)
-    go tenv c (Record _ bs) =
-      foldl (\(ci, ei) b -> let (ci', ei') = go tenv ci (bindBody b) in (ci', ei ++ ei')) (c, []) bs
-    go tenv c (ListLit es) =
-      let (c1, elemErrs) = foldl (\(ci, ei) e -> let (ci', ei') = go tenv ci e in (ci', ei ++ ei')) (c, []) es
+    go pos tenv c (Record _ bs) =
+      foldl (\(ci, ei) b -> let (ci', ei') = go (bpos pos b) tenv ci (bindBody b) in (ci', ei ++ ei')) (c, []) bs
+    go pos tenv c (ListLit es) =
+      let (c1, elemErrs) = foldl (\(ci, ei) e -> let (ci', ei') = go pos tenv ci e in (ci', ei ++ ei')) (c, []) es
           -- Check list element type consistency: all elements should match first
           consistencyErrs = case es of
             (e0:rest) ->
@@ -2464,9 +2485,9 @@ checkOperands tenv0 pos name expr0 = snd (go tenv0 0 expr0)
                       else snd (checkCompatWith Map.empty pos name t0 ti)) rest
             _ -> []
       in (c1, elemErrs ++ consistencyErrs)
-    go tenv c (FieldAccess e _) = go tenv c e
-    go tenv c (Thunk e)       = go tenv c e
-    go _ c _               = (c, [])
+    go pos tenv c (FieldAccess e _) = go pos tenv c e
+    go pos tenv c (Thunk e)       = go pos tenv c e
+    go _ _ c _             = (c, [])
 
 -- | Freshen type variables with a counter to give each call site unique type vars
 freshenType :: Int -> MiType -> (MiType, Int)

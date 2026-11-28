@@ -1,0 +1,4 @@
+-- Integer division by a runtime zero is an error (not 0, not SIGFPE)
+main world =
+  zero = len world.argv - 1
+  world.io.println (10 / zero)
