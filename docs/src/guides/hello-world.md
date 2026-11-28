@@ -49,7 +49,7 @@ A more advanced "Hello World" might greet someone by name, using command-line ar
 ```milang,run
 -- main entrypoint
 main world =
-  name = fromMaybe "World" (at' 1 world.argv)
+  name = default "World" (at' 1 world.argv)
   world.io.println ("Hello, " + name + "!")
 ```
 
@@ -69,7 +69,7 @@ This example shows several concepts:
 
 - `world.argv`: A list of strings from the command line.
 - `at'`: A prelude function to safely get an element from a list by index. It returns a `Maybe` value. (`at'` takes index first; `at` takes list first for use as an operator: `` xs `at` 1 ``).
-- `fromMaybe`: A prelude function that unwraps a `Maybe`, returning a default value if `Nothing`.
+- `default`: A prelude function that unwraps a `Maybe`, returning the given default value if `Nothing` (like Haskell's `fromMaybe`).
 
 This pattern of using helpers to safely extract information is common in Milang.
 
