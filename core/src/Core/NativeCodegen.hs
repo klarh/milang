@@ -1762,7 +1762,7 @@ ffiLibrarySource bridge cfuns = do
     [ "#define MI_NO_CRASH_HANDLER\n", runtimeSource, "\n"
     , unlines (nub (reverse incs)), unlines tagDecls, "\n"
     , concat (reverse defs), "\n", bridge, "\n"
-    , concat [ "MiVal *mi_ffi_value_" ++ show k ++ "(void) { return br_box(" ++ c ++ "); }\n"
+    , concat [ "BR_EXPORT MiVal *mi_ffi_value_" ++ show k ++ "(void) { return br_box(" ++ c ++ "); }\n"
              | (k, c) <- zip [0 :: Int ..] codes ]
     ]
 

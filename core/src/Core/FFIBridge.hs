@@ -2,6 +2,7 @@
 {-# LANGUAGE TemplateHaskell #-}
 {-# LANGUAGE ForeignFunctionInterface #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE CPP #-}
 -- | The C FFI for the interpreter.
 --
 -- A program's C functions are compiled, together with the C runtime and a
@@ -34,8 +35,13 @@ import System.Directory (getCurrentDirectory)
 import System.Exit
 import System.FilePath ((</>))
 import System.IO
-import System.IO.Temp (withSystemTempDirectory)
+import System.IO.Temp (createTempDirectory)
+import System.Directory (getTemporaryDirectory, removeDirectoryRecursive)
+#if defined(mingw32_HOST_OS)
+import qualified System.Win32.DLL as Win32
+#else
 import System.Posix.DynamicLinker
+#endif
 import System.Process (readProcessWithExitCode)
 
 import Core.Eval (FFIHooks(..), noFFI, applyValue, reportError)
@@ -112,10 +118,43 @@ foreign import ccall "wrapper" mkCallFn :: CallFn -> IO (FunPtr CallFn)
 foreign import ccall "wrapper" mkFlush :: IO () -> IO (FunPtr (IO ()))
 foreign import ccall "stdlib.h exit" c_exit :: CInt -> IO ()
 
-loadBridge :: DL -> IO Bridge
+-- ── Loading the library (per platform) ──────────────────────────────
+
+#if defined(mingw32_HOST_OS)
+newtype Lib = Lib (Ptr ())
+
+libExtension :: String
+libExtension = "dll"
+
+-- | Load the library.  Windows can't delete a loaded DLL, so its directory
+-- is left in the temporary directory.
+loadLib :: FilePath -> FilePath -> IO Lib
+loadLib _dir path = Lib <$> Win32.loadLibrary path
+
+libSym :: Lib -> String -> IO (FunPtr a)
+libSym (Lib h) name = castPtrToFunPtr <$> Win32.getProcAddress h name
+#else
+newtype Lib = Lib DL
+
+libExtension :: String
+libExtension = "so"
+
+-- | Load the library, then remove its directory (the loaded library stays
+-- mapped after its file is gone).
+loadLib :: FilePath -> FilePath -> IO Lib
+loadLib dir path = do
+  dl <- dlopen path [RTLD_NOW, RTLD_LOCAL]
+  removeDirectoryRecursive dir
+  pure (Lib dl)
+
+libSym :: Lib -> String -> IO (FunPtr a)
+libSym (Lib dl) = dlsym dl
+#endif
+
+loadBridge :: Lib -> IO Bridge
 loadBridge dl = do
   let sym :: String -> IO (FunPtr a)
-      sym = dlsym dl
+      sym = libSym dl
   Bridge <$> (dynI64 <$> sym "br_int") <*> (dynCStr <$> sym "br_big")
          <*> (dynSized <$> sym "br_sized") <*> (dynDouble <$> sym "br_float")
          <*> (dynFloat <$> sym "br_float32") <*> (dynCStrInt <$> sym "br_str")
@@ -145,30 +184,31 @@ ffiHooks cc args prog = case Map.toList (Map.fromList [(key e, e) | e <- cfuncti
     let cfs = map snd entries
     src <- ffiLibrarySource bridgeSource cfs
     cwd <- getCurrentDirectory
-    dl <- withSystemTempDirectory "milang-ffi" $ \dir -> do
-      let cFile = dir </> "ffi.c"
-          so = dir </> "libmilangffi.so"
-      BS.writeFile cFile (TE.encodeUtf8 (T.pack src))
-      (ec, _, err) <- readProcessWithExitCode cc
-        (["-shared", "-fPIC", "-O1", "-w", "-o", so, cFile, "-I" ++ cwd] ++ args) ""
-      case ec of
-        ExitSuccess -> pure ()
-        ExitFailure n -> do
-          hPutStrLn stderr ("error: C compilation failed (" ++ cc ++ " exit " ++ show n ++ ")")
-          hPutStrLn stderr err
-          exitFailure
-      -- (the loaded library stays mapped after its file is removed)
-      dlopen so [RTLD_NOW, RTLD_LOCAL]
+    tmp <- getTemporaryDirectory
+    dir <- createTempDirectory tmp "milang-ffi"
+    let cFile = dir </> "ffi.c"
+        lib = dir </> ("libmilangffi." ++ libExtension)
+    BS.writeFile cFile (TE.encodeUtf8 (T.pack src))
+    (ec, _, err) <- readProcessWithExitCode cc
+      (["-shared", "-fPIC", "-O1", "-w", "-o", lib, cFile, "-I" ++ cwd] ++ args) ""
+    case ec of
+      ExitSuccess -> pure ()
+      ExitFailure n -> do
+        hPutStrLn stderr ("error: C compilation failed (" ++ cc ++ " exit " ++ show n ++ ")")
+        hPutStrLn stderr err
+        removeDirectoryRecursive dir
+        exitFailure
+    dl <- loadLib dir lib
     b <- loadBridge dl
     callbacks <- newIORef (0, IntMap.empty)
     let conv = Conv b callbacks
     callFp <- mkCallFn (callbackEntry conv)
     flushFp <- mkFlush (hFlush stdout)
-    initFn <- dlsym dl "br_init"
+    initFn <- libSym dl "br_init"
     dynInit initFn callFp flushFp
-    valueFns <- forM [0 .. length cfs - 1] $ \k -> dynVal <$> dlsym dl ("mi_ffi_value_" ++ show k)
+    valueFns <- forM [0 .. length cfs - 1] $ \k -> dynVal <$> libSym dl ("mi_ffi_value_" ++ show k)
     let index = Map.fromList (zip (map fst entries) valueFns)
-    gc <- dlsym dl "br_gc_manage" >>= dynVal >>= cToValue conv
+    gc <- libSym dl "br_gc_manage" >>= dynVal >>= cToValue conv
     pure FFIHooks
       { ffiFunction = \e -> case Map.lookup (key e) index of
           Just mk -> Just <$> (mk >>= cToValue conv)

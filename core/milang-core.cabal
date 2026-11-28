@@ -47,5 +47,9 @@ executable milang-core
                    , aeson-pretty >= 0.8
                    , optparse-applicative >= 0.17
                    , file-embed >= 0.0.15
-                   , unix >= 2.7
                    , mtl >= 2.2
+  -- loading C code into the interpreter (Core.FFIBridge)
+  if os(windows)
+    build-depends:   Win32 >= 2.10
+  else
+    build-depends:   unix >= 2.7
