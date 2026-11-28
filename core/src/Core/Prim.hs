@@ -192,7 +192,7 @@ typeName v = case v of
   VFloat _ -> "Float"; VFloat32 _ -> "Float"
   VStr _ -> "String"
   VRec tag _ -> if T.null tag then "record" else tag
-  VFun _ _ -> "function"; VBuiltin _ _ -> "function"; VThunk _ -> "function"
+  VFun _ _ -> "function"; VBuiltin _ _ -> "function"; VCFun _ _ -> "function"; VThunk _ -> "function"
   VPtr _ -> "pointer"; VExt {} -> "pointer"
 
 -- ── Operators ───────────────────────────────────────────────────────
@@ -339,6 +339,7 @@ formatB v0 = do
               pure (open <> mconcat (sepBy ", " parts) <> "}")
     VFun _ _ -> pure "<closure>"
     VBuiltin _ _ -> pure "<closure>"
+    VCFun _ _ -> pure "<closure>"
     VThunk _ -> pure "<closure>"
     VPtr p -> pure ("<ptr:" <> B.byteString (fmtPtr p) <> ">")
     VExt _ _ raw -> pure ("<managed:" <> B.byteString (fmtPtr raw) <> ">")

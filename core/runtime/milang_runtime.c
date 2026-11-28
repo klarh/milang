@@ -92,11 +92,15 @@ struct MiVal {
 };
 
 // ── MiGcManaged: GC-tracked pointer with finalizer ──
+// The finalizer (a C function, or a milang function given the pointer) runs
+// exactly once: when the arena GC finds the value unreachable, or when the
+// program exits normally (mi_finalize_all), whichever comes first.
 typedef struct MiGcManaged {
   void *ptr;
   void (*c_finalizer)(void*);
   MiVal native_fn;
-  int gc_mark;
+  int gc_mark;        // GC epoch in which it was last reached
+  int finalized;
   struct MiGcManaged *gc_next;
 } MiGcManaged;
 static MiGcManaged *mi_gc_managed_list = NULL;
@@ -407,7 +411,7 @@ static MiVal mi_pointer(void *p) { MiVal r; r.type = MI_POINTER; r.as.ptr = p; r
 static MiVal mi_managed(void *p, void (*fin)(void*)) {
   MiGcManaged *m = (MiGcManaged*)mi_safe_malloc(sizeof(MiGcManaged));
   m->ptr = p; m->c_finalizer = fin; m->native_fn.type = MI_INT; m->native_fn.as.i = 0;
-  m->gc_mark = 0; m->gc_next = mi_gc_managed_list; mi_gc_managed_list = m;
+  m->gc_mark = 0; m->finalized = 0; m->gc_next = mi_gc_managed_list; mi_gc_managed_list = m;
   MiVal r; r.type = MI_MANAGED; r.as.ptr = m; return r;
 }
 static void *mi_raw_ptr(MiVal v) {
@@ -708,6 +712,15 @@ static MiVal mi_val_to_arena(MiVal v) {
     nb->len = b->len; nb->sign = b->sign;
     MiVal r = v; r.as.sized.big = nb; return r;
   }
+  case MI_MANAGED: {
+    // reached: keep it, and its free function (which may hold arena data)
+    MiGcManaged *m = (MiGcManaged*)v.as.ptr;
+    if (m->gc_mark != mi_gc_epoch) {
+      m->gc_mark = mi_gc_epoch;
+      m->native_fn = mi_val_to_arena(m->native_fn);
+    }
+    return v;
+  }
   case MI_THUNK: case MI_NATIVE: {
     if (v.as.native.env && v.as.native.env_nfields > 0) {
       int *epoch = (int*)((char*)v.as.native.env - MI_NENV_HDR);
@@ -763,6 +776,44 @@ static void mi_gc_register_global(MiVal *v) {
   mi_gc_val_globals[mi_gc_val_global_count++] = v;
 }
 
+// Managed pointers found unreachable, waiting for their finalizers to run
+static MiGcManaged *mi_gc_pending_final = NULL;
+static int mi_gc_finalizing = 0;
+static MiVal mi_apply(MiVal f, MiVal arg);
+static void mi_managed_finalize(MiGcManaged *m) {
+  if (m->finalized) return;
+  m->finalized = 1;
+  if (!m->ptr) return;
+  if (m->c_finalizer) m->c_finalizer(m->ptr);
+  else if (m->native_fn.type != MI_INT) {
+    mi_gc_root_push(&m->native_fn);
+    mi_apply(m->native_fn, mi_pointer(m->ptr));
+    mi_gc_root_count--;
+  }
+}
+// Run pending finalizers (outside the collector: they may run milang code,
+// which allocates and may itself trigger a collection).
+static void mi_gc_run_finalizers(void) {
+  if (mi_gc_finalizing) return;
+  mi_gc_finalizing = 1;
+  while (mi_gc_pending_final) {
+    MiGcManaged *m = mi_gc_pending_final;
+    mi_gc_pending_final = m->gc_next;
+    mi_managed_finalize(m);
+    free(m);
+  }
+  mi_gc_finalizing = 0;
+}
+// At normal program exit: finalize every managed pointer still alive.
+static void mi_finalize_all(void) {
+  mi_gc_run_finalizers();
+  while (mi_gc_managed_list) {
+    MiGcManaged *m = mi_gc_managed_list;
+    mi_gc_managed_list = m->gc_next;
+    mi_managed_finalize(m);
+  }
+}
+
 static void mi_gc_collect_arena(void) {
   if (mi_arena_gc_running) return;
   mi_arena_gc_running = 1;
@@ -779,6 +830,20 @@ static void mi_gc_collect_arena(void) {
   // Copy pinned roots
   for (int i = 0; i < mi_gc_pin_count; i++)
     *mi_gc_pinned[i] = mi_val_to_arena(*mi_gc_pinned[i]);
+  // Managed pointers: finalizers still to run need their free functions
+  for (MiGcManaged *m = mi_gc_pending_final; m; m = m->gc_next)
+    m->native_fn = mi_val_to_arena(m->native_fn);
+  // ...and so do the ones not reached now (which may in turn reach others)
+  for (MiGcManaged *m = mi_gc_managed_list; m; m = m->gc_next)
+    if (m->gc_mark != mi_gc_epoch) m->native_fn = mi_val_to_arena(m->native_fn);
+  { MiGcManaged **mp = &mi_gc_managed_list;
+    while (*mp) {
+      MiGcManaged *m = *mp;
+      if (m->gc_mark != mi_gc_epoch) {
+        *mp = m->gc_next; m->gc_next = mi_gc_pending_final; mi_gc_pending_final = m;
+      } else mp = &m->gc_next;
+    }
+  }
   // Scoped nenv sweep: free unreachable nodes within innermost mark boundary.
   // Nodes before boundary: reachable ones already updated by root scanning;
   // dead ones are skipped to avoid copying dead data to new arena.
@@ -806,6 +871,7 @@ static void mi_gc_collect_arena(void) {
   mi_arena_gc_next = mi_arena_total * 2;
   if (mi_arena_gc_next < MI_ARENA_GC_THRESHOLD) mi_arena_gc_next = MI_ARENA_GC_THRESHOLD;
   mi_arena_gc_running = 0;
+  mi_gc_run_finalizers();
 }
 
 // ── Helpers ──
@@ -1718,7 +1784,7 @@ static MiVal mi_builtin_gc_manage2(MiVal free_fn, void *env) {
   MiVal ptr_val = *(MiVal*)env;
   MiGcManaged *m = (MiGcManaged*)mi_safe_malloc(sizeof(MiGcManaged));
   m->ptr = mi_maybe_ptr(ptr_val); m->c_finalizer = NULL; m->native_fn = free_fn;
-  m->gc_mark = 0; m->gc_next = mi_gc_managed_list; mi_gc_managed_list = m;
+  m->gc_mark = 0; m->finalized = 0; m->gc_next = mi_gc_managed_list; mi_gc_managed_list = m;
   MiVal r; r.type = MI_MANAGED; r.as.ptr = m; return r;
 }
 static MiVal mi_builtin_gc_manage(MiVal ptr, void *env) {
@@ -1906,6 +1972,7 @@ static MiVal mi_world_exec(MiVal cmd, void *env) {
 static MiVal mi_world_exit(MiVal code, void *env) {
   (void)env;
   int64_t c = mi_expect_index(code, "process.exit");
+  mi_finalize_all();
   fflush(stdout);
   exit((int)c);
 }

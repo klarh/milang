@@ -105,10 +105,12 @@ isUninit _ = False
 data FFIHooks = FFIHooks
   { ffiFunction :: Expr -> IO (Maybe Value)   -- ^ a CFunction node as a value
   , ffiGcManage :: Maybe Value                -- ^ the gc_manage builtin
+  , ffiFinish   :: IO ()                      -- ^ at normal exit: run the
+                                              --   managed pointers' finalizers
   }
 
 noFFI :: FFIHooks
-noFFI = FFIHooks (\_ -> pure Nothing) Nothing
+noFFI = FFIHooks (\_ -> pure Nothing) Nothing (pure ())
 
 -- ── Compilation to closures ─────────────────────────────────────────
 
@@ -400,6 +402,7 @@ applyIn :: Text -> Value -> Value -> IO Value
 applyIn lbl f x = case f of
   VFun _ g -> g x
   VBuiltin _ g -> inFn lbl (g x)
+  VCFun _ g -> inFn lbl (g x)
   VThunk _ -> forceV f >>= \f' -> applyIn lbl f' x
   _ -> throwIn lbl "apply on non-function"
 
@@ -587,14 +590,19 @@ runInterpreted ffi hidden argv prog = do
       pure (VInt 0)
   hFlush stdout
   case result of
-    Right v -> pure $ case v of
+    Right v -> ffiFinish ffi >> hFlush stdout >> pure (case v of
       VInt n -> code n
       VSized _ _ n -> code n
-      _ -> ExitSuccess
-    Left ex -> do
-      hFlush stdout
-      reportError ex
-      pure (ExitFailure 1)
+      _ -> ExitSuccess)
+    Left ex
+      | Just (_ :: ExitCode) <- fromException ex -> do   -- process.exit
+          ffiFinish ffi
+          hFlush stdout
+          throwIO ex
+      | otherwise -> do
+          hFlush stdout
+          reportError ex
+          pure (ExitFailure 1)
   where
     code n = let c = exitCodeOf n in if c == 0 then ExitSuccess else ExitFailure c
 

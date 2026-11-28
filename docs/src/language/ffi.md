@@ -397,12 +397,23 @@ MyObj* myobj_create(long val) {
 
 ### How the GC works
 
-Milang uses a mark-sweep garbage collector for runtime-allocated environments (`MiEnv`) and managed pointers:
+Compiled programs allocate values in an arena. When it has grown past a
+threshold (64 MB, then twice the data that survived the last collection),
+the next iteration of a tail-recursive loop runs a copying collection:
+everything reachable from the program's live variables is copied to a fresh
+arena and the old one is freed. Memory in long-running loops therefore stays
+bounded.
 
-- **Init-time allocations** (prelude setup, AST construction) use a bump-allocated arena and are never freed.
-- **Eval-time allocations** (created during program execution) use a malloc-based pool with a free list.
-- The GC runs automatically every 100K environment allocations.
-- During the **mark** phase, the GC traces all reachable values from the current environment root, including closures, managed pointers, and pinned callback closures.
-- During the **sweep** phase, unreachable environments are returned to the pool, and unreachable managed pointers have their finalizers called.
+Managed pointers are traced too:
 
-For tail-recursive programs, memory stays bounded — the GC reclaims environments from completed iterations.
+- A managed pointer's finalizer runs **exactly once**: after a collection
+  finds the value unreachable, or when the program exits normally (`main`
+  returns, or `process.exit`), whichever comes first. A program that stops
+  with a runtime error does not run finalizers.
+- A value that is still reachable is never finalized. Holding the raw
+  pointer in C memory does not count: keep the managed value itself alive
+  for as long as C may use the pointer.
+- The finalizer can be a C function or any milang function; it is given
+  the pointer, and is not called for a null pointer.
+
+Under `milang run --interpret`, finalizers run when the program exits.

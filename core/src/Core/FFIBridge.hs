@@ -81,6 +81,7 @@ data Bridge = Bridge
   , bSizedInt :: P -> IO Int64
   , bBigStr :: P -> IO CString
   , bApply :: P -> P -> IO P
+  , bFinalizeAll :: IO ()
   }
 
 type CallFn = Int64 -> P -> IO P
@@ -104,6 +105,7 @@ foreign import ccall "dynamic" dynPIntP :: FunPtr (P -> CInt -> IO P) -> P -> CI
 foreign import ccall "dynamic" dynPPtr :: FunPtr (P -> IO (Ptr ())) -> P -> IO (Ptr ())
 foreign import ccall "dynamic" dynPPP :: FunPtr (P -> P -> IO P) -> P -> P -> IO P
 foreign import ccall "dynamic" dynVal :: FunPtr (IO P) -> IO P
+foreign import ccall "dynamic" dynUnit :: FunPtr (IO ()) -> IO ()
 foreign import ccall "dynamic" dynInit :: FunPtr (FunPtr CallFn -> FunPtr (IO ()) -> IO ())
                                       -> FunPtr CallFn -> FunPtr (IO ()) -> IO ()
 foreign import ccall "wrapper" mkCallFn :: CallFn -> IO (FunPtr CallFn)
@@ -129,6 +131,7 @@ loadBridge dl = do
          <*> (dynPInt <$> sym "br_sized_signed") <*> (dynPInt <$> sym "br_sized_isbig")
          <*> (dynPI64 <$> sym "br_sized_int") <*> (dynPCStr <$> sym "br_big_str")
          <*> (dynPPP <$> sym "br_apply")
+         <*> (dynUnit <$> sym "br_finalize_all")
 
 -- ── Loading a program's C functions ─────────────────────────────────
 
@@ -157,7 +160,7 @@ ffiHooks cc args prog = case Map.toList (Map.fromList [(key e, e) | e <- cfuncti
       -- (the loaded library stays mapped after its file is removed)
       dlopen so [RTLD_NOW, RTLD_LOCAL]
     b <- loadBridge dl
-    callbacks <- newIORef (IntMap.empty :: IntMap.IntMap Value)
+    callbacks <- newIORef (0, IntMap.empty)
     let conv = Conv b callbacks
     callFp <- mkCallFn (callbackEntry conv)
     flushFp <- mkFlush (hFlush stdout)
@@ -171,6 +174,7 @@ ffiHooks cc args prog = case Map.toList (Map.fromList [(key e, e) | e <- cfuncti
           Just mk -> Just <$> (mk >>= cToValue conv)
           Nothing -> pure Nothing
       , ffiGcManage = Just gc
+      , ffiFinish = hFlush stdout >> bFinalizeAll b
       }
   where
     key e = T.pack (show e)
@@ -197,7 +201,8 @@ cfunctions = go
 
 -- ── Value conversion ────────────────────────────────────────────────
 
-data Conv = Conv Bridge (IORef (IntMap.IntMap Value))
+-- | The bridge, and the interpreter functions handed to C (by id).
+data Conv = Conv Bridge (IORef (Int, IntMap.IntMap Value))
 
 -- | A C value as an interpreter value.
 cToValue :: Conv -> P -> IO Value
@@ -230,7 +235,7 @@ cToValue conv@(Conv b _) p0 = do
         then bracket (bBigStr b p) free (fmap read . peekCString)
         else fromIntegral <$> bSizedInt b p
       pure (if w == 0 then VInt n else wrapSized (fromIntegral w) (s /= 0) n)
-    _ -> pure (VBuiltin "<C function>" (applyC conv p))   -- closures
+    _ -> pure (VCFun p (applyC conv p))   -- closures
 
 applyC :: Conv -> P -> Value -> IO Value
 applyC conv@(Conv b _) f x = do
@@ -258,17 +263,17 @@ valueToC conv@(Conv b cbs) v0 = do
       pure r
     VPtr p -> bPtr b p
     VExt _ h _ -> pure h
+    VCFun h _ -> pure h
     _ -> do   -- a function: a C closure that calls back here
-      m <- readIORef cbs
-      let i = IntMap.size m
-      writeIORef cbs (IntMap.insert i v m)
-      bCallback b (fromIntegral i)
+      (next, m) <- readIORef cbs
+      writeIORef cbs (next + 1, IntMap.insert next v m)
+      bCallback b (fromIntegral next)
 
 -- | C calling an interpreter function.  Errors end the program here, as
 -- they would in C (the C stack can't be unwound by a Haskell exception).
 callbackEntry :: Conv -> CallFn
-callbackEntry conv@(Conv _ cbs) i argp = handle stop $ do
-  m <- readIORef cbs
+callbackEntry conv@(Conv b cbs) i argp = handle stop $ do
+  (_, m) <- readIORef cbs
   arg <- cToValue conv argp
   r <- applyValue (m IntMap.! fromIntegral i) arg
   valueToC conv r
@@ -276,8 +281,8 @@ callbackEntry conv@(Conv _ cbs) i argp = handle stop $ do
     stop (e :: SomeException) = do
       hFlush stdout
       case fromException e of
-        Just ExitSuccess -> c_exit 0
-        Just (ExitFailure n) -> c_exit (fromIntegral n)
+        Just ExitSuccess -> bFinalizeAll b >> c_exit 0
+        Just (ExitFailure n) -> bFinalizeAll b >> c_exit (fromIntegral n)
         Nothing -> reportError e >> hFlush stderr >> c_exit 1
       pure nullPtr
 

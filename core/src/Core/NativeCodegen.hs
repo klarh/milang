@@ -1727,6 +1727,7 @@ nativeCodegen h hidden expr = do
         [ "int main(int argc, char **argv) {"
         , "  (void)argc; (void)argv;"
         , "  mi_println_val(" ++ code ++ ");"
+        , "  mi_finalize_all();"
         , "  return 0;"
         , "}"
         ]
@@ -1872,6 +1873,7 @@ nativeNamespaceToC st hidden allBindings = do
     then do
       emit $ "  MiVal _world = mi_build_world(argc, argv);\n"
       emit $ "  MiVal _result = mi_apply(" ++ cVarName "main" ++ ", _world);\n"
+      emit "  mi_finalize_all();\n"
       emit "  return (_result.type == MI_INT) ? (int)_result.as.i : 0;\n"
       emit "}\n"
     else do
@@ -1882,6 +1884,7 @@ nativeNamespaceToC st hidden allBindings = do
           then pure ()
           else emit $ "  printf(\"" ++ T.unpack name ++ " = \"); mi_print_val(" ++ cvar ++ "); printf(\"\\n\");\n"
         ) liveBs
+      emit "  mi_finalize_all();\n"
       emit "  return 0;\n"
       emit "}\n"
 

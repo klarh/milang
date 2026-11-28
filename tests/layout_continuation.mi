@@ -1,0 +1,18 @@
+-- A line indented further than the statement above it continues that
+-- statement (here: an expression), rather than starting a new one.
+fizzbuzz n =
+  m3 = n % 3
+  m5 = n % 5
+  if (m3 == 0 && m5 == 0) "fizzbuzz"
+    (if (m3 == 0) "fizz"
+      (if (m5 == 0) "buzz"
+        (toString n)))
+
+main world =
+  world.io.println
+    (map fizzbuzz [3, 5, 15, 7])
+  world.io.println (1 +
+    2)
+  -- comments and blank lines inside a continuation
+
+  world.io.println "done"

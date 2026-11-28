@@ -48,3 +48,4 @@ executable milang-core
                    , optparse-applicative >= 0.17
                    , file-embed >= 0.0.15
                    , unix >= 2.7
+                   , mtl >= 2.2

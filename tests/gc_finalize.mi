@@ -1,0 +1,24 @@
+-- gc_manage finalizers run exactly once each: when the GC finds the value
+-- unreachable (native code, once enough has been allocated), and at the
+-- latest when the program exits.  A value still in use is never finalized.
+-- (The interpreter finalizes at exit; native code also during the loop.)
+
+ffi = import' "lib/gc_count_ffi.h" ({src = "lib/gc_count_ffi.c"})
+
+pad = join "" (map (\_ -> "................................") (range 0 128))
+
+-- allocates a managed object and some garbage on every iteration
+churn n acc = if (n == 0) acc (churn (n - 1) (acc + step n))
+step n =
+  p = gc_manage (ffi.gc_count_alloc n) ffi.gc_count_free
+  ffi.gc_count_read p - n + len (toString n + pad) - len pad - len (toString n)
+
+main world =
+  k = len world.argv
+  -- (its free function captures a value made at run time, which the GC
+  -- must keep while the managed pointer is alive)
+  tag = toString k + "-kept"
+  kept = gc_manage (ffi.gc_count_alloc (42 * k)) (\ptr -> if (len tag == 6) (ffi.gc_count_free ptr) 0)
+  total = churn 30000 0
+  world.io.println ("churn: " + toString total)
+  world.io.println ("kept: " + toString (ffi.gc_count_read kept))

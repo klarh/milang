@@ -59,6 +59,18 @@ result = very_long_function_name arg1 \
 The `\` joins the next line to the current one, ignoring the newline
 and indentation.
 
+Inside a block, a line indented further than the statement above it also
+continues that statement, so `\` is only needed after a binding's `=`
+line, where deeper lines are the binding's local scope instead:
+
+```milang
+main world =
+  world.io.println
+    (1 + 2)
+```
+
+Statements in the same block must start in the same column.
+
 ## `if` Is a Function, Not a Keyword
 
 There are no keywords in milang.  `if` is a prelude function with
@@ -84,14 +96,19 @@ max a b = if (a > b) a b
 -- def max(a, b): return a if a > b else b
 ```
 
-For multi-line if expressions, keep the entire `if` on one line or use
-with-bindings:
+For multi-line if expressions, indent the continuation further than the
+line it continues, keep the entire `if` on one line, or use with-bindings:
 
 ```milang
 -- WRONG: else branch at same indent as if → parsed as separate statement
 f x =
   if (x > 0) "positive"
   "non-positive"
+
+-- RIGHT: continuation indented further than the statement
+f x =
+  if (x > 0) "positive"
+    "non-positive"
 
 -- RIGHT: one line
 f x = if (x > 0) "positive" "non-positive"

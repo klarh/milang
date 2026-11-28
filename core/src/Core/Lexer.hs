@@ -1,6 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 module Core.Lexer
   ( Parser, Assoc(..), OpTable
+  , PEnv(..), withFold
   , sc, scn
   , lexeme, lexemeN
   , symbol, symbolN
@@ -14,7 +15,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Map.Strict as Map
 import Control.Monad (void)
-import Control.Monad.Trans.Reader (Reader)
+import Control.Monad.Reader (Reader, asks, local)
 import Text.Megaparsec
 import Text.Megaparsec.Char
 import qualified Text.Megaparsec.Char.Lexer as L
@@ -22,7 +23,30 @@ import qualified Text.Megaparsec.Char.Lexer as L
 data Assoc = LeftAssoc | RightAssoc deriving (Eq, Show)
 type OpTable = Map.Map Text (Int, Assoc)
 
-type Parser = ParsecT Void Text (Reader OpTable)
+-- | The parser's environment: the operator table, and the fold column.
+-- While a fold column is set, an expression continues onto following lines
+-- indented past it (see 'withFold').
+data PEnv = PEnv { peOps :: OpTable, peFold :: Maybe Pos }
+
+type Parser = ParsecT Void Text (Reader PEnv)
+
+-- | Parse with line folding: a line indented further than the given column
+-- continues the current line (like a `\` at the end of the line).
+withFold :: Pos -> Parser a -> Parser a
+withFold col = local (\e -> e { peFold = Just col })
+
+-- | A newline (and any blank or comment-only lines) before a line indented
+-- past the fold column.
+foldedNewline :: Parser ()
+foldedNewline = do
+  mcol <- asks peFold
+  case mcol of
+    Nothing -> empty
+    Just col -> try $ do
+      _ <- newline
+      L.space space1 lineComment blockComment
+      cur <- L.indentLevel
+      if cur > col then pure () else empty
 
 -- | Line comment
 lineComment :: Parser ()
@@ -50,7 +74,7 @@ lineContinuation = try $ do
 -- | Space consumer: spaces/tabs only (preserves newlines for indentation)
 sc :: Parser ()
 sc = L.space
-  (void $ some (char ' ' <|> char '\t') <|> (lineContinuation *> pure ""))
+  (void (some (char ' ' <|> char '\t')) <|> lineContinuation <|> foldedNewline)
   lineComment
   inlineBlockComment
 

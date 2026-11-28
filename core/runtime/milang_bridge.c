@@ -80,3 +80,6 @@ MiVal *br_apply(MiVal *f, MiVal *x) {
 }
 
 MiVal *br_gc_manage(void) { return br_box(mi_native(mi_builtin_gc_manage)); }
+
+// At the end of a run (the interpreter calls this before exiting normally)
+void br_finalize_all(void) { mi_finalize_all(); fflush(stdout); }

@@ -7,8 +7,7 @@ import Data.Char (isUpper, isDigit)
 import Data.Void (Void)
 import Data.Maybe (fromMaybe)
 import qualified Data.Map.Strict as Map
-import Control.Monad.Trans.Reader (Reader, ask, runReader)
-import Control.Monad.Trans.Class (lift)
+import Control.Monad.Reader (runReader, asks)
 import Text.Megaparsec
 import Text.Megaparsec.Char
 import qualified Text.Megaparsec.Char.Lexer as L
@@ -17,7 +16,7 @@ import System.IO (hPutStrLn, stderr)
 import System.IO.Unsafe (unsafePerformIO)
 
 import Core.Syntax
-import Core.Lexer (Parser, Assoc(..), OpTable, sc, scn, lexeme, symbol, symbolN)
+import Core.Lexer (Parser, Assoc(..), OpTable, PEnv(..), withFold, sc, scn, lexeme, symbol)
 
 -- ── Entry points ──────────────────────────────────────────────────
 
@@ -25,11 +24,11 @@ parseProgram :: String -> Text -> Either (ParseErrorBundle Text Void) Expr
 parseProgram name src =
   let (opTable, warnings) = scanParseDecls src
   in unsafePerformIO (mapM_ (hPutStrLn stderr) warnings) `seq`
-     runReader (runParserT (scn *> pProgram <* eof) name src) opTable
+     runReader (runParserT (scn *> pProgram <* eof) name src) (PEnv opTable Nothing)
 
 parseExpr :: String -> Text -> Either (ParseErrorBundle Text Void) Expr
 parseExpr name src =
-  runReader (runParserT (sc *> pExpr <* eof) name src) Map.empty
+  runReader (runParserT (sc *> pExpr <* eof) name src) (PEnv Map.empty Nothing)
 
 -- Pre-scan for :! parse declarations. Returns table + any warnings.
 scanParseDecls :: Text -> (OpTable, [String])
@@ -236,13 +235,30 @@ pIndentedChildren ref mBody = case mBody of
         else pure $ buildScope children mBody
   where body = fromMaybe (IntLit 0) mBody
 
+-- | The statements of a block indented under column `ref`.  They all start
+-- in the same column; a line indented further continues the statement
+-- above it (a binding's local scope, or more of an expression).
 pIndentedStatements :: Pos -> Parser [Binding]
 pIndentedStatements ref = do
-  items <- many $ try $ do
+  mfirst <- optional $ try $ do
     scn
-    pos <- L.indentGuard sc GT ref
-    pStatementAt pos
-  pure (concat items)
+    col <- L.indentGuard sc GT ref
+    (,) col <$> pStatementAt col
+  case mfirst of
+    Nothing -> pure []
+    Just (col, first) -> do
+      rest <- many $ try $ do
+        scn
+        _ <- L.indentGuard sc EQ col
+        pStatementAt col
+      -- a line indented past `ref` that doesn't line up with the block
+      stray <- optional $ try $ lookAhead $ do
+        scn
+        cur <- L.indentLevel
+        if cur > ref && cur /= col then pure cur else empty
+      case stray of
+        Just cur -> scn *> L.incorrectIndent EQ col cur
+        Nothing -> pure (first ++ concat rest)
 
 pStatementAt :: Pos -> Parser [Binding]
 pStatementAt pos = try (pBindingsAt pos) <|> pBareExpr
@@ -252,7 +268,8 @@ pBareExpr = do
   pos <- grabPos
   off <- getOffset
   ref <- L.indentLevel
-  e <- pExpr
+  -- lines indented further than the statement continue it
+  e <- withFold ref pExpr
   mBlock <- optional (try (symbol "=>"))
   let name = T.pack ("_stmt_" ++ show off)
   case mBlock of
@@ -334,7 +351,7 @@ pPrec ml minPrec = do
 
 pInfixRest :: Bool -> Int -> Expr -> Parser Expr
 pInfixRest ml minPrec left = do
-  tbl <- lift ask
+  tbl <- asks peOps
   when ml (void scn)
   -- Try backtick infix
   mBacktick <- optional (try $ lookAhead pBacktickOp)
