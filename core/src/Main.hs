@@ -27,7 +27,8 @@ import Text.Megaparsec (errorBundlePretty)
 import Core.Reduce (reduce, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars)
 import Core.Codegen (codegen)
 import Core.Optimize (optimize)
-import Core.NativeCodegen (nativeCodegen, runtimeBuiltinNames)
+import Core.NativeCodegen (nativeCodegen)
+import Core.Builtins (runtimeBuiltinNames)
 import Core.Prelude (preludeBindings)
 import Core.CHeader (parseCHeader, parseCHeaderInclude, CFunSig(..), CEnumConst(..))
 import Core.Remote (fetchRemote, hashFile, hashBytes, isURL, urlDirName, resolveURL)
@@ -271,7 +272,7 @@ specialPrelude =
       builtinBs = [mkBind n (Builtin n)
                     | n <- Set.toList nativeBuiltinNames
                     , n /= "if", n /= "truthy"
-                    , n /= "__sized_int", n /= "__sized_uint"
+                    , not ("_" `T.isPrefixOf` n)
                     , not (n `Set.member` preludeDefNames) ]
   in Namespace (preludeBindings ++ builtinBs)
 

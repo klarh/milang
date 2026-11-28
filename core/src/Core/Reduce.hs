@@ -9,6 +9,7 @@ module Core.Reduce
   , builtinNames
   ) where
 
+import Core.Builtins (runtimeBuiltinNames)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Map.Strict as Map
@@ -897,16 +898,9 @@ builtinNames = Set.fromList
   , "concat"
   ]
 
--- | Subset of builtins that have native C implementations (in NativeCodegen's
--- builtinEntries).
+-- | Builtins implemented by the C runtime (see Core.Builtins).
 nativeBuiltinNames :: Set.Set Text
-nativeBuiltinNames = Set.fromList
-  [ "len", "trim", "toUpper", "toLower", "toString", "toInt", "toFloat"
-  , "float", "round", "floor", "ceil"
-  , "tag", "fields", "fieldNames", "getField", "setField"
-  , "replace", "slice", "indexOf", "charAt", "split"
-  , "strlen", "if", "truthy", "gc_manage"
-  ]
+nativeBuiltinNames = runtimeBuiltinNames
 
 -- Builtins that should fire before env lookup (by original name)
 tryBuiltin1 :: Int -> Env -> Text -> Expr -> Maybe Expr

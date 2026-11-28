@@ -1,5 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
-module Core.NativeCodegen (nativeCodegen, runtimeBuiltinNames) where
+module Core.NativeCodegen (nativeCodegen) where
 
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -11,6 +11,7 @@ import Data.List (intercalate, nub, partition)
 import Text.Read (readMaybe)
 import Control.Monad (when, unless, forM, foldM_)
 import Core.Syntax
+import Core.Builtins (runtimeBuiltins)
 import Core.Codegen (emitPreamble, CGState(..), cfunctionToC, cRetTypeName, cDoubleLit)
 import Core.Reduce (exprFreeVars)
 import System.IO (Handle, hPutStr, hPutStrLn)
@@ -1704,42 +1705,9 @@ isMainBinding b = bindName b == "main" &&
     isLam (Lam _ _) = True
     isLam _         = False
 
--- | Built-in functions registered in main()
--- | Names the generated runtime binds as builtins.
-runtimeBuiltinNames :: Set.Set Text
-runtimeBuiltinNames = Set.fromList (map (T.pack . fst) builtinEntries)
-
+-- | Built-in functions registered in main(), from the shared registry.
 builtinEntries :: [(String, String)]
-builtinEntries =
-  [ ("if",          "mi_native(mi_builtin_if)")
-  , ("truthy",      "mi_native(mi_builtin_truthy)")
-  , ("strlen",      "mi_native(mi_builtin_len)")
-  , ("len",         "mi_native(mi_builtin_len)")
-  , ("charAt",      "mi_native(mi_builtin_charAt)")
-  , ("slice",       "mi_native(mi_builtin_slice)")
-  , ("indexOf",     "mi_native(mi_builtin_indexOf)")
-  , ("split",       "mi_native(mi_builtin_split)")
-  , ("trim",        "mi_native(mi_builtin_trim)")
-  , ("toUpper",     "mi_native(mi_builtin_toUpper)")
-  , ("toLower",     "mi_native(mi_builtin_toLower)")
-  , ("replace",     "mi_native(mi_builtin_replace)")
-  , ("toString",    "mi_native(mi_builtin_toString)")
-  , ("_toString",   "mi_native(mi_builtin_toString)")
-  , ("toInt",       "mi_native(mi_builtin_toInt)")
-  , ("toFloat",     "mi_native(mi_builtin_toFloat)")
-  , ("float",       "mi_native(mi_builtin_float)")
-  , ("round",       "mi_native(mi_builtin_round)")
-  , ("floor",       "mi_native(mi_builtin_floor)")
-  , ("ceil",        "mi_native(mi_builtin_ceil)")
-  , ("fields",      "mi_native(mi_builtin_fields)")
-  , ("fieldNames",  "mi_native(mi_builtin_fieldNames)")
-  , ("tag",         "mi_native(mi_builtin_tag)")
-  , ("getField",    "mi_native(mi_builtin_getField)")
-  , ("setField",    "mi_native(mi_builtin_setField)")
-  , ("gc_manage",   "mi_native(mi_builtin_gc_manage)")
-  , ("__sized_int", "mi_native(mi_builtin_sized_int)")
-  , ("__sized_uint","mi_native(mi_builtin_sized_uint)")
-  ]
+builtinEntries = [ (T.unpack n, "mi_native(" ++ cfn ++ ")") | (n, cfn) <- runtimeBuiltins ]
 
 -- | Direct C expressions for Builtin AST nodes, bypassing scope lookup.
 nativeBuiltinCExprs :: Map.Map Text String
