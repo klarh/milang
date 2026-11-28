@@ -17,9 +17,9 @@ safe_head_sum a b = default 0 (head a) + default 0 (head b)
 fizzbuzz n =
   m3 = n % 3
   m5 = n % 5
-  if (m3 == 0 && m5 == 0) "fizzbuzz"
-    (if (m3 == 0) "fizz"
-      (if (m5 == 0) "buzz"
+  if (m3 == 0 && m5 == 0) "fizzbuzz" \
+    (if (m3 == 0) "fizz" \
+      (if (m5 == 0) "buzz" \
         (toString n)))
 
 main world =
@@ -38,7 +38,7 @@ main world =
   -- Safe head sum (using default for Maybe unwrapping)
   assert "both" 7 (safe_head_sum [3] [4])
   assert "one" 3 (safe_head_sum [3] [])
-  assert "none" 0 (safe_head_sum [] [4])
+  assert "none" 0 (safe_head_sum [] [])
 
   -- FizzBuzz
   assert "fizz" "fizz" (fizzbuzz 9)

@@ -16,9 +16,5 @@ Just(3)
 Just([1, 2])
 Nothing
 Nothing
-Just(3)
-Just([1, 2])
-Nothing
-Nothing
 1
 0

@@ -1,0 +1,19 @@
+Shape = _module_ {Circle = <closure>, Rect = <closure>, Point = Point {}}
+Circle = <closure>
+Rect = <closure>
+Point = Point {}
+area = <closure>
+r1 = 25
+r2 = 12
+r3 = 0
+classify = <closure>
+r4 = positive
+r5 = zero
+r6 = negative
+safe_area = <closure>
+r7 = 25
+r8 = 0
+r9 = 0
+describe = <closure>
+r10 = shape: circle
+r11 = shape: rect

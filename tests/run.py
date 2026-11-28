@@ -1,11 +1,29 @@
+"""Milang test runner.
+
+For each tests/NAME.mi:
+  * if NAME.mi.errors exists, every non-comment line in it must appear in
+    stderr (the program is expected to fail);
+  * otherwise the program must exit 0, and if NAME.expected exists its
+    stdout must match that file exactly.
+
+Each test runs under the native backend, the interpreter, or both
+(--mode).  In "both" mode the two backends must also print the same stdout.
+
+--docs DIR additionally runs every ```milang,run block in the Markdown
+files under DIR and requires it to exit 0.
+
+--update rewrites NAME.expected from the native backend's stdout for every
+passing test that is not an error test (review the diff before committing).
+"""
+
 import argparse
 import collections
 import multiprocessing
 import os
+import re
 import subprocess
 import sys
-
-DummyResult = collections.namedtuple("DummyResult", ["stdout", "stderr", "returncode"])
+import tempfile
 
 parser = argparse.ArgumentParser(description="Run tests")
 parser.add_argument(
@@ -13,91 +31,174 @@ parser.add_argument(
 )
 parser.add_argument("-m", "--milang", default="milang", help="Milang executable to use")
 parser.add_argument(
-    "-t", "--timeout", type=int, default=30, help="Timeout for all tests"
+    "-t", "--timeout", type=int, default=30, help="Timeout for each test (seconds)"
 )
 parser.add_argument(
-    "-d", "--test-dir", default=os.path.dirname(__file__), help="Directory for tests"
+    "-d", "--test-dir", default=os.path.dirname(os.path.abspath(__file__)),
+    help="Directory for tests",
 )
 parser.add_argument(
     "--cc", default=None, help="C compiler to pass to milang (e.g. gcc, clang)"
 )
+parser.add_argument(
+    "--mode", choices=["native", "interpret", "both"], default="both",
+    help="Which backend(s) to run each test with",
+)
+parser.add_argument(
+    "--docs", default=None, metavar="DIR",
+    help="Also run ```milang,run examples from Markdown files under DIR",
+)
+parser.add_argument(
+    "--update", action="store_true",
+    help="Write NAME.expected from native stdout for passing tests",
+)
+parser.add_argument(
+    "-k", "--filter", default=None, help="Only run tests whose name contains this"
+)
+
+FENCE_RE = re.compile(r"```milang,run\s*\n(.*?)```", re.DOTALL)
 
 
-def run(filename, milang, timeout, cc):
-    error_file = "{}.errors".format(filename)
+def invoke(milang, cc, mode, filename, timeout):
     cmd = [milang]
     if cc:
         cmd += ["--cc", cc]
-    cmd += ["run", filename]
-
+    cmd += ["run"]
+    if mode == "interpret":
+        cmd += ["--interpret"]
+    cmd += [filename]
     try:
-        result = subprocess.run(cmd, timeout=timeout, capture_output=True, text=True)
+        r = subprocess.run(cmd, timeout=timeout, capture_output=True, text=True)
+        return r.returncode, r.stdout, r.stderr
     except subprocess.TimeoutExpired:
-        result = DummyResult("", "", -1)
-        return dict(
-            success=False, summary="FAIL: {} (timeout)".format(filename), output=result
-        )
+        return None, "", ""
 
+
+def check_one(label, filename, milang, cc, mode, timeout, compare=True):
+    """Run one program in one mode; return (ok, reason, stdout, stderr)."""
+    code, out, err = invoke(milang, cc, mode, filename, timeout)
+    if code is None:
+        return False, "timeout", out, err
+
+    error_file = filename + ".errors"
     if os.path.exists(error_file):
-        with open(error_file, "r") as f:
-            expected = [
-                line.strip() for line in f if line.strip() and not line.startswith("#")
-            ]
+        with open(error_file) as f:
+            wanted = [l.strip() for l in f if l.strip() and not l.startswith("#")]
+        missing = [w for w in wanted if w not in err]
+        if missing:
+            return False, "missing expected error: {!r}".format(missing[0]), out, err
+        return True, "", out, err
 
-        for exp in expected:
-            if exp not in result.stderr:
-                return dict(
-                    success=False,
-                    summary="FAIL: {} (missing expected error)".format(filename),
-                    output=result,
-                )
+    if code != 0:
+        return False, "exit code {}".format(code), out, err
 
-        return dict(success=True, output=result)
-
-    if result.returncode == 0:
-        return dict(success=True, output=result)
-    return dict(
-        success=False,
-        summary="FAIL: {} (return code {})".format(filename, result.returncode),
-        output=result,
-    )
+    expected_file = os.path.splitext(filename)[0] + ".expected"
+    if compare and os.path.exists(expected_file):
+        with open(expected_file) as f:
+            expected = f.read()
+        if out != expected:
+            return False, "stdout differs from {}".format(
+                os.path.basename(expected_file)), out, err
+    return True, "", out, err
 
 
-def main(n_workers, milang, timeout, test_dir, cc):
+def run_test(name, filename, milang, cc, modes, timeout, compare=True):
+    results = {}
+    for mode in modes:
+        results[mode] = check_one(name, filename, milang, cc, mode, timeout, compare)
+
+    failures = []
+    for mode, (ok, reason, out, err) in results.items():
+        if not ok:
+            failures.append((mode, reason, out, err))
+
+    # Backends must agree on stdout for successful, non-error tests.
+    if not failures and len(modes) == 2 and not os.path.exists(filename + ".errors"):
+        n_out, i_out = results["native"][2], results["interpret"][2]
+        if n_out != i_out:
+            failures.append(("both", "native and interpreter stdout differ",
+                             n_out, i_out))
+
+    return dict(name=name, filename=filename, failures=failures,
+                native_out=results.get("native", (None, None, None, None))[2])
+
+
+def collect_doc_examples(doc_dir, tmp_dir):
+    examples = []
+    for root, _dirs, files in os.walk(doc_dir):
+        for fn in sorted(files):
+            if not fn.endswith(".md"):
+                continue
+            path = os.path.join(root, fn)
+            with open(path) as f:
+                content = f.read()
+            for i, m in enumerate(FENCE_RE.finditer(content)):
+                line = content.count("\n", 0, m.start()) + 1
+                rel = os.path.relpath(path, doc_dir)
+                src = os.path.join(tmp_dir, "{}_{}.mi".format(
+                    rel.replace(os.sep, "_").replace(".md", ""), i))
+                with open(src, "w") as f:
+                    f.write(m.group(1))
+                examples.append(("docs/{}:{}".format(rel, line), src))
+    return sorted(examples)
+
+
+def main(n_workers, milang, timeout, test_dir, cc, mode, docs, update, filter):
     milang = os.path.abspath(milang)
+    modes = ["native", "interpret"] if mode == "both" else [mode]
+    if update and "native" not in modes:
+        modes = ["native"] + modes
 
     tests = []
     for item in sorted(os.listdir(test_dir)):
-        if not item.endswith(".mi"):
-            continue
-        tests.append(os.path.join(test_dir, item))
+        if item.endswith(".mi") and (not filter or filter in item):
+            tests.append((item, os.path.join(test_dir, item)))
 
-    with multiprocessing.Pool(n_workers) as p:
-        thunks = []
-        for t in tests:
-            thunks.append(p.apply_async(run, (t, milang, timeout, cc)))
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        doc_examples = collect_doc_examples(docs, tmp_dir) if docs else []
+        if filter:
+            doc_examples = [d for d in doc_examples if filter in d[0]]
 
-        failures = []
-        counts = collections.Counter()
+        with multiprocessing.Pool(n_workers) as p:
+            thunks = [p.apply_async(run_test, (n, f, milang, cc, modes, timeout, not update))
+                      for n, f in tests]
+            # Doc examples only need to run; the docs build shows their output.
+            doc_thunks = [p.apply_async(run_test, (n, f, milang, cc, ["native"], timeout))
+                          for n, f in doc_examples]
+            results = [t.get() for t in thunks]
+            doc_results = [t.get() for t in doc_thunks]
 
-        for t in thunks:
-            result = t.get()
-            counts[result["success"]] += 1
-            if not result["success"]:
-                failures.append(result)
+    counts = collections.Counter()
+    for r in results + doc_results:
+        counts[not r["failures"]] += 1
+        for fmode, reason, out, err in r["failures"]:
+            print("FAIL: {} [{}] ({})".format(r["name"], fmode, reason))
+            labels = ("native stdout", "interpreter stdout") if fmode == "both" \
+                else ("stdout", "stderr")
+            for label, value in zip(labels, (out, err)):
+                value = value.strip()
+                if value:
+                    print("---- {}:".format(label))
+                    print("\n".join(value.splitlines()[:40]))
+            print(8 * "-")
 
-    for result in failures:
-        print(result["summary"].strip())
-        for name in ("stdout", "stderr"):
-            value = getattr(result["output"], name).strip()
-            if not value:
+    if update:
+        written = 0
+        for r in results:
+            if r["failures"] or os.path.exists(r["filename"] + ".errors"):
                 continue
-            print("---- {}:".format(name))
-            print(value)
-        print(8 * "-")
+            expected_file = os.path.splitext(r["filename"])[0] + ".expected"
+            old = open(expected_file).read() if os.path.exists(expected_file) else None
+            if old != r["native_out"]:
+                with open(expected_file, "w") as f:
+                    f.write(r["native_out"])
+                written += 1
+        print("updated {} .expected file(s)".format(written))
 
     passed, failed = counts[True], counts[False]
-    print("{} passed, {} failed ({} total)".format(passed, failed, passed + failed))
+    what = "tests" + (" + doc examples" if docs else "")
+    print("{} passed, {} failed ({} {}; modes: {})".format(
+        passed, failed, passed + failed, what, ", ".join(modes)))
     sys.exit(1 if failed else 0)
 
 

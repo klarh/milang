@@ -27,9 +27,9 @@ main world =
   assert "mixed" "HELLO WORLD" (toUpper "Hello World")
 
   -- toInt / toFloat
-  assert "toInt" 42 (toInt "42")
-  assert "toInt neg" (0 - 7) (toInt "-7")
-  assert "toFloat" 3.14 (toFloat "3.14")
+  assert "toInt" (Just 42) (toInt "42")
+  assert "toInt neg" (Just (0 - 7)) (toInt "-7")
+  assert "toFloat" (Just 3.14) (toFloat "3.14")
 
   io.println "string_builtins: all passed"
   0

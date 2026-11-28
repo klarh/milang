@@ -1,0 +1,11 @@
+double = <closure>
+inc = <closure>
+square = <closure>
+double_then_inc = <closure>
+r1 = 11
+inc_then_double = <closure>
+r2 = 12
+pipeline = <closure>
+r3 = 49
+r4 = 11
+r5 = 81

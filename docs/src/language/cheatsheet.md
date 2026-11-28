@@ -299,19 +299,19 @@ f #param = $param       -- auto-quote param: compiler quotes arg at call site
 - `toFloat s` — parse string to float; returns `Just` on success, `Nothing` on failure
 
 ### String
-- `charAt i s` — character at index; returns `Just` character when index valid, otherwise `Nothing`
-- `slice start end s` — substring
-- `indexOf needle haystack` — find substring (-1 if not found)
-- `split sep s` — split string by separator
+- `charAt s i` — byte at index; returns `Just` a one-byte string when the index is valid, otherwise `Nothing`
+- `slice s start end` — substring (byte indices)
+- `indexOf haystack needle` — byte offset of substring (-1 if not found)
+- `split s sep` — split string by separator
 - `trim s` — strip whitespace
 - `toUpper s` / `toLower s` — case conversion
-- `replace old new s` — string replacement
+- `replace s old new` — string replacement
 
 ### List (prelude)
 - `head xs` / `tail xs` / `last xs` / `init xs` — return `Maybe` (`Just` value or `Nothing`)
 - `map f xs` / `filter f xs` / `fold f acc xs`
 - `concat xs ys` / `push xs x` / `reverse xs`
-- `take n xs` / `drop n xs` / `slice start end xs`
+- `take n xs` / `drop n xs` / `slice xs start end`
 - `zip xs ys` / `enumerate xs` / `range start end`
 - `sum xs` / `product xs` / `join sep xs`
 - `any f xs` / `all f xs` / `contains x xs`

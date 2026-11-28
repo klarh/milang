@@ -1,0 +1,12 @@
+none = None {}
+just5 = Just {val = 5}
+pair = Pair {_0 = 1, _1 = 2}
+unwrap = <closure>
+unwrapped = 42
+get_first = <closure>
+get_second = <closure>
+first = hello
+second = world
+tree = Node {_0 = Leaf {_0 = 1}, _1 = Leaf {_0 = 2}}
+left_val = 1
+right_val = 2

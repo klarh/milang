@@ -99,27 +99,37 @@ These functions work on `List` values. Functions marked with † also work on `M
 
 ## String Builtins
 
-String operations provided by the C runtime:
+String operations provided by the C runtime. Strings are byte sequences
+(UTF-8 encoded): lengths and indices count bytes, and case mapping and
+trimming only affect ASCII characters. The compiler folds these calls at
+compile time with exactly the same rules.
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `strlen` | `Str : Num` | Length of a string. |
-| `charAt` | `Str : Num : Maybe` | Character at index; returns `Just` a single-char string when index is valid, or `Nothing` when out of range. |
-| `indexOf` | `Str : Str : Num` | Index of first occurrence of substring (`-1` if not found). |
-| `slice` | `Str : Num : Num : Str` | Substring from start index to end index. |
-| `split` | `Str : Str : List` | Split string by delimiter. |
-| `trim` | `Str : Str` | Remove leading/trailing whitespace. |
-| `toUpper` | `Str : Str` | Convert to uppercase. |
-| `toLower` | `Str : Str` | Convert to lowercase. |
-| `replace` | `Str : Str : Str : Str` | Replace all occurrences: `replace old new str`. |
+| `strlen` | `Str : Num` | Length of a string in bytes. |
+| `charAt` | `Str : Num : Maybe` | The byte at an index, as a one-byte string: `Just` when the index is in range, `Nothing` otherwise. |
+| `indexOf` | `Str : Str : Num` | Byte offset of the first occurrence of a substring (`-1` if absent, `0` for `""`). |
+| `slice` | `Str : Num : Num : Str` | Bytes from a start index up to (not including) an end index; indices are clamped to the string. Also works on lists. |
+| `split` | `Str : Str : List` | Split by a delimiter; an empty delimiter splits into single bytes. |
+| `trim` | `Str : Str` | Remove leading/trailing spaces, tabs, CRs and LFs. |
+| `toUpper` | `Str : Str` | Convert ASCII letters to uppercase. |
+| `toLower` | `Str : Str` | Convert ASCII letters to lowercase. |
+| `replace` | `Str : Str : Str : Str` | Replace all occurrences: `replace str old new` (an empty `old` changes nothing). |
 
 ## Type Conversion Builtins
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `toString` | `a : Str` | Convert to string (extensible — see above). Floats are formatted `%g`-style (about 6 significant digits; `inf`, `-inf`, `nan`); the exact digits come from the platform's C library, so don't rely on them for exact output. |
-| `toInt` | `a : Maybe` | Convert to integer; returns `Just` on success (parsing or conversion), `Nothing` on failure. |
-| `toFloat` | `a : Maybe` | Convert to float; returns `Just` on success, `Nothing` on failure. |
+| `toInt` | `a : Maybe` | `Just` an integer: Ints unchanged, finite Floats truncated toward zero, Strings of the form `[+-]?[0-9]+` (no spaces; any size). `Nothing` otherwise. |
+| `toFloat` | `a : Maybe` | `Just` a float: numbers converted, Strings parsed as C `strtod` does (but not starting with whitespace). `Nothing` otherwise. |
+| `float` | `Num : Float` | Convert a number to a float. |
+| `round` | `Float : Int` | Round to the nearest integer, halves away from zero (`round 2.5` is `3`). |
+| `floor` | `Float : Int` | Largest integer not greater than the value. |
+| `ceil` | `Float : Int` | Smallest integer not less than the value. |
+
+`round`, `floor` and `ceil` return Ints unchanged and give arbitrary-precision
+results for large floats; `nan` and infinities are an error.
 
 ## Record Introspection Builtins
 

@@ -1,0 +1,8 @@
+sum = 60
+p = Point {x = 1, y = 2, z = 3}
+q = Point {x = 10, y = 2, z = 30}
+r = Point {x = 10, y = 20, z = 30}
+add_field = Point {x = 1, y = 2, z = 3, w = 4}
+has_w = 4
+chain = Point {x = 100, y = 200, z = 3}
+chain_result = 303

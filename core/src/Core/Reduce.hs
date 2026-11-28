@@ -17,7 +17,9 @@ import qualified Data.Set as Set
 import Data.Graph (stronglyConnComp, SCC(..))
 import Data.List (isPrefixOf, foldl')
 import Text.Read (readMaybe)
-import Data.Char (isDigit, isUpper, ord)
+import Data.Char (isDigit, isUpper, ord, isAsciiLower, isAsciiUpper, toUpper, toLower)
+import qualified Data.ByteString as BS
+import Data.Text.Encoding (encodeUtf8, decodeUtf8')
 import Data.Bits (xor)
 
 
@@ -836,30 +838,37 @@ reduceApp d env (App (App (Name "setField") rec) (StringLit name)) val =
                                     , bindBody = val, bindDomain = Value, bindPos = Nothing }]
       in Record tag bs'
     r -> App (App (App (Name "setField") r) (StringLit name)) val
--- Builtin: replace str old new
-reduceApp _ _ (App (App (Name "replace") (StringLit s)) (StringLit old)) (StringLit new) =
-  StringLit (T.replace old new s)
--- Builtin: slice str start end
-reduceApp _ _ (App (App (Name "slice") (StringLit s)) (IntLit i)) (IntLit j) =
-  StringLit (T.take (fromIntegral (j - i)) (T.drop (fromIntegral i) s))
--- Builtin: indexOf str substr
+-- String builtins operate on bytes (UTF-8), exactly like the C runtime.
+-- A fold whose result would not be valid UTF-8 (a cut through a multi-byte
+-- character) is left to the runtime.
+-- Builtin: replace str old new (an empty `old` leaves the string unchanged)
+reduceApp _ _ (App (App (Name "replace") (StringLit s)) (StringLit old)) (StringLit new)
+  | T.null old = StringLit s
+  | otherwise  = StringLit (T.replace old new s)
+-- Builtin: slice str start end (indices clamped to [0, len], start <= end)
+reduceApp _ _ e@(App (App (Name "slice") (StringLit s)) (IntLit i)) (IntLit j)
+  | Just r <- bytesLit (BS.take (fromIntegral (end - start)) (BS.drop (fromIntegral start) bs)) = r
+  | otherwise = App e (IntLit j)
+  where bs = encodeUtf8 s
+        n = fromIntegral (BS.length bs) :: Integer
+        end = max 0 (min n j)
+        start = min end (max 0 i)
+-- Builtin: indexOf str substr (byte offset, -1 if absent, 0 for "")
 reduceApp _ _ (App (Name "indexOf") (StringLit s)) (StringLit sub) =
-  case T.breakOn sub s of
-    (before, match) | T.null match -> IntLit (-1)
-                    | otherwise    -> IntLit (fromIntegral (T.length before))
--- Builtin: charAt str index
-reduceApp _ _ (App (Name "charAt") (StringLit s)) (IntLit i)
-  | i >= 0 && fromIntegral i < T.length s =
-    Record "Just" [Binding { bindName = "val", bindParams = []
-                           , bindBody = StringLit (T.singleton (T.index s (fromIntegral i)))
-                           , bindDomain = Value, bindPos = Nothing }]
-  | otherwise = Record "Nothing" []
--- Builtin: split str delim
-reduceApp _ _ (App (Name "split") (StringLit s)) (StringLit delim) =
-  let parts = if T.null delim
-              then map (StringLit . T.singleton) (T.unpack s)
-              else map StringLit (T.splitOn delim s)
-  in listToCons parts
+  case BS.breakSubstring (encodeUtf8 sub) (encodeUtf8 s) of
+    (before, rest) | BS.null rest && not (T.null sub) -> IntLit (-1)
+                   | otherwise -> IntLit (fromIntegral (BS.length before))
+-- Builtin: charAt str index (one byte, as Maybe)
+reduceApp _ _ e@(App (Name "charAt") (StringLit s)) (IntLit i)
+  | i < 0 || i >= fromIntegral (BS.length bs) = Record "Nothing" []
+  | Just r <- bytesLit (BS.singleton (BS.index bs (fromIntegral i))) = mkJust r
+  | otherwise = App e (IntLit i)
+  where bs = encodeUtf8 s
+-- Builtin: split str delim (an empty delimiter splits into bytes)
+reduceApp _ _ e@(App (Name "split") (StringLit s)) (StringLit delim)
+  | not (T.null delim) = listToCons (map StringLit (T.splitOn delim s))
+  | Just parts <- mapM (bytesLit . BS.singleton) (BS.unpack (encodeUtf8 s)) = listToCons parts
+  | otherwise = App e (StringLit delim)
 -- Builtin: join delim list
 reduceApp _ _ (App (Name "join") (StringLit delim)) lst
   | Just strs <- consToStrings lst = StringLit (T.intercalate delim strs)
@@ -904,19 +913,23 @@ nativeBuiltinNames = runtimeBuiltinNames
 
 -- Builtins that should fire before env lookup (by original name)
 tryBuiltin1 :: Int -> Env -> Text -> Expr -> Maybe Expr
-tryBuiltin1 d env "len" x = 
-  let rx = reduceD d env x
-  in case rx of
-  StringLit s -> Just $ IntLit (fromIntegral (T.length s))
-  _           -> Nothing  -- fall through to prelude len for lists
+-- len: bytes of a string, elements of a list, 0/1 for Nothing/Just
+-- (matches mi_builtin_len; anything else is left for the runtime to reject)
+tryBuiltin1 d env "len" x = case reduceD d env x of
+  StringLit s -> Just $ IntLit (fromIntegral (utf8Length s))
+  Record "Nothing" [] -> Just $ IntLit 0
+  Record "Just" [_] -> Just $ IntLit 1
+  rx | Just xs <- consToList rx -> Just $ IntLit (fromIntegral (length xs))
+  _ -> Nothing
+-- trim/toUpper/toLower: ASCII only, like the C runtime
 tryBuiltin1 d env "trim" x = case reduceD d env x of
-  StringLit s -> Just $ StringLit (T.strip s)
+  StringLit s -> Just $ StringLit (T.dropAround (`elem` (" \t\n\r" :: String)) s)
   _           -> Nothing
 tryBuiltin1 d env "toUpper" x = case reduceD d env x of
-  StringLit s -> Just $ StringLit (T.toUpper s)
+  StringLit s -> Just $ StringLit (T.map (\c -> if isAsciiLower c then toUpper c else c) s)
   _           -> Nothing
 tryBuiltin1 d env "toLower" x = case reduceD d env x of
-  StringLit s -> Just $ StringLit (T.toLower s)
+  StringLit s -> Just $ StringLit (T.map (\c -> if isAsciiUpper c then toLower c else c) s)
   _           -> Nothing
 tryBuiltin1 d env "toString" x = case reduceD d env x of
   IntLit n      -> Just $ StringLit (T.pack (show n))
@@ -928,42 +941,105 @@ tryBuiltin1 d env "toString" x = case reduceD d env x of
   Record "Nil" [] -> Just $ StringLit "[]"
   Record tag [] -> Just $ StringLit tag
   _             -> Nothing
+-- toInt: an optionally signed run of decimal digits (nothing else, no
+-- whitespace) parses to Just; a finite float truncates toward zero.
 tryBuiltin1 d env "toInt" x = case reduceD d env x of
-  StringLit s -> case reads (T.unpack s) of
-    ((n,""):_) -> Just $ Record "Just" [Binding { bindName = "val", bindParams = []
-                   , bindBody = IntLit n, bindDomain = Value, bindPos = Nothing }]
-    _          -> Just $ Record "Nothing" []
-  FloatLit f  -> Just $ Record "Just" [Binding { bindName = "val", bindParams = []
-                   , bindBody = IntLit (truncate f), bindDomain = Value, bindPos = Nothing }]
-  SizedFloat f _ -> Just $ Record "Just" [Binding { bindName = "val", bindParams = []
-                   , bindBody = IntLit (truncate f), bindDomain = Value, bindPos = Nothing }]
-  _           -> Nothing
+  StringLit s -> Just $ maybe (Record "Nothing" []) (mkJust . IntLit) (parseIntStrict s)
+  IntLit n -> Just $ mkJust (IntLit n)
+  SizedInt n _ _ -> Just $ mkJust (IntLit n)
+  rx | Just f <- floatVal rx ->
+    Just $ if isNaN f || isInfinite f then Record "Nothing" [] else mkJust (IntLit (truncate f))
+  _ -> Nothing
+-- toFloat: only plain decimal literals are folded (they parse identically
+-- here and with C strtod); anything else is left to the runtime.
 tryBuiltin1 d env "toFloat" x = case reduceD d env x of
-  StringLit s -> case reads (T.unpack s) of
-    ((f,""):_) -> Just $ Record "Just" [Binding { bindName = "val", bindParams = []
-                   , bindBody = FloatLit f, bindDomain = Value, bindPos = Nothing }]
-    _          -> Just $ Record "Nothing" []
-  _           -> Nothing
+  StringLit s | Just f <- parseFloatPlain s -> Just $ mkJust (FloatLit f)
+  FloatLit f -> Just $ mkJust (FloatLit f)
+  IntLit n | exactDouble n -> Just $ mkJust (FloatLit (fromInteger n))
+  SizedInt n _ _ | exactDouble n -> Just $ mkJust (FloatLit (fromInteger n))
+  _ -> Nothing
 tryBuiltin1 d env "abs" x = case reduceD d env x of
   IntLit n      -> Just $ IntLit (Prelude.abs n)
   FloatLit f    -> Just $ FloatLit (Prelude.abs f)
-  SizedInt n w s -> Just $ SizedInt (Prelude.abs n) w s
+  SizedInt n w s -> Just $ sizedIntResult (Prelude.abs n) (SizedInt n w s) (SizedInt n w s)
   SizedFloat f w -> Just $ SizedFloat (Prelude.abs f) w
   _             -> Nothing
+-- float: integers convert exactly only up to 2^53; larger ones are left to
+-- the runtime so the rounding is done in one place.
 tryBuiltin1 d env "float" x = case reduceD d env x of
-  IntLit n       -> Just $ FloatLit (fromIntegral n)
-  SizedInt n _ _ -> Just $ FloatLit (fromInteger n)
+  IntLit n       | exactDouble n -> Just $ FloatLit (fromInteger n)
+  SizedInt n _ _ | exactDouble n -> Just $ FloatLit (fromInteger n)
+  FloatLit f     -> Just $ FloatLit f
   _              -> Nothing
-tryBuiltin1 d env "round" x = case reduceD d env x of
-  FloatLit f -> Just $ IntLit (Prelude.round f)
-  _          -> Nothing
-tryBuiltin1 d env "floor" x = case reduceD d env x of
-  FloatLit f -> Just $ IntLit (Prelude.floor f)
-  _          -> Nothing
-tryBuiltin1 d env "ceil" x = case reduceD d env x of
-  FloatLit f -> Just $ IntLit (Prelude.ceiling f)
-  _          -> Nothing
+-- round (half away from zero), floor, ceil: Float -> Int, exact
+tryBuiltin1 d env "round" x = floatToIntFold "round" roundHalfAway (reduceD d env x)
+tryBuiltin1 d env "floor" x = floatToIntFold "floor" Prelude.floor (reduceD d env x)
+tryBuiltin1 d env "ceil" x = floatToIntFold "ceil" Prelude.ceiling (reduceD d env x)
 tryBuiltin1 _ _ _ _ = Nothing
+
+mkJust :: Expr -> Expr
+mkJust v = Record "Just" [mkBind "val" v]
+
+-- | Length of a string in bytes (the runtime's notion of length).
+utf8Length :: Text -> Int
+utf8Length = BS.length . encodeUtf8
+
+-- | A string literal from bytes, if they are valid UTF-8.
+bytesLit :: BS.ByteString -> Maybe Expr
+bytesLit b = either (const Nothing) (Just . StringLit) (decodeUtf8' b)
+
+-- | Integers that convert to Double exactly (|n| <= 2^53).
+exactDouble :: Integer -> Bool
+exactDouble n = Prelude.abs n <= 9007199254740992
+
+-- | toInt's string grammar: [+-]?[0-9]+
+parseIntStrict :: Text -> Maybe Integer
+parseIntStrict t = case T.uncons t of
+  Just ('-', r) -> negate <$> digits r
+  Just ('+', r) -> digits r
+  _             -> digits t
+  where digits r | not (T.null r) && T.all isDigit r = Just (read (T.unpack r))
+                 | otherwise = Nothing
+
+-- | Plain decimal floats: [+-]?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?
+parseFloatPlain :: Text -> Maybe Double
+parseFloatPlain t =
+  let (sign, r0) = case T.uncons t of
+        Just ('-', r) -> (negate, r)
+        Just ('+', r) -> (id, r)
+        _             -> (id, t)
+      (intPart, r1) = T.span isDigit r0
+      (fracOk, r2) = case T.uncons r1 of
+        Just ('.', r) -> let (fd, r') = T.span isDigit r in (not (T.null fd), r')
+        _ -> (True, r1)
+      expOk = case T.uncons r2 of
+        Nothing -> True
+        Just (e, r) | e `elem` ("eE" :: String) ->
+          let r' = maybe r (\(c, rr) -> if c `elem` ("+-" :: String) then rr else r) (T.uncons r)
+          in not (T.null r') && T.all isDigit r'
+        _ -> False
+  in if not (T.null intPart) && fracOk && expOk
+       then sign <$> readMaybe (T.unpack (normalize r0))
+       else Nothing
+  where
+    -- Haskell's reader wants a digit after an exponent sign it accepts as-is
+    normalize = T.replace "e+" "e" . T.replace "E+" "e" . T.replace "E" "e"
+
+roundHalfAway :: Double -> Integer
+roundHalfAway f = let (n, r) = properFraction f :: (Integer, Double)
+                  in if Prelude.abs r >= 0.5 then n + (if f < 0 then -1 else 1) else n
+
+-- | Shared fold for round/floor/ceil.  Ints pass through unchanged; NaN and
+-- infinities are an error (as at runtime).
+floatToIntFold :: Text -> (Double -> Integer) -> Expr -> Maybe Expr
+floatToIntFold _ _ (IntLit n) = Just (IntLit n)
+floatToIntFold fn conv e
+  | Just f <- floatVal e =
+      if isNaN f || isInfinite f
+        then Just (Error (T.concat [fn, ": cannot convert ", nonFinite f, " to Int"]))
+        else Just (IntLit (conv f))
+  | otherwise = Nothing
+  where nonFinite f | isNaN f = "nan" | f > 0 = "inf" | otherwise = "-inf"
 
 -- ── Binary operator reduction ─────────────────────────────────────
 

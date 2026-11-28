@@ -1,0 +1,5 @@
+Hello from C!
+14
+cio = _module_ {puts = <closure>}
+result = 14
+main1 = 0

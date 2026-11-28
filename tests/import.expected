@@ -1,0 +1,6 @@
+78.5397
+3.14159
+math = _module_ {pi = 3.14159, tau = 6.28318, circle_area = <closure>}
+area = 78.5397
+main1 = 0
+main2 = 0

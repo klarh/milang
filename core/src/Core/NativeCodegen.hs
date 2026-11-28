@@ -12,7 +12,7 @@ import Text.Read (readMaybe)
 import Control.Monad (when, unless, forM, foldM_)
 import Core.Syntax
 import Core.Builtins (runtimeBuiltins)
-import Core.Codegen (emitPreamble, CGState(..), cfunctionToC, cRetTypeName, cDoubleLit)
+import Core.Codegen (emitPreamble, CGState(..), cfunctionToC, cRetTypeName, cDoubleLit, cSizedBits)
 import Core.Reduce (exprFreeVars)
 import System.IO (Handle, hPutStr, hPutStrLn)
 
@@ -210,7 +210,7 @@ nExprToC _ (FloatLit d) = pure $ "mi_float(" ++ cDoubleLit d ++ ")"
 nExprToC _ (SizedInt n w s)
   | w == 0 && (n > 9223372036854775807 || n < (-9223372036854775808)) =
     pure $ "mi_sized_big(mi_bn_from_str(" ++ cStringLit (show n) ++ "), " ++ showBool s ++ ")"
-  | otherwise = pure $ "mi_sized_int(" ++ show n ++ ", " ++ show w ++ ", " ++ showBool s ++ ")"
+  | otherwise = pure $ "mi_sized_int(" ++ cSizedBits n ++ ", " ++ show w ++ ", " ++ showBool s ++ ")"
   where showBool True = "1"; showBool False = "0"
 
 nExprToC _ (SizedFloat d w)
@@ -748,8 +748,7 @@ nExprToC st (CFunction hdr cname retTy paramTys stdImport) = do
       pure fnName
     Nothing -> pure (T.unpack cname)
   -- Create a CGState adapter sharing our IORefs
-  intCtx <- newIORef Set.empty
-  let cgSt = CGState (ncgNextId st) (ncgTopDefs st) (ncgIncludes st) intCtx
+  let cgSt = CGState (ncgNextId st) (ncgTopDefs st) (ncgIncludes st)
   cfunctionToC cgSt actualCName retTy paramTys
 
 nExprToC st (Namespace bindings) = do
@@ -1855,13 +1854,6 @@ nativeNamespaceToC st hidden allBindings = do
                else curSt
   foldM_ (\curSt b -> emitBinding curSt b) st' liveBs
 
-  -- Re-register len/strlen after prelude (overrides prelude's definition)
-  when (Set.member "len" reachable || Set.member "strlen" reachable) $ do
-    emit "\n  // Re-register native len after prelude\n"
-    when (Set.member "len" reachable) $
-      emit $ "  " ++ cVarName "len" ++ " = mi_native(mi_builtin_len);\n"
-    when (Set.member "strlen" reachable) $
-      emit $ "  " ++ cVarName "strlen" ++ " = mi_native(mi_builtin_len);\n"
 
   emit "\n"
   if hasMainWithArg

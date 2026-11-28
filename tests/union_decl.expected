@@ -1,0 +1,17 @@
+Maybe = _module_ {Just = <closure>, None = None {}}
+None = None {}
+a = Just {_0 = 42}
+b = None {}
+unwrap = <closure>
+result = 42
+Either = _module_ {Left = <closure>, Right = <closure>}
+Left = <closure>
+Right = <closure>
+ok = Right {_0 = success}
+err = Left {_0 = oops}
+Tree = _module_ {Node = <closure>, Leaf = <closure>}
+Node = <closure>
+Leaf = <closure>
+tree = Node {_0 = Leaf {_0 = 1}, _1 = Leaf {_0 = 2}}
+left_val = 1
+right_val = 2

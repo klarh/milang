@@ -1,0 +1,6 @@
+reverse(var):         [jihgf, edcba]
+reverse(inline,idx):  [jihgf, edcba]
+reverse(inline,chars):[jihgf, edcba]
+filter(inline,chars): [edcba, jihgf]
+head(inline,chars):   Just(edcba)
+expected for reverse: [jihgf, edcba]

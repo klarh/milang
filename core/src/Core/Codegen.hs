@@ -1,5 +1,5 @@
 {-# LANGUAGE OverloadedStrings, TemplateHaskell #-}
-module Core.Codegen (codegen, emitPreamble, CGState(..), cfunctionToC, cRetTypeName, cDoubleLit) where
+module Core.Codegen (codegen, emitPreamble, CGState(..), cfunctionToC, cRetTypeName, cDoubleLit, cSizedBits) where
 
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -10,7 +10,6 @@ import Control.Monad (when)
 import qualified Data.Map.Strict as Map
 import Core.Syntax
 import System.IO (Handle, hPutStr, hPutStrLn)
-import System.FilePath (takeFileName)
 import Data.FileEmbed (embedStringFile)
 import Core.Builtins (runtimeBuiltins)
 
@@ -28,16 +27,24 @@ cDoubleLit d
   | isInfinite d = if d > 0 then "INFINITY" else "(-INFINITY)"
   | otherwise = show d
 
+-- | A fixed-width integer literal as an int64_t C expression holding its
+-- value modulo 2^64 (the runtime wraps it to the width), valid for any value
+-- in the signed or unsigned 64-bit range.
+cSizedBits :: Integer -> String
+cSizedBits n
+  | n > 9223372036854775807 = "(int64_t)" ++ show n ++ "ULL"
+  | n == (-9223372036854775808) = "INT64_MIN"
+  | otherwise = show n ++ "LL"
+
 -- | Codegen state
 data CGState = CGState
   { cgNextId   :: IORef Int
   , cgTopDefs  :: IORef [String]
   , cgIncludes :: IORef [String]
-  , cgIntCtx   :: IORef (Set.Set Text)  -- known-integer variable names for native binop
   }
 
 newCGState :: IO CGState
-newCGState = CGState <$> newIORef 0 <*> newIORef [] <*> newIORef [] <*> newIORef Set.empty
+newCGState = CGState <$> newIORef 0 <*> newIORef [] <*> newIORef []
 
 freshId :: CGState -> IO Int
 freshId st = do
@@ -47,31 +54,6 @@ freshId st = do
 
 addTopDef :: CGState -> String -> IO ()
 addTopDef st s = modifyIORef (cgTopDefs st) (s :)
-
--- | Execute an action with a set of known-integer variable names,
--- restoring the previous context afterward.
-withIntCtx :: CGState -> Set.Set Text -> IO a -> IO a
-withIntCtx st ctx action = do
-  old <- readIORef (cgIntCtx st)
-  writeIORef (cgIntCtx st) (Set.union old ctx)
-  result <- action
-  writeIORef (cgIntCtx st) old
-  pure result
-
--- | Check if an expression is known to produce an integer value.
-isKnownInt :: Set.Set Text -> Expr -> Bool
-isKnownInt _ (IntLit _) = True
-isKnownInt _ (SizedInt _ _ _) = True
-isKnownInt ctx (Name n) = Set.member n ctx
-isKnownInt ctx (BinOp op l r) = isBuiltinOp op && isKnownInt ctx l && isKnownInt ctx r
-isKnownInt _ _ = False
-
--- | Check if an expression is a simple integer initializer.
-isIntInit :: Expr -> Bool
-isIntInit (IntLit _) = True
-isIntInit (SizedInt _ _ _) = True
-isIntInit (BinOp op l r) = isBuiltinOp op && isIntInit l && isIntInit r
-isIntInit _ = False
 
 -- | Should this binding domain be skipped during codegen?
 skipDomain :: Domain -> Bool
@@ -111,7 +93,7 @@ captureIO st hidden expr = do
     Namespace bs -> do
       let runtimeBs = filter (not . skipBinding) bs
       let hasMainWithArg = any isMainBinding runtimeBs
-      emit "int main(int argc, char **argv) {\n"
+      emit "MI_NO_OPTIMIZE int main(int argc, char **argv) {\n"
       emit "  MiEnv *_env = mi_env_new(NULL);\n"
       emitBuiltins
       if not hasMainWithArg
@@ -121,10 +103,6 @@ captureIO st hidden expr = do
         code <- bindingEvalCode st b
         emit code
         ) runtimeBs
-      -- Re-emit native len after prelude so it handles both strings and lists
-      emit "  mi_env_set(_env, \"len\", mi_native(mi_builtin_len));\n"
-      emit "  mi_env_set(_env, \"strlen\", mi_native(mi_builtin_len));\n"
-      emit "\n"
       if hasMainWithArg
         then do
           emit "  mi_in_eval = 1;\n"
@@ -140,7 +118,7 @@ captureIO st hidden expr = do
             ) runtimeBs
           emit "  return 0;\n}\n"
     _ -> do
-      emit "int main(int argc, char **argv) {\n"
+      emit "MI_NO_OPTIMIZE int main(int argc, char **argv) {\n"
       emit "  (void)argc; (void)argv;\n"
       emit "  MiEnv *_env = mi_env_new(NULL);\n"
       emitBuiltins
@@ -205,7 +183,7 @@ exprToC _ (SizedInt n w s)
   | w == 0 && (n > 9223372036854775807 || n < (-9223372036854775808)) =
     -- Value exceeds int64_t range, emit as string-parsed bignum
     pure $ "mi_expr_val(mi_sized_big(mi_bn_from_str(\"" ++ show n ++ "\"), " ++ (if s then "1" else "0") ++ "))"
-  | otherwise = pure $ "mi_expr_sized_int(" ++ show n ++ ", " ++ show w ++ ", " ++ (if s then "1" else "0") ++ ")"
+  | otherwise = pure $ "mi_expr_sized_int(" ++ cSizedBits n ++ ", " ++ show w ++ ", " ++ (if s then "1" else "0") ++ ")"
 exprToC _ (SizedFloat d w)
   | w == 32 = pure $ "mi_expr_float32((float)" ++ cDoubleLit d ++ ")"
   | otherwise = pure $ "mi_expr_float(" ++ cDoubleLit d ++ ")"
@@ -229,27 +207,9 @@ exprToC st (BinOp op l r)
     rc <- exprToC st r
     pure $ "mi_expr_app(mi_expr_app(" ++ fc ++ ", " ++ lc ++ "), " ++ rc ++ ")"
   | otherwise = do
-    intCtx <- readIORef (cgIntCtx st)
     lc <- exprToC st l
     rc <- exprToC st r
-    if not (Set.null intCtx)
-      then pure $ "mi_expr_native_binop(\"" ++ T.unpack op ++ "\", " ++ lc ++ ", " ++ rc ++ ")"
-      else pure $ "mi_expr_binop(\"" ++ T.unpack op ++ "\", " ++ lc ++ ", " ++ rc ++ ")"
-
--- | Detect fold/range → for-loop pattern:
---   App(App(App(Name "fold"), Lam acc (Lam iter body)), init,
---       App(App(App(Name "range_helper"), start), end), Record "Nil" []))
-exprToC st expr
-  | Just (accName, iterName, body, initE, startE, endE) <- matchFoldRange expr = do
-    initC  <- exprToC st initE
-    startC <- exprToC st startE
-    endC   <- exprToC st endE
-    -- both iter_var and acc_var assumed int; native_binop type-checks at runtime
-    let intVars = Set.fromList [iterName, accName]
-    bodyC  <- withIntCtx st intVars (exprToC st body)
-    pure $ "mi_expr_for_range(\"" ++ T.unpack accName ++ "\", \"" ++
-           T.unpack iterName ++ "\", " ++ initC ++ ", " ++ startC ++ ", " ++
-           endC ++ ", " ++ bodyC ++ ")"
+    pure $ "mi_expr_binop(\"" ++ T.unpack op ++ "\", " ++ lc ++ ", " ++ rc ++ ")"
 
 exprToC st (App f x) = do
   fc <- exprToC st f
@@ -258,21 +218,9 @@ exprToC st (App f x) = do
 
 exprToC st (Lam param body) = do
   bc <- exprToC st body
-  pure $ "mi_expr_lam(\"" ++ T.unpack param ++ "\", " ++ bc ++ ")"
-
--- | Detect tail-recursive With binding → EXPR_TAIL_LOOP
-exprToC st expr
-  | Just (funcName, params, initExprs, bodyExpr) <- matchTailLoop expr = do
-    let nparams = length params
-    initCs <- mapM (exprToC st) initExprs
-    -- Params whose init exprs are integer are known-int inside the loop body
-    let intParams = Set.fromList params  -- all tail-loop params assumed int; native_binop type-checks at runtime
-    bodyC  <- withIntCtx st intParams (tailBodyToC st funcName nparams bodyExpr)
-    let paramStrs = map (\p -> "\"" ++ T.unpack p ++ "\"") params
-    pure $ "mi_expr_tail_loop(" ++ show nparams ++ ", " ++
-           "(char*[]){" ++ intercalate ", " paramStrs ++ "}, " ++
-           "(MiExpr*[]){" ++ intercalate ", " initCs ++ "}, " ++
-           bodyC ++ ")"
+  -- Quoted (#x) params bind as plain names at runtime; Quote/Splice are
+  -- transparent here, as in the native backend.
+  pure $ "mi_expr_lam(\"" ++ T.unpack (lamParamName param) ++ "\", " ++ bc ++ ")"
 
 exprToC st (With body bindings) = do
   bc <- exprToC st body
@@ -446,7 +394,9 @@ cffiLeaf st cname retTy allParamTys inputParams outputParams = do
             _ -> "&_out_" ++ show origIdx
           else let inputIdx = length [() | (j, _) <- inputParams, j < origIdx]
                in case Map.lookup inputIdx cbTrampolineMap of
-                    Just tn -> tn ++ "_trampoline"
+                    -- via void*: header callback types may carry qualifiers
+                    -- (const void *) that CType does not record
+                    Just tn -> "(void *)" ++ tn ++ "_trampoline"
                     Nothing -> miToCArg t (inputArgExpr inputIdx)
         ) (zip [0..] allParamTys)
       callExpr = cname ++ "(" ++ cArgList ++ ")"
@@ -704,7 +654,7 @@ bindingStructToC st b = do
   let lazyFlag = if bindDomain b == Lazy then "1" else "0"
   pure $ "mi_binding(\"" ++ T.unpack (bindName b) ++ "\", " ++ lazyFlag ++ ", " ++
     show (length (bindParams b)) ++
-    concatMap (\p -> ", \"" ++ T.unpack p ++ "\"") (bindParams b) ++
+    concatMap (\p -> ", \"" ++ T.unpack (lamParamName p) ++ "\"") (bindParams b) ++
     ", " ++ bc' ++ ")"
 
 -- | Convert an Alt to C MiAlt struct
@@ -750,125 +700,6 @@ isTruthinessCase alts =
   where
     isFalsyAlt (Alt _ Nothing (IntLit 0)) = True
     isFalsyAlt _                          = False
-
--- | Match the fold/range pattern in the reduced AST.
--- fold f acc (range start end) appears after reduction as:
---   App (App (App (Name "fold") (Lam acc (Lam iter body))) init)
---       (App (App (App (Name "range_helper") start) end) (Record "Nil" []))
-matchFoldRange :: Expr -> Maybe (Text, Text, Expr, Expr, Expr, Expr)
-matchFoldRange
-  (App (App (App (Name "fold") (Lam accName (Lam iterName body))) initE)
-       (App (App (App (Name "range_helper") startE) endE) (Record "Nil" [])))
-  = Just (accName, iterName, body, initE, startE, endE)
-matchFoldRange _ = Nothing
-
--- | Match tail-recursive With binding pattern:
---   With (App ... (App (Name funcName) arg1) ... argN) [Binding funcName [] (Lam p1 (Lam p2 ... body))]
--- where all self-calls in body are in tail position.
--- Returns: (param names, initial arg exprs, original body)
-matchTailLoop :: Expr -> Maybe (Text, [Text], [Expr], Expr)
-matchTailLoop (With callExpr [b])
-  | bindDomain b == Value
-  , not (null params)
-  , let funcName = bindName b
-  , Just initArgs <- matchCallChain funcName callExpr
-  , length initArgs == length params
-  , allTailCalls funcName (length params) lamBody
-  = Just (funcName, params, initArgs, lamBody)
-  where
-    (params, lamBody) = unwrapLams (bindBody b)
-matchTailLoop _ = Nothing
-
--- | Unwrap a chain of Lam constructors into (param names, body)
-unwrapLams :: Expr -> ([Text], Expr)
-unwrapLams (Lam p body) = let (ps, b) = unwrapLams body in (p:ps, b)
-unwrapLams body = ([], body)
-
--- | Match a chain of App calls: App(App(App(Name funcName, a1), a2), a3) → Just [a1, a2, a3]
-matchCallChain :: Text -> Expr -> Maybe [Expr]
-matchCallChain funcName expr = go expr []
-  where
-    go (App f x) args = go f (x : args)
-    go (Name n) args | n == funcName = Just args
-    go _ _ = Nothing
-
--- | Check if all occurrences of funcName are in tail position.
-allTailCalls :: Text -> Int -> Expr -> Bool
-allTailCalls funcName nparams body = tailCheck body
-  where
-    -- An expression is valid if all self-references are in tail position
-    tailCheck (Case scrut alts) =
-      noRef scrut && all (\(Alt _ g b) -> maybe True noRef g && tailCheck b) alts
-    tailCheck e
-      | Just args <- matchCallChain funcName e
-      , length args == nparams = all noRef args
-    tailCheck (Name n) = n /= funcName
-    tailCheck (BinOp _ l r) = noRef l && noRef r
-    tailCheck (App f x) = noRef f && noRef x
-    tailCheck (Lam _ b) = noRef b
-    tailCheck (With b bs) = tailCheck b && all (noRef . bindBody) bs
-    tailCheck (Record _ bs) = all (noRef . bindBody) bs
-    tailCheck (FieldAccess e _) = noRef e
-    tailCheck (Thunk b) = noRef b
-    tailCheck (Namespace bs) = all (noRef . bindBody) bs
-    tailCheck (ListLit es) = all noRef es
-    tailCheck (Quote e) = noRef e
-    tailCheck (Splice e) = noRef e
-    tailCheck _ = True
-
-    -- No reference to funcName at all
-    noRef (Name n) = n /= funcName
-    noRef (BinOp _ l r) = noRef l && noRef r
-    noRef (App f x) = noRef f && noRef x
-    noRef (Lam _ b) = noRef b
-    noRef (Case scrut alts) = noRef scrut && all (\(Alt _ g b) -> maybe True noRef g && noRef b) alts
-    noRef (With b bs) = noRef b && all (noRef . bindBody) bs
-    noRef (Record _ bs) = all (noRef . bindBody) bs
-    noRef (FieldAccess e _) = noRef e
-    noRef (Thunk b) = noRef b
-    noRef (Namespace bs) = all (noRef . bindBody) bs
-    noRef (ListLit es) = all noRef es
-    noRef (Quote e) = noRef e
-    noRef (Splice e) = noRef e
-    noRef _ = True
-
--- | Like exprToC but emits mi_expr_tail_call for tail calls to funcName.
--- In tail position, self-calls become tail_call; in non-tail positions,
--- falls back to normal exprToC (which won't encounter funcName since
--- allTailCalls verified it only appears in tail position).
-tailBodyToC :: CGState -> Text -> Int -> Expr -> IO String
-tailBodyToC st funcName nparams (Case (Case cond innerAlts) [Alt (PLit (IntLit 0)) Nothing elseBr, Alt PWild Nothing thenBr])
-  | isTruthinessCase innerAlts = do
-    cc <- exprToC st cond
-    tc <- tailBodyToC st funcName nparams thenBr
-    ec <- tailBodyToC st funcName nparams elseBr
-    pure $ "mi_expr_if(" ++ cc ++ ", " ++ tc ++ ", " ++ ec ++ ")"
-tailBodyToC st funcName nparams (Case scrut alts) = do
-  sc <- exprToC st scrut
-  altCodes <- mapM (tailAltToC st funcName nparams) alts
-  pure $ "mi_expr_case(" ++ sc ++ ", " ++ show (length alts) ++ ", " ++
-    intercalate ", " altCodes ++ ")"
-tailBodyToC st funcName nparams expr
-  | Just args <- matchCallChain funcName expr
-  , length args == nparams = do
-    argCs <- mapM (exprToC st) args
-    pure $ "mi_expr_tail_call(" ++ show nparams ++ ", " ++
-           intercalate ", " argCs ++ ")"
-tailBodyToC st funcName nparams (With body bindings) = do
-  bc <- tailBodyToC st funcName nparams body
-  bindCodes <- mapM (bindingStructToC st) (filter (not . skipBinding) bindings)
-  pure $ "mi_expr_with(" ++ bc ++ ", " ++ show (length bindCodes) ++ ", " ++
-    intercalate ", " bindCodes ++ ")"
-tailBodyToC st _ _ expr = exprToC st expr
-
-tailAltToC :: CGState -> Text -> Int -> Alt -> IO String
-tailAltToC st funcName nparams (Alt pat guard body) = do
-  pc <- patToC pat
-  bc <- tailBodyToC st funcName nparams body
-  gc <- case guard of
-    Nothing -> pure "NULL"
-    Just g  -> exprToC st g
-  pure $ "mi_alt(" ++ pc ++ ", " ++ gc ++ ", " ++ bc ++ ")"
 
 -- ── C runtime preamble ────────────────────────────────────────────
 

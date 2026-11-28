@@ -1,0 +1,19 @@
+q_int = Int {val = 42}
+q_var = Var {name = x}
+q_op = Op {op = +, left = Int {val = 1}, right = Int {val = 2}}
+q_op_tag = +
+r1 = 42
+r2 = 3
+ast = Op {op = *, left = Int {val = 6}, right = Int {val = 7}}
+r3 = 42
+double_ast = <closure>
+r4 = 10
+negate_ast = <closure>
+r5 = -42
+make_if = <closure>
+r6 = 100
+r7 = 200
+swap_op = <closure>
+r8 = -7
+r9 = 30
+r10 = -14

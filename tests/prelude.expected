@@ -1,0 +1,22 @@
+id_test = 42
+const_test = 1
+flip_test = 4
+sum_test = 15
+product_test = 24
+any_true = 1
+any_false = 0
+all_true = 1
+all_false = 0
+has_2 = 1
+has_9 = 0
+range_test = [1, 2, 3, 4, 5]
+range_empty = []
+zip_test = [[1, 10], [2, 20], [3, 30]]
+head_test = Just {val = 10}
+tail_test = Just {val = [20, 30]}
+last_test = Just {val = 30}
+init_test = Just {val = [10, 20]}
+rev_test = [3, 2, 1]
+take_test = [1, 2]
+drop_test = [3, 4, 5]
+enum_test = [[0, a], [1, b], [2, c]]

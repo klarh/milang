@@ -94,7 +94,7 @@ typedef struct MiAlt MiAlt;
 typedef struct MiPat MiPat;
 
 // ── MiVal: runtime values ──
-typedef enum { MI_INT, MI_FLOAT, MI_FLOAT32, MI_STRING, MI_RECORD, MI_CLOSURE, MI_NATIVE, MI_POINTER, MI_MANAGED, MI_SIZED_INT, MI_TAIL_CALL } MiType;
+typedef enum { MI_INT, MI_FLOAT, MI_FLOAT32, MI_STRING, MI_RECORD, MI_CLOSURE, MI_NATIVE, MI_POINTER, MI_MANAGED, MI_SIZED_INT } MiType;
 
 struct MiVal {
   MiType type;
@@ -108,7 +108,6 @@ struct MiVal {
     struct { MiVal (*fn)(MiVal, void*); void *env; int env_nfields; } native;
     void *ptr;
     struct { union { int64_t i; struct MiBignum *big; }; int width; int is_signed; int is_big; } sized;
-    struct { MiVal *args; int nargs; } tail_call;
   } as;
 };
 
@@ -117,8 +116,7 @@ typedef enum {
   EXPR_INT, EXPR_FLOAT, EXPR_FLOAT32, EXPR_STRING, EXPR_NAME, EXPR_BINOP, EXPR_APP,
   EXPR_LAM, EXPR_WITH, EXPR_RECORD, EXPR_FIELD, EXPR_NAMESPACE,
   EXPR_CASE, EXPR_THUNK, EXPR_VAL, EXPR_SIZED_INT,
-  EXPR_IF, EXPR_FOR_RANGE, EXPR_TAIL_LOOP, EXPR_TAIL_CALL,
-  EXPR_NATIVE_BINOP
+  EXPR_IF
 } ExprType;
 
 struct MiExpr {
@@ -140,10 +138,6 @@ struct MiExpr {
     struct { MiExpr *body; } thunk;
     struct { int64_t i; int width; int is_signed; } sized;
     struct { MiExpr *cond; MiExpr *then_br; MiExpr *else_br; } if_expr;
-    struct { char *acc_var; char *iter_var; MiExpr *init; MiExpr *start; MiExpr *end; MiExpr *body; } for_range;
-    struct { int nparams; char **params; MiExpr **inits; MiExpr *body; } tail_loop;
-    struct { int nargs; MiExpr **args; } tail_call;
-    struct { char *op; MiExpr *left; MiExpr *right; } native_binop;
     MiVal val;
   } as;
 };
@@ -443,25 +437,47 @@ static MiBignum *mi_bn_from_str(const char *s) {
 }
 
 // ── Sized integer clamping ──
-static int64_t mi_clamp_signed(int w, int64_t v) {
-  if (w >= 64) return v;
-  int64_t half = (int64_t)1 << (w - 1);
-  int64_t mod = (int64_t)1 << w;
-  return ((v % mod + mod + half) % mod) - half;
-}
-static uint64_t mi_clamp_unsigned(int w, int64_t v) {
-  if (w >= 64) return (uint64_t)v;
-  uint64_t mod = (uint64_t)1 << w;
-  return ((uint64_t)v) % mod;
-}
 
 // ── Value constructors ──
 static MiVal mi_int(int64_t v) { MiVal r; r.type = MI_INT; r.as.i = v; return r; }
+static MiBignum *mi_bn_from_u64(uint64_t uv) {
+  MiBignum *b = mi_bn_alloc(2); b->sign = 0;
+  b->digits[0] = (uint32_t)(uv & 0xFFFFFFFFu);
+  b->digits[1] = (uint32_t)(uv >> 32);
+  b->len = 2; mi_bn_trim(b); return b;
+}
+// The low 64 bits of a bignum's two's-complement representation (its value
+// modulo 2^64).
+static uint64_t mi_bn_low64(MiBignum *b) {
+  uint64_t uv = 0;
+  if (b->len > 0) uv = b->digits[0];
+  if (b->len > 1) uv |= ((uint64_t)b->digits[1] << 32);
+  return b->sign ? (uint64_t)0 - uv : uv;
+}
+// Build a fixed-width (1..64 bit) sized int from a value given modulo 2^64:
+// wraps to the width, then sign-extends (signed) or zero-extends (unsigned).
+// Unsigned 64-bit values above INT64_MAX are stored as bignums so that every
+// generic path (printing, comparison, division, float conversion) sees the
+// true value.
+static MiVal mi_sized_wrap(uint64_t bits, int w, int s) {
+  MiVal r; r.type = MI_SIZED_INT; r.as.sized.width = w; r.as.sized.is_signed = s;
+  r.as.sized.is_big = 0;
+  if (w < 64) {
+    uint64_t mask = ((uint64_t)1 << w) - 1;
+    bits &= mask;
+    if (s && ((bits >> (w - 1)) & 1)) bits |= ~mask;
+  }
+  if (!s && bits > (uint64_t)INT64_MAX) {
+    r.as.sized.is_big = 1; r.as.sized.big = mi_bn_from_u64(bits);
+  } else {
+    r.as.sized.i = (int64_t)bits;
+  }
+  return r;
+}
 static MiVal mi_sized_int(int64_t v, int w, int s) {
-  MiVal r; r.type = MI_SIZED_INT; r.as.sized.is_big = 0;
-  if (w == 0) { r.as.sized.i = v; }
-  else { r.as.sized.i = s ? mi_clamp_signed(w, v) : (int64_t)mi_clamp_unsigned(w, v); }
-  r.as.sized.width = w; r.as.sized.is_signed = s; return r;
+  if (w != 0) return mi_sized_wrap((uint64_t)v, w, s);
+  MiVal r; r.type = MI_SIZED_INT; r.as.sized.is_big = 0; r.as.sized.i = v;
+  r.as.sized.width = 0; r.as.sized.is_signed = s; return r;
 }
 static MiVal mi_sized_big(MiBignum *b, int s) {
   if (mi_bn_fits_i64(b)) return mi_sized_int(mi_bn_to_i64(b), 0, s);
@@ -598,6 +614,15 @@ static MiVal mi_native_env_n(MiVal (*fn)(MiVal, void*), void *env, int nfields) 
 #define MI_NORETURN __declspec(noreturn)
 #else
 #define MI_NORETURN _Noreturn
+#endif
+// Interpreter programs build their whole expression tree in main(); that code
+// runs once, and optimizing it costs far more compile time than it saves.
+#if defined(__clang__)
+#define MI_NO_OPTIMIZE __attribute__((optnone, noinline))
+#elif defined(__GNUC__)
+#define MI_NO_OPTIMIZE __attribute__((optimize("O0")))
+#else
+#define MI_NO_OPTIMIZE
 #endif
 static MI_NORETURN void mi_error(const char *loc, const char *msg) {
   fflush(stdout);
@@ -1147,33 +1172,6 @@ static MiExpr *mi_expr_if(MiExpr *cond, MiExpr *then_br, MiExpr *else_br) {
   e->as.if_expr.cond = cond; e->as.if_expr.then_br = then_br;
   e->as.if_expr.else_br = else_br; return e;
 }
-static MiExpr *mi_expr_for_range(const char *acc_var, const char *iter_var,
-    MiExpr *init, MiExpr *start, MiExpr *end, MiExpr *body) {
-  MiExpr *e = mi_perm_alloc(sizeof(MiExpr)); e->type = EXPR_FOR_RANGE;
-  e->as.for_range.acc_var = mi_perm_strdup(acc_var);
-  e->as.for_range.iter_var = mi_perm_strdup(iter_var);
-  e->as.for_range.init = init; e->as.for_range.start = start;
-  e->as.for_range.end = end; e->as.for_range.body = body; return e;
-}
-static MiExpr *mi_expr_tail_loop(int nparams, char **params, MiExpr **inits, MiExpr *body) {
-  MiExpr *e = mi_perm_alloc(sizeof(MiExpr)); e->type = EXPR_TAIL_LOOP;
-  e->as.tail_loop.nparams = nparams; e->as.tail_loop.params = params;
-  e->as.tail_loop.inits = inits; e->as.tail_loop.body = body; return e;
-}
-static MiExpr *mi_expr_tail_call(int nargs, ...) {
-  MiExpr *e = mi_perm_alloc(sizeof(MiExpr)); e->type = EXPR_TAIL_CALL;
-  e->as.tail_call.nargs = nargs;
-  e->as.tail_call.args = mi_perm_alloc(nargs * sizeof(MiExpr*));
-  va_list args; va_start(args, nargs);
-  for (int i = 0; i < nargs; i++) e->as.tail_call.args[i] = va_arg(args, MiExpr*);
-  va_end(args); return e;
-}
-
-static MiExpr *mi_expr_native_binop(const char *op, MiExpr *left, MiExpr *right) {
-  MiExpr *e = mi_perm_alloc(sizeof(MiExpr)); e->type = EXPR_NATIVE_BINOP;
-  e->as.native_binop.op = mi_perm_strdup(op);
-  e->as.native_binop.left = left; e->as.native_binop.right = right; return e;
-}
 
 // ── Helpers ──
 static double mi_to_float(MiVal v) {
@@ -1217,6 +1215,7 @@ static int mi_is_cons_list(MiVal v);
 static void mi_print_cons_items(MiVal v, int first);
 
 static void mi_print_val(MiVal v) {
+  v = mi_force(v, NULL);
   switch (v.type) {
     case MI_INT:    printf("%" PRId64, v.as.i); break;
     case MI_SIZED_INT: if (v.as.sized.is_big) { int bsz = v.as.sized.big->len*10+16; char *t = (char*)mi_alloc(bsz); mi_bn_tostr(v.as.sized.big, t, bsz); printf("%s", t); } else printf("%" PRId64, v.as.sized.i); break;
@@ -1271,8 +1270,10 @@ static MiVal mi_apply(MiVal f, MiVal arg) {
 // ── Force thunk ──
 static MiVal mi_force(MiVal v, MiEnv *env) {
   (void)env;
-  if (v.type == MI_CLOSURE && v.as.closure.param && strcmp(v.as.closure.param, "_thunk_") == 0)
-    return mi_eval(v.as.closure.body, v.as.closure.env);
+  // A thunk may evaluate to another thunk (e.g. `~acc` where acc is itself
+  // lazy), so keep forcing until we reach a value.
+  while (v.type == MI_CLOSURE && v.as.closure.param && strcmp(v.as.closure.param, "_thunk_") == 0)
+    v = mi_eval(v.as.closure.body, v.as.closure.env);
   return v;
 }
 
@@ -1452,15 +1453,25 @@ static MiVal mi_binop(const char *op, MiVal a, MiVal b) {
     int a_big = (a.type == MI_SIZED_INT && a.as.sized.is_big);
     int b_big = (b.type == MI_SIZED_INT && b.as.sized.is_big);
     // If either is bignum or width==0 (arbitrary precision), use bignum path
+    // (fixed-width results are then wrapped back to the width)
     if (a_big || b_big || w == 0) {
       MiBignum *ba = a_big ? a.as.sized.big : mi_bn_from_i64(mi_int_val_i64(a));
       MiBignum *bb = b_big ? b.as.sized.big : mi_bn_from_i64(mi_int_val_i64(b));
-      if (strcmp(op, "+") == 0) return mi_sized_big(mi_bn_add(ba, bb), s);
-      if (strcmp(op, "-") == 0) return mi_sized_big(mi_bn_sub(ba, bb), s);
-      if (strcmp(op, "*") == 0) return mi_sized_big(mi_bn_mul(ba, bb), s);
-      if (strcmp(op, "/") == 0) return mi_sized_big(mi_bn_div(ba, bb), s);
-      if (strcmp(op, "%") == 0) return mi_sized_big(mi_bn_mod(ba, bb), s);
-      if (strcmp(op, "**") == 0) return mi_sized_big(mi_bn_pow(ba, b_big ? mi_bn_to_i64(bb) : mi_int_val_i64(b)), s);
+      MiBignum *res = NULL;
+      if (strcmp(op, "+") == 0) res = mi_bn_add(ba, bb);
+      else if (strcmp(op, "-") == 0) res = mi_bn_sub(ba, bb);
+      else if (strcmp(op, "*") == 0) res = mi_bn_mul(ba, bb);
+      else if (strcmp(op, "/") == 0) res = mi_bn_div(ba, bb);
+      else if (strcmp(op, "%") == 0) res = mi_bn_mod(ba, bb);
+      else if (strcmp(op, "**") == 0) {
+        if (w != 0) {  // only the low 64 bits matter: square-and-multiply mod 2^64
+          uint64_t base = mi_bn_low64(ba), acc = 1;
+          for (int64_t e = b_big ? mi_bn_to_i64(bb) : mi_int_val_i64(b); e > 0; e >>= 1) { if (e & 1) acc *= base; base *= base; }
+          return mi_sized_wrap(acc, w, s);
+        }
+        res = mi_bn_pow(ba, b_big ? mi_bn_to_i64(bb) : mi_int_val_i64(b));
+      }
+      if (res) return w ? mi_sized_wrap(mi_bn_low64(res), w, s) : mi_sized_big(res, s);
       if (strcmp(op, "<") == 0) return mi_int(mi_bn_cmp(ba, bb) < 0);
       if (strcmp(op, ">") == 0) return mi_int(mi_bn_cmp(ba, bb) > 0);
       if (strcmp(op, "<=") == 0) return mi_int(mi_bn_cmp(ba, bb) <= 0);
@@ -1485,7 +1496,7 @@ static MiVal mi_binop(const char *op, MiVal a, MiVal b) {
     else if (strcmp(op, "<=") == 0) return mi_int(ia <= ib);
     else if (strcmp(op, ">=") == 0) return mi_int(ia >= ib);
     else mi_binop_type_error(op, a, b);
-    return mi_sized_int(r, w, s);
+    return mi_sized_wrap((uint64_t)r, w, s);
   }
   int64_t ia = a.as.i, ib = b.as.i;
   // Overflow-detecting arithmetic for plain ints (auto-promote to bignum)
@@ -1664,119 +1675,6 @@ static MiVal mi_eval(MiExpr *expr, MiEnv *env) {
       }
     }
 
-    case EXPR_FOR_RANGE: {
-      MiEnv *loop_env = mi_env_new(env);
-      mi_gc_env_root_push(loop_env);
-      MiVal acc = mi_force(mi_eval(expr->as.for_range.init, env), env);
-      int64_t start = mi_force(mi_eval(expr->as.for_range.start, env), env).as.i;
-      int64_t end = mi_force(mi_eval(expr->as.for_range.end, env), env).as.i;
-      MiArenaMark _fr_mark = mi_arena_mark();
-      mi_nenv_push_mark();
-      for (int64_t _i = start; _i < end; _i++) {
-        if (mi_arena_total > mi_arena_gc_next) {
-          mi_env_set(loop_env, expr->as.for_range.acc_var, acc);
-          mi_gc_collect_arena();
-          acc = mi_env_get(loop_env, expr->as.for_range.acc_var);
-        }
-        mi_env_set(loop_env, expr->as.for_range.iter_var, mi_int(_i));
-        mi_env_set(loop_env, expr->as.for_range.acc_var, acc);
-        acc = mi_force(mi_eval(expr->as.for_range.body, loop_env), loop_env);
-      }
-      mi_nenv_pop_mark();
-      if (mi_gc_env_root_count > 0) mi_gc_env_root_count--;
-      return acc;
-    }
-
-    case EXPR_TAIL_LOOP: {
-      MiEnv *loop_env = mi_env_new(env);
-      mi_gc_env_root_push(loop_env);
-      for (int _ti = 0; _ti < expr->as.tail_loop.nparams; _ti++) {
-        MiVal init_val = mi_force(mi_eval(expr->as.tail_loop.inits[_ti], env), env);
-        mi_env_set(loop_env, expr->as.tail_loop.params[_ti], init_val);
-      }
-      MiArenaMark _tco_mark = mi_arena_mark();
-      mi_nenv_push_mark();
-      for (;;) {
-        if (mi_arena_total > mi_arena_gc_next)
-          mi_gc_collect_arena();
-        MiVal result = mi_eval(expr->as.tail_loop.body, loop_env);
-        result = mi_force(result, loop_env);
-        if (result.type != MI_TAIL_CALL) {
-          mi_nenv_pop_mark();
-          if (mi_gc_env_root_count > 0) mi_gc_env_root_count--;
-          return result;
-        }
-        int _tn = result.as.tail_call.nargs;
-        for (int _ti = 0; _ti < _tn; _ti++) {
-          mi_env_set(loop_env, expr->as.tail_loop.params[_ti], result.as.tail_call.args[_ti]);
-        }
-        free(result.as.tail_call.args);
-      }
-    }
-
-    case EXPR_TAIL_CALL: {
-      int _tn = expr->as.tail_call.nargs;
-      MiVal *_targs = (MiVal*)mi_safe_malloc(_tn * sizeof(MiVal));
-      mi_gc_env_root_push(env);
-      for (int _ti = 0; _ti < _tn; _ti++) {
-        _targs[_ti] = mi_force(mi_eval(expr->as.tail_call.args[_ti], env), env);
-      }
-      if (mi_gc_env_root_count > 0) mi_gc_env_root_count--;
-      MiVal r; r.type = MI_TAIL_CALL;
-      r.as.tail_call.args = _targs; r.as.tail_call.nargs = _tn;
-      return r;
-    }
-
-    case EXPR_NATIVE_BINOP: {
-      MiVal _vl = mi_eval(expr->as.native_binop.left, env);
-      MiVal _vr = mi_eval(expr->as.native_binop.right, env);
-      const char *_nop = expr->as.native_binop.op;
-      if (_vl.type == MI_INT && _vr.type == MI_INT) {
-        int64_t _nl = _vl.as.i, _nr = _vr.as.i;
-        if (_nop[0] == '+' && !_nop[1]) { int64_t _res; if (__builtin_add_overflow(_nl, _nr, &_res)) return mi_sized_big(mi_bn_add(mi_bn_from_i64(_nl), mi_bn_from_i64(_nr)), 1); return mi_int(_res); }
-        if (_nop[0] == '-' && !_nop[1]) { int64_t _res; if (__builtin_sub_overflow(_nl, _nr, &_res)) return mi_sized_big(mi_bn_sub(mi_bn_from_i64(_nl), mi_bn_from_i64(_nr)), 1); return mi_int(_res); }
-        if (_nop[0] == '*' && !_nop[1]) { int64_t _res; if (__builtin_mul_overflow(_nl, _nr, &_res)) return mi_sized_big(mi_bn_mul(mi_bn_from_i64(_nl), mi_bn_from_i64(_nr)), 1); return mi_int(_res); }
-        if (_nop[0] == '/' && !_nop[1] && _nr != 0 && _nr != -1) return mi_int(_nl / _nr);
-        if (_nop[0] == '%' && !_nop[1] && _nr != 0 && _nr != -1) return mi_int(_nl % _nr);
-        if (_nop[0] == '<' && !_nop[1]) return mi_int(_nl < _nr);
-        if (_nop[0] == '<' && _nop[1] == '=') return mi_int(_nl <= _nr);
-        if (_nop[0] == '>' && !_nop[1]) return mi_int(_nl > _nr);
-        if (_nop[0] == '>' && _nop[1] == '=') return mi_int(_nl >= _nr);
-        if (_nop[0] == '=' && _nop[1] == '=') return mi_int(_nl == _nr);
-        if (_nop[0] == '/' && _nop[1] == '=') return mi_int(_nl != _nr);
-        return mi_binop(_nop, mi_int(_nl), mi_int(_nr));
-      }
-      if (_vl.type == MI_FLOAT && _vr.type == MI_FLOAT) {
-        double _fl = _vl.as.f, _fr = _vr.as.f;
-        if (_nop[0] == '+' && !_nop[1]) return mi_float(_fl + _fr);
-        if (_nop[0] == '-' && !_nop[1]) return mi_float(_fl - _fr);
-        if (_nop[0] == '*' && !_nop[1]) return mi_float(_fl * _fr);
-        if (_nop[0] == '/' && !_nop[1]) return mi_float(_fl / _fr);
-        if (_nop[0] == '<' && !_nop[1]) return mi_int(_fl < _fr);
-        if (_nop[0] == '<' && _nop[1] == '=') return mi_int(_fl <= _fr);
-        if (_nop[0] == '>' && !_nop[1]) return mi_int(_fl > _fr);
-        if (_nop[0] == '>' && _nop[1] == '=') return mi_int(_fl >= _fr);
-        if (_nop[0] == '=' && _nop[1] == '=') return mi_int(_fl == _fr);
-        if (_nop[0] == '/' && _nop[1] == '=') return mi_int(_fl != _fr);
-        if (_nop[0] == '*' && _nop[1] == '*') return mi_float(pow(_fl, _fr));
-      }
-      if (_vl.type == MI_FLOAT32 && _vr.type == MI_FLOAT32) {
-        float _fl = _vl.as.f32, _fr = _vr.as.f32;
-        if (_nop[0] == '+' && !_nop[1]) return mi_float32(_fl + _fr);
-        if (_nop[0] == '-' && !_nop[1]) return mi_float32(_fl - _fr);
-        if (_nop[0] == '*' && !_nop[1]) return mi_float32(_fl * _fr);
-        if (_nop[0] == '/' && !_nop[1]) return mi_float32(_fl / _fr);
-        if (_nop[0] == '<' && !_nop[1]) return mi_int(_fl < _fr);
-        if (_nop[0] == '<' && _nop[1] == '=') return mi_int(_fl <= _fr);
-        if (_nop[0] == '>' && !_nop[1]) return mi_int(_fl > _fr);
-        if (_nop[0] == '>' && _nop[1] == '=') return mi_int(_fl >= _fr);
-        if (_nop[0] == '=' && _nop[1] == '=') return mi_int(_fl == _fr);
-        if (_nop[0] == '/' && _nop[1] == '=') return mi_int(_fl != _fr);
-        if (_nop[0] == '*' && _nop[1] == '*') return mi_float32(powf(_fl, _fr));
-      }
-      return mi_binop(_nop, _vl, _vr);
-    }
-
     case EXPR_THUNK: {
       MiVal r; r.type = MI_CLOSURE;
       r.as.closure.body = expr->as.thunk.body;
@@ -1826,52 +1724,80 @@ static MiVal mi_builtin_if(MiVal cond, void *env) {
   e->cond = cond; return mi_native_env(mi_builtin_if2, e);
 }
 
-// len
-static MiVal mi_builtin_len(MiVal v, void *e) {
-  (void)e;
-  if (v.type == MI_STRING) return mi_int(v.as.str.len);
-  if (v.type == MI_RECORD) {
-    int64_t n = 0; MiVal cur = v;
-    while (cur.type == MI_RECORD && strcmp(cur.as.rec.tag, "Cons") == 0) { n++; cur = cur.as.rec.fields[1]; }
-    return mi_int(n);
+// ── Argument checks for builtins ──
+static const char *mi_type_name(MiVal v);
+static MiVal mi_expect_string(MiVal v, const char *fn) {
+  v = mi_force(v, NULL);
+  if (v.type != MI_STRING) mi_errorf(NULL, "type error: %s expects a String, got %s", fn, mi_type_name(v));
+  return v;
+}
+// An integer argument used as an index or count; out-of-range bignums
+// saturate (every builtin clamps indices anyway).
+static int64_t mi_expect_index(MiVal v, const char *fn) {
+  v = mi_force(v, NULL);
+  if (v.type == MI_INT) return v.as.i;
+  if (v.type == MI_SIZED_INT) {
+    if (!v.as.sized.is_big) return v.as.sized.i;
+    return v.as.sized.big->sign ? INT64_MIN : INT64_MAX;
   }
-  return mi_int(0);
+  mi_errorf(NULL, "type error: %s expects an Int index, got %s", fn, mi_type_name(v));
+}
+static int mi_is_tag(MiVal v, const char *tag) {
+  return v.type == MI_RECORD && strcmp(v.as.rec.tag, tag) == 0;
 }
 
-// charAt
+// len: bytes of a string, elements of a list, 0/1 for Nothing/Just
+static MiVal mi_builtin_len(MiVal v, void *e) {
+  (void)e;
+  v = mi_force(v, NULL);
+  if (v.type == MI_STRING) return mi_int(v.as.str.len);
+  if (mi_is_tag(v, "Nothing")) return mi_int(0);
+  if (mi_is_tag(v, "Just")) return mi_int(1);
+  if (mi_is_tag(v, "Nil") || mi_is_tag(v, "Cons")) {
+    int64_t n = 0; MiVal cur = v;
+    while (mi_is_tag(cur, "Cons")) { n++; cur = mi_force(cur.as.rec.fields[1], NULL); }
+    return mi_int(n);
+  }
+  mi_errorf(NULL, "type error: len expects a String, List or Maybe, got %s", mi_type_name(v));
+}
+
+// charAt str i: the byte at i, as Maybe String
 struct mi_charAt_env { MiVal str; };
 static MiVal mi_builtin_charAt2(MiVal idx, void *env) {
   struct mi_charAt_env *e = (struct mi_charAt_env *)env;
-  int i = (int)idx.as.i;
+  int64_t i = mi_expect_index(idx, "charAt");
   if (i < 0 || i >= e->str.as.str.len) return mi_nothing();
   return mi_just(mi_stringn(e->str.as.str.data + i, 1));
 }
 static MiVal mi_builtin_charAt(MiVal str, void *env) {
   (void)env; struct mi_charAt_env *e = mi_alloc(sizeof(struct mi_charAt_env));
-  e->str = str; return mi_native_env(mi_builtin_charAt2, e);
+  e->str = mi_expect_string(str, "charAt"); return mi_native_env(mi_builtin_charAt2, e);
 }
 
-// slice
+// slice s start end: bytes (or list elements) in [start, end), clamped
 struct mi_slice_env1 { MiVal val; };
-struct mi_slice_env2 { MiVal val; int start; };
+struct mi_slice_env2 { MiVal val; int64_t start; };
 static MiVal mi_builtin_slice3(MiVal end_val, void *env) {
   struct mi_slice_env2 *e = (struct mi_slice_env2 *)env;
-  int s = e->start;
-  int end = (int)end_val.as.i;
+  int64_t s = e->start;
+  int64_t end = mi_expect_index(end_val, "slice");
   if (e->val.type == MI_STRING) {
-    int n = e->val.as.str.len;
-    if (s < 0) s = 0; if (end > n) end = n; if (s > end) s = end;
-    return mi_stringn(e->val.as.str.data + s, end - s);
+    int64_t n = e->val.as.str.len;
+    if (end > n) end = n;
+    if (end < 0) end = 0;
+    if (s < 0) s = 0;
+    if (s > end) s = end;
+    return mi_stringn(e->val.as.str.data + s, (int)(end - s));
   }
   MiVal cur = e->val;
-  for (int i = 0; i < s && cur.type == MI_RECORD && strcmp(cur.as.rec.tag, "Cons") == 0; i++) cur = cur.as.rec.fields[1];
-  int count = end - s; if (count < 0) count = 0;
+  for (int64_t i = 0; i < s && mi_is_tag(cur, "Cons"); i++) cur = mi_force(cur.as.rec.fields[1], NULL);
+  int64_t count = end - (s < 0 ? 0 : s); if (count < 0) count = 0;
   MiVal result = mi_nil();
-  for (int i = 0; i < count && cur.type == MI_RECORD && strcmp(cur.as.rec.tag, "Cons") == 0; i++) {
-    result = mi_cons(cur.as.rec.fields[0], result); cur = cur.as.rec.fields[1];
+  for (int64_t i = 0; i < count && mi_is_tag(cur, "Cons"); i++) {
+    result = mi_cons(cur.as.rec.fields[0], result); cur = mi_force(cur.as.rec.fields[1], NULL);
   }
   MiVal rev = mi_nil();
-  while (result.type == MI_RECORD && strcmp(result.as.rec.tag, "Cons") == 0) {
+  while (mi_is_tag(result, "Cons")) {
     rev = mi_cons(result.as.rec.fields[0], rev); result = result.as.rec.fields[1];
   }
   return rev;
@@ -1879,30 +1805,35 @@ static MiVal mi_builtin_slice3(MiVal end_val, void *env) {
 static MiVal mi_builtin_slice2(MiVal start, void *env) {
   struct mi_slice_env1 *e1 = (struct mi_slice_env1 *)env;
   struct mi_slice_env2 *e2 = mi_alloc(sizeof(struct mi_slice_env2));
-  e2->val = e1->val; e2->start = (int)start.as.i;
+  e2->val = e1->val; e2->start = mi_expect_index(start, "slice");
   return mi_native_env(mi_builtin_slice3, e2);
 }
 static MiVal mi_builtin_slice(MiVal val, void *env) {
   (void)env; struct mi_slice_env1 *e = mi_alloc(sizeof(struct mi_slice_env1));
+  val = mi_force(val, NULL);
+  if (val.type != MI_STRING && !mi_is_tag(val, "Nil") && !mi_is_tag(val, "Cons"))
+    mi_errorf(NULL, "type error: slice expects a String or List, got %s", mi_type_name(val));
   e->val = val; return mi_native_env(mi_builtin_slice2, e);
 }
 
-// indexOf
+// indexOf haystack needle: byte offset of the first match, -1 if none
 struct mi_indexOf_env { MiVal haystack; };
 static MiVal mi_builtin_indexOf2(MiVal needle, void *env) {
   struct mi_indexOf_env *e = (struct mi_indexOf_env *)env;
+  needle = mi_expect_string(needle, "indexOf");
   char *p = strstr(e->haystack.as.str.data, needle.as.str.data);
   return mi_int(p ? (int64_t)(p - e->haystack.as.str.data) : -1);
 }
 static MiVal mi_builtin_indexOf(MiVal haystack, void *env) {
   (void)env; struct mi_indexOf_env *e = mi_alloc(sizeof(struct mi_indexOf_env));
-  e->haystack = haystack; return mi_native_env(mi_builtin_indexOf2, e);
+  e->haystack = mi_expect_string(haystack, "indexOf"); return mi_native_env(mi_builtin_indexOf2, e);
 }
 
-// split
+// split str delim (an empty delimiter splits into single bytes)
 struct mi_split_env { MiVal str; };
 static MiVal mi_builtin_split2(MiVal delim, void *env) {
   struct mi_split_env *e = (struct mi_split_env *)env;
+  delim = mi_expect_string(delim, "split");
   int dlen = delim.as.str.len;
   if (dlen == 0) {
     int n = e->str.as.str.len;
@@ -1929,37 +1860,42 @@ static MiVal mi_builtin_split2(MiVal delim, void *env) {
 }
 static MiVal mi_builtin_split(MiVal str, void *env) {
   (void)env; struct mi_split_env *e = mi_alloc(sizeof(struct mi_split_env));
-  e->str = str; return mi_native_env(mi_builtin_split2, e);
+  e->str = mi_expect_string(str, "split"); return mi_native_env(mi_builtin_split2, e);
 }
 
-// trim
+// trim: strip ASCII space, tab, CR and LF from both ends
+static int mi_is_trim_space(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
 static MiVal mi_builtin_trim(MiVal str, void *env) {
   (void)env;
+  str = mi_expect_string(str, "trim");
   const char *s = str.as.str.data; int n = str.as.str.len;
-  int start = 0; while (start < n && (s[start]==' '||s[start]=='\t'||s[start]=='\n'||s[start]=='\r')) start++;
-  int end = n; while (end > start && (s[end-1]==' '||s[end-1]=='\t'||s[end-1]=='\n'||s[end-1]=='\r')) end--;
+  int start = 0; while (start < n && mi_is_trim_space(s[start])) start++;
+  int end = n; while (end > start && mi_is_trim_space(s[end-1])) end--;
   return mi_stringn(s + start, end - start);
 }
 
-// toUpper / toLower
-static MiVal mi_builtin_toUpper(MiVal str, void *env) {
-  (void)env; int n = str.as.str.len; char *buf = mi_alloc(n+1);
-  for (int i = 0; i < n; i++) buf[i] = toupper((unsigned char)str.as.str.data[i]);
+// toUpper / toLower: ASCII letters only (locale-independent)
+static MiVal mi_map_ascii(MiVal str, const char *fn, int upper) {
+  str = mi_expect_string(str, fn);
+  int n = str.as.str.len; char *buf = mi_alloc(n + 1);
+  for (int i = 0; i < n; i++) {
+    char c = str.as.str.data[i];
+    if (upper && c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+    else if (!upper && c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    buf[i] = c;
+  }
   buf[n] = '\0';
   MiVal r; r.type = MI_STRING; r.as.str.data = buf; r.as.str.len = n; return r;
 }
-static MiVal mi_builtin_toLower(MiVal str, void *env) {
-  (void)env; int n = str.as.str.len; char *buf = mi_alloc(n+1);
-  for (int i = 0; i < n; i++) buf[i] = tolower((unsigned char)str.as.str.data[i]);
-  buf[n] = '\0';
-  MiVal r; r.type = MI_STRING; r.as.str.data = buf; r.as.str.len = n; return r;
-}
+static MiVal mi_builtin_toUpper(MiVal str, void *env) { (void)env; return mi_map_ascii(str, "toUpper", 1); }
+static MiVal mi_builtin_toLower(MiVal str, void *env) { (void)env; return mi_map_ascii(str, "toLower", 0); }
 
-// replace
+// replace str old new: every occurrence (an empty `old` changes nothing)
 struct mi_replace_env1 { MiVal str; };
 struct mi_replace_env2 { MiVal str; MiVal old; };
 static MiVal mi_builtin_replace3(MiVal new_str, void *env) {
   struct mi_replace_env2 *e = (struct mi_replace_env2 *)env;
+  new_str = mi_expect_string(new_str, "replace");
   if (e->old.as.str.len == 0) return e->str;
   int count = 0;
   const char *p = e->str.as.str.data;
@@ -1981,12 +1917,12 @@ static MiVal mi_builtin_replace3(MiVal new_str, void *env) {
 static MiVal mi_builtin_replace2(MiVal old, void *env) {
   struct mi_replace_env1 *e1 = (struct mi_replace_env1 *)env;
   struct mi_replace_env2 *e2 = mi_alloc(sizeof(struct mi_replace_env2));
-  e2->str = e1->str; e2->old = old;
+  e2->str = e1->str; e2->old = mi_expect_string(old, "replace");
   return mi_native_env(mi_builtin_replace3, e2);
 }
 static MiVal mi_builtin_replace(MiVal str, void *env) {
   (void)env; struct mi_replace_env1 *e = mi_alloc(sizeof(struct mi_replace_env1));
-  e->str = str; return mi_native_env(mi_builtin_replace2, e);
+  e->str = mi_expect_string(str, "replace"); return mi_native_env(mi_builtin_replace2, e);
 }
 
 // toString
@@ -2046,30 +1982,65 @@ static MiVal mi_builtin_toString(MiVal v, void *env) {
   return result;
 }
 
-// toInt
+// An integer-valued double as an Int (bignum beyond int64).  The caller
+// has already rounded it; NaN and infinities are rejected by the caller.
+static MiVal mi_int_from_integral_double(double d) {
+  if (d >= -9223372036854775808.0 && d < 9223372036854775808.0) return mi_int((int64_t)d);
+  char buf[400]; snprintf(buf, sizeof(buf), "%.0f", d);
+  return mi_sized_big(mi_bn_from_str(buf), 1);
+}
+// Any integer value as a plain (unsized) Int.
+static MiVal mi_plain_int(MiVal v) {
+  if (v.type == MI_INT) return v;
+  if (v.as.sized.is_big) {
+    MiBignum *b = v.as.sized.big;
+    return mi_sized_big(b, 1);
+  }
+  return mi_int(v.as.sized.i);
+}
+
+// toInt: Int unchanged; finite Float truncated toward zero; String must be
+// [+-]?[0-9]+ (no whitespace).  Anything else gives Nothing.
 static MiVal mi_builtin_toInt(MiVal v, void *env) {
   (void)env;
-  if (v.type == MI_INT) return mi_just(v);
-  if (v.type == MI_SIZED_INT) { if (v.as.sized.is_big) return mi_just(mi_int(mi_bn_to_i64(v.as.sized.big))); return mi_just(mi_int(v.as.sized.i)); }
-  if (v.type == MI_FLOAT) return mi_just(mi_int((int64_t)v.as.f));
-  if (v.type == MI_FLOAT32) return mi_just(mi_int((int64_t)v.as.f32));
+  v = mi_force(v, NULL);
+  if (v.type == MI_INT || v.type == MI_SIZED_INT) return mi_just(mi_plain_int(v));
+  if (v.type == MI_FLOAT || v.type == MI_FLOAT32) {
+    double d = mi_as_double(v);
+    if (isnan(d) || isinf(d)) return mi_nothing();
+    return mi_just(mi_int_from_integral_double(trunc(d)));
+  }
   if (v.type == MI_STRING) {
-    char *end; long long n = strtoll(v.as.str.data, &end, 10);
-    if (end != v.as.str.data && *end == '\0') return mi_just(mi_int(n));
-    return mi_nothing();
+    const char *s = v.as.str.data; int n = v.as.str.len, i = 0, neg = 0;
+    if (i < n && (s[i] == '+' || s[i] == '-')) { neg = (s[i] == '-'); i++; }
+    if (i >= n) return mi_nothing();
+    for (int j = i; j < n; j++) if (s[j] < '0' || s[j] > '9') return mi_nothing();
+    uint64_t acc = 0; int overflow = 0;
+    for (int j = i; j < n; j++) {
+      uint64_t d = (uint64_t)(s[j] - '0');
+      if (acc > (UINT64_MAX - d) / 10) { overflow = 1; break; }
+      acc = acc * 10 + d;
+    }
+    if (!overflow && !neg && acc <= (uint64_t)INT64_MAX) return mi_just(mi_int((int64_t)acc));
+    if (!overflow && neg && acc <= (uint64_t)INT64_MAX + 1) return mi_just(mi_int((int64_t)(0 - acc)));
+    MiBignum *b = mi_bn_from_str(s + i);
+    b->sign = neg && !mi_bn_is_zero(b);
+    return mi_just(mi_sized_big(b, 1));
   }
   return mi_nothing();
 }
 
-// toFloat
+// toFloat: numbers convert; a String is parsed with strtod but may not
+// start with whitespace.  Anything else gives Nothing.
 static MiVal mi_builtin_toFloat(MiVal v, void *env) {
   (void)env;
-  if (v.type == MI_FLOAT) return mi_just(v);
-  if (v.type == MI_FLOAT32) return mi_just(mi_float((double)v.as.f32));
-  if (v.type == MI_INT) return mi_just(mi_float((double)v.as.i));
+  v = mi_force(v, NULL);
+  if (mi_is_numeric(v)) return mi_just(mi_float(mi_as_double(v)));
   if (v.type == MI_STRING) {
-    char *end; double n = strtod(v.as.str.data, &end);
-    if (end != v.as.str.data && *end == '\0') return mi_just(mi_float(n));
+    const char *s = v.as.str.data;
+    if (v.as.str.len == 0 || isspace((unsigned char)s[0])) return mi_nothing();
+    char *end; double n = strtod(s, &end);
+    if (end != s && *end == '\0') return mi_just(mi_float(n));
     return mi_nothing();
   }
   return mi_nothing();
@@ -2078,42 +2049,46 @@ static MiVal mi_builtin_toFloat(MiVal v, void *env) {
 // float / round / floor / ceil
 static MiVal mi_builtin_float(MiVal v, void *env) {
   (void)env;
-  if (v.type == MI_FLOAT) return v;
-  if (v.type == MI_FLOAT32) return mi_float((double)v.as.f32);
-  if (v.type == MI_SIZED_INT) return mi_float(v.as.sized.is_big ? mi_bn_to_double(v.as.sized.big) : (double)v.as.sized.i);
-  return mi_float((double)v.as.i);
+  v = mi_force(v, NULL);
+  if (!mi_is_numeric(v)) mi_errorf(NULL, "type error: float expects a number, got %s", mi_type_name(v));
+  return mi_float(mi_as_double(v));
 }
-static MiVal mi_builtin_round(MiVal v, void *env) {
-  (void)env;
+static MiVal mi_float_to_int(MiVal v, const char *fn, double (*conv)(double)) {
+  v = mi_force(v, NULL);
   if (v.type == MI_INT || v.type == MI_SIZED_INT) return v;
-  double d = v.as.f; return mi_int((int64_t)(d < 0 ? d - 0.5 : d + 0.5));
+  if (!mi_is_numeric(v)) mi_errorf(NULL, "type error: %s expects a number, got %s", fn, mi_type_name(v));
+  double d = mi_as_double(v);
+  if (isnan(d) || isinf(d))
+    mi_errorf(NULL, "%s: cannot convert %s to Int", fn, isnan(d) ? "nan" : (d > 0 ? "inf" : "-inf"));
+  return mi_int_from_integral_double(conv(d));
 }
-static MiVal mi_builtin_floor(MiVal v, void *env) {
-  (void)env;
-  if (v.type == MI_INT || v.type == MI_SIZED_INT) return v;
-  double d = v.as.f; return mi_int((int64_t)(d >= 0 ? d : d - 1));
-}
-static MiVal mi_builtin_ceil(MiVal v, void *env) {
-  (void)env;
-  if (v.type == MI_INT || v.type == MI_SIZED_INT) return v;
-  double d = v.as.f; int64_t i = (int64_t)d; return mi_int(d > (double)i ? i + 1 : i);
-}
+// round: halves round away from zero
+static MiVal mi_builtin_round(MiVal v, void *env) { (void)env; return mi_float_to_int(v, "round", round); }
+static MiVal mi_builtin_floor(MiVal v, void *env) { (void)env; return mi_float_to_int(v, "floor", floor); }
+static MiVal mi_builtin_ceil(MiVal v, void *env) { (void)env; return mi_float_to_int(v, "ceil", ceil); }
 
 // ── Sized integer runtime builtins ──
 struct mi_sized_env { int width; };
+static MiVal mi_sized_convert(MiVal val, int w, int s) {
+  val = mi_force(val, NULL);
+  if (val.type == MI_INT) return mi_sized_int(val.as.i, w, s);
+  if (val.type != MI_SIZED_INT)
+    mi_errorf(NULL, "type error: %s' expects an Int, got %s", s ? "Int" : "UInt", mi_type_name(val));
+  if (val.as.sized.is_big) {
+    if (w == 0) { MiVal r = val; r.as.sized.width = 0; r.as.sized.is_signed = s; return r; }
+    return mi_sized_wrap(mi_bn_low64(val.as.sized.big), w, s);
+  }
+  return mi_sized_int(val.as.sized.i, w, s);
+}
 static MiVal mi_builtin_sized_int2(MiVal val, void *env) {
-  struct mi_sized_env *e = (struct mi_sized_env *)env;
-  int64_t v = (val.type == MI_SIZED_INT) ? (val.as.sized.is_big ? mi_bn_to_i64(val.as.sized.big) : val.as.sized.i) : val.as.i;
-  return mi_sized_int(v, e->width, 1);
+  return mi_sized_convert(val, ((struct mi_sized_env *)env)->width, 1);
 }
 static MiVal mi_builtin_sized_int(MiVal width, void *env) {
   (void)env; struct mi_sized_env *e = mi_alloc(sizeof(struct mi_sized_env));
   e->width = (int)width.as.i; return mi_native_env(mi_builtin_sized_int2, e);
 }
 static MiVal mi_builtin_sized_uint2(MiVal val, void *env) {
-  struct mi_sized_env *e = (struct mi_sized_env *)env;
-  int64_t v = (val.type == MI_SIZED_INT) ? (val.as.sized.is_big ? mi_bn_to_i64(val.as.sized.big) : val.as.sized.i) : val.as.i;
-  return mi_sized_int(v, e->width, 0);
+  return mi_sized_convert(val, ((struct mi_sized_env *)env)->width, 0);
 }
 static MiVal mi_builtin_sized_uint(MiVal width, void *env) {
   (void)env; struct mi_sized_env *e = mi_alloc(sizeof(struct mi_sized_env));

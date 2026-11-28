@@ -1,0 +1,14 @@
+double = <closure>
+add = <closure>
+greeting = <closure>
+mkPoint = <closure>
+classify = <closure>
+compute = <closure>
+triple = <closure>
+Shape = _module_ {Circle = <closure>, Rect = <closure>}
+Circle = <closure>
+Rect = <closure>
+area = <closure>
+mySum = <closure>
+apply = <closure>
+main = 179

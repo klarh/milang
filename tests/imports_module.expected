@@ -1,0 +1,11 @@
+78.5397
+157.079
+12
+imports = _module_ {myMath = _module_ {pi = 3.14159, tau = 6.28318, circle_area = <closure>}, geo = _module_ {math = _module_ {pi = 3.14159, tau = 6.28318, circle_area = <closure>}, circle_area = <closure>, rect_area = <closure>}}
+helpers = _module_ {imports = _module_ {myMath = _module_ {pi = 3.14159, tau = 6.28318, circle_area = <closure>}, geo = _module_ {math = _module_ {pi = 3.14159, tau = 6.28318, circle_area = <closure>}, circle_area = <closure>, rect_area = <closure>}}, double_area = <closure>}
+area1 = 78.5397
+main1 = 0
+area2 = 157.079
+main2 = 0
+rect = 12
+main3 = 0

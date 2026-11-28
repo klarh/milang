@@ -1,0 +1,101 @@
+-- Regression test: string and conversion builtins must give the same answer
+-- when the compiler folds them and when the C runtime computes them.
+--
+-- `dyn x` hides x from the partial evaluator (the condition depends on
+-- world.argv), so `f (dyn x)` always runs in the runtime while `f x` is
+-- folded at compile time whenever the compiler can.
+--
+-- Strings are byte sequences (UTF-8): len counts bytes, indices are byte
+-- offsets, and toUpper/toLower/trim only touch ASCII.
+
+check label expected actual world =
+  if (toString expected == toString actual) 0 (world.io.println ("FAIL " + label + ": folded " + toString expected + ", runtime " + toString actual) + 1)
+
+main world =
+  one = len world.argv
+  dyn x = if (one == 1) x x
+  c label folded runtime = check label folded runtime world
+
+  results = [
+    -- len
+    c "len utf8" (len "héllo") (len (dyn "héllo")),
+    c "len list" (len [1, 2, 3]) (len (dyn [1, 2, 3])),
+    c "len Nothing" (len Nothing) (len (dyn Nothing)),
+    c "len Just" (len (Just 5)) (len (dyn (Just 5))),
+    -- charAt (byte offsets; a lone non-ASCII byte is left to the runtime)
+    c "charAt ascii" (charAt "hello" 1) (charAt (dyn "hello") 1),
+    c "charAt utf8" (charAt "héllo" 2) (charAt (dyn "héllo") 2),
+    c "charAt mid-char" (len (default "" (charAt "héllo" 1))) (len (default "" (charAt (dyn "héllo") 1))),
+    c "charAt negative" (charAt "hello" (0 - 1)) (charAt (dyn "hello") (0 - 1)),
+    c "charAt past end" (charAt "hello" 5) (charAt (dyn "hello") 5),
+    -- slice (indices clamped to [0, len])
+    c "slice utf8" (slice "héllo" 0 3) (slice (dyn "héllo") 0 3),
+    c "slice mid-char" (len (slice "héllo" 0 2)) (len (slice (dyn "héllo") 0 2)),
+    c "slice negative start" (slice "hello" (0 - 2) 3) (slice (dyn "hello") (0 - 2) 3),
+    c "slice past end" (slice "hello" 3 99) (slice (dyn "hello") 3 99),
+    c "slice reversed" (slice "hello" 4 2) (slice (dyn "hello") 4 2),
+    c "slice list" (slice [1, 2, 3, 4] 1 3) (slice (dyn [1, 2, 3, 4]) 1 3),
+    -- indexOf (byte offset)
+    c "indexOf utf8" (indexOf "héllo" "l") (indexOf (dyn "héllo") "l"),
+    c "indexOf empty needle" (indexOf "abc" "") (indexOf (dyn "abc") ""),
+    c "indexOf missing" (indexOf "abc" "z") (indexOf (dyn "abc") "z"),
+    -- split
+    c "split" (split "a,b,,c," ",") (split (dyn "a,b,,c,") ","),
+    c "split empty delim" (split "abc" "") (split (dyn "abc") ""),
+    c "split empty delim utf8" (len (split "hé" "")) (len (split (dyn "hé") "")),
+    -- trim / case mapping: ASCII only
+    c "trim" (trim " \t x y \r\n") (trim (dyn " \t x y \r\n")),
+    c "trim keeps vtab" (len (trim "\vx")) (len (trim (dyn "\vx"))),
+    c "toUpper utf8" (toUpper "héllo") (toUpper (dyn "héllo")),
+    c "toLower utf8" (toLower "ÀBC") (toLower (dyn "ÀBC")),
+    -- replace
+    c "replace" (replace "hello" "l" "L") (replace (dyn "hello") "l" "L"),
+    c "replace empty old" (replace "aaa" "" "x") (replace (dyn "aaa") "" "x"),
+    -- toInt: [+-]?[0-9]+ only
+    c "toInt" (toInt "42") (toInt (dyn "42")),
+    c "toInt plus" (toInt "+42") (toInt (dyn "+42")),
+    c "toInt minus" (toInt "-42") (toInt (dyn "-42")),
+    c "toInt space" (toInt " 42") (toInt (dyn " 42")),
+    c "toInt hex" (toInt "0x1F") (toInt (dyn "0x1F")),
+    c "toInt empty" (toInt "") (toInt (dyn "")),
+    c "toInt sign only" (toInt "-") (toInt (dyn "-")),
+    c "toInt decimal" (toInt "4.2") (toInt (dyn "4.2")),
+    c "toInt big" (toInt "99999999999999999999") (toInt (dyn "99999999999999999999")),
+    c "toInt min" (toInt "-9223372036854775808") (toInt (dyn "-9223372036854775808")),
+    c "toInt float" (toInt 3.7) (toInt (dyn 3.7)),
+    c "toInt neg float" (toInt (0.0 - 3.7)) (toInt (dyn (0.0 - 3.7))),
+    c "toInt big float" (toInt 1.0e20) (toInt (dyn 1.0e20)),
+    c "toInt nan" (toInt (0.0 / 0.0)) (toInt (dyn (0.0 / 0.0))),
+    c "toInt sized" (toInt (UInt' 8 300)) (toInt (dyn (UInt' 8 300))),
+    -- toFloat
+    c "toFloat" (toFloat "3.5") (toFloat (dyn "3.5")),
+    c "toFloat exp" (toFloat "+1e3") (toFloat (dyn "+1e3")),
+    c "toFloat space" (toFloat " 1") (toFloat (dyn " 1")),
+    c "toFloat int" (toFloat 7) (toFloat (dyn 7)),
+    -- float: exact up to 2^53, beyond that the runtime rounds
+    c "float" (float 12345) (float (dyn 12345)),
+    c "float 2^53+1" (float 9007199254740993) (float (dyn 9007199254740993)),
+    -- round (half away from zero) / floor / ceil
+    c "round half" (round 2.5) (round (dyn 2.5)),
+    c "round neg half" (round (0.0 - 2.5)) (round (dyn (0.0 - 2.5))),
+    c "round just below half" (round 0.49999999999999994) (round (dyn 0.49999999999999994)),
+    c "round big" (round 1.0e20) (round (dyn 1.0e20)),
+    c "floor neg int" (floor (0.0 - 2.0)) (floor (dyn (0.0 - 2.0))),
+    c "floor neg" (floor (0.0 - 2.5)) (floor (dyn (0.0 - 2.5))),
+    c "ceil" (ceil 2.1) (ceil (dyn 2.1)),
+    c "ceil neg" (ceil (0.0 - 2.1)) (ceil (dyn (0.0 - 2.1))),
+    -- fixed-width integers, including unsigned 64-bit values above 2^63
+    c "uint64 literal" (UInt' 64 18000000000000000000) (UInt' 64 (dyn 18000000000000000000)),
+    c "uint64 compare" (UInt' 64 18000000000000000000 > UInt' 64 100) (UInt' 64 (dyn 18000000000000000000) > UInt' 64 100),
+    c "uint64 divide" (UInt' 64 18000000000000000000 / UInt' 64 100) (UInt' 64 (dyn 18000000000000000000) / UInt' 64 100),
+    c "uint64 wrap add" (UInt' 64 18000000000000000000 + UInt' 64 18000000000000000000) (UInt' 64 (dyn 18000000000000000000) + UInt' 64 18000000000000000000),
+    c "uint64 wrap sub" (UInt' 64 0 - 1) (UInt' 64 (dyn 0) - 1),
+    c "uint64 to float" (float (UInt' 64 18000000000000000000)) (float (UInt' 64 (dyn 18000000000000000000))),
+    c "uint64 to int64" (Int' 64 (UInt' 64 18000000000000000000)) (Int' 64 (UInt' 64 (dyn 18000000000000000000))),
+    c "int8 wrap" (Int' 8 200) (Int' 8 (dyn 200)),
+    c "uint8 wrap" (UInt' 8 (0 - 1)) (UInt' 8 (dyn (0 - 1))),
+    c "int8 mul wrap" (Int' 8 100 * 3) (Int' 8 (dyn 100) * 3)
+  ]
+  bad = sum results
+  world.io.println (if (bad == 0) "ok" "FAILED")
+  bad

@@ -1,0 +1,8 @@
+adder = <closure>
+add5 = <closure>
+result1 = 15
+twice = <closure>
+inc = <closure>
+result2 = 5
+make_greeter = <closure>
+hi = hello world

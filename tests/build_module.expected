@@ -1,0 +1,4 @@
+target: c
+os: linux
+arch: x86_64
+platform: native

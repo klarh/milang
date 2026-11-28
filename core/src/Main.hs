@@ -12,6 +12,7 @@ import Control.Monad (unless, when)
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy.Char8 as BSL
 import qualified Data.Text as T
+import Data.Char (isDigit)
 import qualified Data.Text.IO as TIO
 import qualified Data.Set as Set
 import qualified Data.Map.Strict as Map
@@ -24,7 +25,7 @@ import Options.Applicative
 import Core.Syntax
 import Core.Parser (parseProgram, parseExpr)
 import Text.Megaparsec (errorBundlePretty)
-import Core.Reduce (reduce, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars)
+import Core.Reduce (reduce, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, substExpr)
 import Core.Codegen (codegen)
 import Core.Optimize (optimize)
 import Core.NativeCodegen (nativeCodegen)
@@ -268,7 +269,8 @@ buildBinding = mkBind "build" $ Record ""
 -- | Special import "prelude": all prelude bindings + C builtin wrappers
 specialPrelude :: Expr
 specialPrelude =
-  let preludeDefNames = Set.fromList [bindName b | b <- preludeBindings]
+  let -- only value definitions shadow a builtin (not e.g. `len :: a : Num`)
+      preludeDefNames = Set.fromList [bindName b | b <- preludeBindings, bindDomain b `elem` [Value, Lazy]]
       builtinBs = [mkBind n (Builtin n)
                     | n <- Set.toList nativeBuiltinNames
                     , n /= "if", n /= "truthy"
@@ -619,9 +621,21 @@ resolveLocalImport ctx dir pathStr _expectedHash standardImport funFilter = do
                                     allNames = Set.fromList [bindName b | b <- bs]
                                     neededPrelude = Set.intersection modFVs
                                       (Set.difference allNames moduleNames)
+                                    -- References to prelude aliases of runtime
+                                    -- builtins are replaced by the builtin itself
+                                    -- rather than exported as module fields.
+                                    builtinAliases = [ (bindName b, bindBody b) | b <- bs
+                                                     , bindName b `Set.member` neededPrelude
+                                                     , isBuiltinNode (bindBody b) ]
+                                    aliasNames = Set.fromList (map fst builtinAliases)
+                                    inlineAliases e = foldr (\(n, v) acc -> substExpr n v acc) e builtinAliases
+                                    modBs' = [b { bindBody = inlineAliases (bindBody b) } | b <- modBs]
                                     preBs = [b | b <- bs
-                                            , bindName b `Set.member` neededPrelude]
-                                in Namespace (preBs ++ modBs)
+                                            , bindName b `Set.member` neededPrelude
+                                            , not (bindName b `Set.member` aliasNames)]
+                                    isBuiltinNode (Builtin _) = True
+                                    isBuiltinNode _ = False
+                                in Namespace (preBs ++ modBs')
                               _ -> reduced
                         modifyIORef (rcCache ctx) (Map.insert relPath stripped)
                         modifyIORef (rcInProgress ctx) (Set.delete relPath)
@@ -856,6 +870,27 @@ preludeNames = Set.fromList names
       Namespace ctors -> map bindName ctors
       _ -> []
 
+-- | Names to leave out of script-mode output: the prelude's bindings, the
+-- shadow-protected copies the reducer makes of them (_S<hash>_name), and the
+-- injected `build` record.
+-- Names the program itself defines at top level are always shown.
+scriptHidden :: FilePath -> Expr -> IO (Set.Set T.Text)
+scriptHidden file expr = do
+  userNames <- topLevelNames <$> loadAndParse file
+  pure (Set.unions [preludeNames, runtimeBuiltinNames, internal] `Set.difference` userNames)
+  where
+    topLevelNames (Namespace bs) = Set.fromList (map bindName bs)
+    topLevelNames _ = Set.empty
+    internal = case expr of
+      Namespace bs -> Set.fromList [ bindName b | b <- bs, isInternal b ]
+      _ -> Set.empty
+    isInternal b = isShadowCopy (bindName b)
+                || (bindName b == "build" && bindBody b == bindBody buildBinding)
+    isShadowCopy n = case T.stripPrefix "_S" n of
+      Just rest -> let (ds, after) = T.span isDigit rest
+                   in not (T.null ds) && "_" `T.isPrefixOf` after
+      Nothing -> False
+
 -- | raw-reduce: reduce without prelude (kept for internal use)
 cmdRawReduce :: String -> IO ()
 cmdRawReduce file = do
@@ -963,20 +998,21 @@ cmdCompile cc noCache opts = do
   let file = compFile opts
   cwd <- getCurrentDirectory
   (reduced, li) <- loadAndReduce cc noCache file
+  hidden <- scriptHidden file reduced
   let stripped = optimize (stripDeepModules 3 reduced)
       extraFlags = nub ("-lm" : linkFlags li)
       extraSrcs  = nub (linkSources li)
       extraIncls = nub (map ("-I" ++) (linkIncludes li))
       extraCCFlags = nub (linkCCFlags li)
   case compOut opts of
-    Just "-" -> codegen stdout preludeNames stripped
+    Just "-" -> codegen stdout hidden stripped
     Just f | not (isCOutput f) -> do
       -- Binary output: generate C to temp file next to source, compile with gcc
       let cFile = dropExtension file ++ "_core.c"
           gccArgs = ["-O2", "-o", f, cFile, "-I" ++ cwd] ++ extraIncls ++ extraSrcs ++ extraCCFlags ++ extraFlags
       withFile cFile WriteMode $ \h -> do
         emitCompileComment h cc cFile f extraIncls extraSrcs extraFlags
-        codegen h preludeNames stripped
+        codegen h hidden stripped
       (gccExit, _, gccErr) <- readProcessWithExitCode cc gccArgs ""
       case gccExit of
         ExitSuccess -> removeFile cFile
@@ -993,7 +1029,7 @@ cmdCompile cc noCache opts = do
       withFile f WriteMode $ \h -> do
         hPutStrLn h $ "// Compile: " ++ compileCmd
         hPutStrLn h ""
-        codegen h preludeNames stripped
+        codegen h hidden stripped
   where
     isCOutput f = takeExtension f == ".c"
     emitCompileComment h cc' cFile binFile incls srcs flags' = do
@@ -1007,6 +1043,7 @@ cmdRun cc noCache opts = do
   let file = runFile opts
   cwd <- getCurrentDirectory
   (reduced, li) <- loadAndReduce cc noCache file
+  hidden <- scriptHidden file reduced
   let stripped = optimize (stripDeepModules 3 reduced)
       cFile = dropExtension file ++ "_core.c"
       binBase = takeDirectory file </> (takeBaseName file ++ "_core")
@@ -1022,7 +1059,7 @@ cmdRun cc noCache opts = do
       findExisting (p:ps) = do
         e <- doesFileExist p
         if e then return p else findExisting ps
-  withFile cFile WriteMode $ \h -> codegen h preludeNames stripped
+  withFile cFile WriteMode $ \h -> codegen h hidden stripped
   (gccExit, _, gccErr) <- readProcessWithExitCode cc gccArgs ""
   case gccExit of
     ExitSuccess -> pure ()
@@ -1069,20 +1106,21 @@ cmdCompileNative cc noCache opts = do
   let file = compFile opts
   cwd <- getCurrentDirectory
   (reduced, li) <- loadAndReduce cc noCache file
+  hidden <- scriptHidden file reduced
   let stripped = optimize (stripDeepModules 3 reduced)
       extraFlags = nub ("-lm" : linkFlags li)
       extraSrcs  = nub (linkSources li)
       extraIncls = nub (map ("-I" ++) (linkIncludes li))
       extraCCFlags = nub (linkCCFlags li)
   case compOut opts of
-    Just "-" -> nativeCodegen stdout preludeNames stripped
+    Just "-" -> nativeCodegen stdout hidden stripped
     Just f | not (isCOutput f) -> do
       let cFile = dropExtension file ++ "_native.c"
           gccArgs = ["-O2", "-o", f, cFile, "-I" ++ cwd] ++ extraIncls ++ extraSrcs ++ extraCCFlags ++ extraFlags
       withFile cFile WriteMode $ \h -> do
         hPutStrLn h $ "// Compile: " ++ unwords ([cc, "-O2", "-o", f, cFile, "-I" ++ cwd] ++ extraIncls ++ extraSrcs ++ extraCCFlags ++ extraFlags)
         hPutStrLn h ""
-        nativeCodegen h preludeNames stripped
+        nativeCodegen h hidden stripped
       (gccExit, _, gccErr) <- readProcessWithExitCode cc gccArgs ""
       case gccExit of
         ExitSuccess -> removeFile cFile
@@ -1098,7 +1136,7 @@ cmdCompileNative cc noCache opts = do
       withFile f WriteMode $ \h -> do
         hPutStrLn h $ "// Compile: " ++ compileCmd
         hPutStrLn h ""
-        nativeCodegen h preludeNames stripped
+        nativeCodegen h hidden stripped
   where
     isCOutput f = takeExtension f == ".c"
 
@@ -1108,6 +1146,7 @@ cmdRunNative cc noCache opts = do
   let file = runFile opts
   cwd <- getCurrentDirectory
   (reduced, li) <- loadAndReduce cc noCache file
+  hidden <- scriptHidden file reduced
   let stripped = optimize (stripDeepModules 3 reduced)
       cFile = dropExtension file ++ "_native.c"
       binBase = takeDirectory file </> (takeBaseName file ++ "_native")
@@ -1123,7 +1162,7 @@ cmdRunNative cc noCache opts = do
       findExisting (p:ps) = do
         e <- doesFileExist p
         if e then return p else findExisting ps
-  withFile cFile WriteMode $ \h -> nativeCodegen h preludeNames stripped
+  withFile cFile WriteMode $ \h -> nativeCodegen h hidden stripped
   (gccExit, _, gccErr) <- readProcessWithExitCode cc gccArgs ""
   case gccExit of
     ExitSuccess -> pure ()
