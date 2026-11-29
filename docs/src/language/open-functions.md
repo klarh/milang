@@ -18,6 +18,10 @@ if none match, the old definition handles the value.
 If the new definition **includes** a catch-all wildcard, it fully replaces
 the old definition — the catch-all means "I handle everything."
 
+Only functions chain. A plain value that happens to reuse a name
+(`v = x -> 1 = "one"` inside a block, with an outer `v`) is simply a new
+value that shadows the old one.
+
 ```milang
 -- Base: has catch-all
 describe val = val -> _ = "unknown"

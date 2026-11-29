@@ -1,0 +1,10 @@
+-- `+` with operands of unknown type may be string concatenation, so it
+-- must not constrain them to numbers.
+surround left right s = left + s + right
+quote s = surround "\"" "\"" s
+step acc name = acc + name + "," + toString (len name)
+
+main world =
+  world.io.println (quote "hi")
+  world.io.println (fold step "" ["ab", "c"])
+  world.io.println (toString (surround 1 2 3))

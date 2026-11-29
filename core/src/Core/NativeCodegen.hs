@@ -1390,6 +1390,9 @@ matchNativeTailLoop (With callExpr [b])
   , let funcName = bindName b
   , Just initArgs <- matchCallChain funcName callExpr
   , length initArgs == length params
+    -- The loop doesn't bind funcName itself, so an initial argument that
+    -- calls it (e.g. `(f a (f b c)) <- {f = ...}`) would be left dangling.
+  , not (any (Set.member funcName . exprFreeVars) initArgs)
   , allTailCalls funcName (length params) lamBody
   = Just (funcName, params, initArgs, lamBody)
   where

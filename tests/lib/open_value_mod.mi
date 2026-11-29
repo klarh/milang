@@ -1,0 +1,2 @@
+-- Used by open_value_shadow.mi
+show_field rec name = toString (default "" name)

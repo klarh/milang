@@ -1,0 +1,20 @@
+-- A block-local value that shares a name with an outer binding is a new
+-- value, not an open-function extension.  Generated names (the `val0` of
+-- `truthy` and of `toString`) used to chain this way, and passing a
+-- module's partially applied function through `truthy` reduced forever.
+m = import "lib/open_value_mod.mi"
+
+g c = truthy c
+
+-- an explicit value whose match has no catch-all, shadowing an outer value
+v = 10
+pick x =
+  v = x ->
+    1 = "one"
+    2 = "two"
+  v
+
+main world =
+  world.io.println (toString (g (m.show_field 1)))
+  world.io.println (pick 1)
+  world.io.println (pick 2)

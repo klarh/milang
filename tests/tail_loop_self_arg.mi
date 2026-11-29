@@ -1,0 +1,8 @@
+-- A local tail-recursive function called with an argument that calls it
+-- again: the native backend's inline loop must not drop the binding the
+-- inner call needs.
+main world =
+  n = len world.argv
+  total = sumTo 0 (sumTo 0 (n + 3))
+    sumTo acc i = if (i <= 0) acc (sumTo (acc + i) (i - 1))
+  world.io.println (toString total)

@@ -327,15 +327,19 @@ reduceD d env (BinOp op l r) =
     _ -> result
 
 reduceD d env (App f x) =
-  -- Check for single-arg builtins by name before env lookup (e.g. len on strings)
+  -- Check for single-arg builtins by name before env lookup (e.g. len on strings).
+  -- The reduced argument is shared with the paths below, so a builtin that
+  -- can't fold doesn't cost a second reduction of its argument (which made
+  -- nested builtin calls exponential).
+  let xr = reduceD d env x in
   case f of
-    Name n    | Just r <- tryBuiltin1 d env (stripShadowPrefix n) x -> r
-    Builtin n | Just r <- tryBuiltin1 d env n x -> r
+    Name n    | Just r <- tryBuiltin1 (stripShadowPrefix n) xr -> r
+    Builtin n | Just r <- tryBuiltin1 n xr -> r
     -- FieldAccess on builtins (e.g. p.len "hello" via import "prelude")
-    FieldAccess _ n | Just r <- tryBuiltin1 d env n x -> r
+    FieldAccess _ n | Just r <- tryBuiltin1 n xr -> r
     _ -> case collectApp (App f x) of
       (Name n, args) | envIsRec n env ->
-        let args' = map (reduceD d env) args
+        let args' = map (reduceD d env) (init args) ++ [xr]
             unrolls = Map.findWithDefault 0 n (envRecUnrolls env)
             argSz = sum (map exprSize args')
         in case envLookup n env of
@@ -419,11 +423,10 @@ reduceD d env (App f x) =
           -- diverge), and must be reduced so their free variables are resolved
           -- before being captured in closures.
           Lam _ _ -> let x' = case x of
-                           Lam _ _ -> reduceD d env x
+                           Lam _ _ -> xr
                            _       -> x
                      in reduceApp d env f' x'
-          _       -> let x' = reduceD d env x
-                     in reduceApp d env f' x'
+          _       -> reduceApp d env f' xr
 
 reduceD d env (Lam p b)
   -- Quoted params: alpha-rename the real param name to prevent env capture.
@@ -649,7 +652,7 @@ evalSCC d env (AcyclicSCC b) =
       b' = case Map.lookup name (envMap env) of
              Just oldExpr ->
                let newBody = wrapLambda (bindParams b) (bindBody b)
-               in case chainBodies newBody oldExpr of
+               in case chainOpen newBody oldExpr of
                     Just merged -> b { bindBody = merged, bindParams = [] }
                     Nothing     -> b
              Nothing -> b
@@ -875,26 +878,27 @@ nativeBuiltinNames :: Set.Set Text
 nativeBuiltinNames = runtimeBuiltinNames
 
 -- Builtins that should fire before env lookup (by original name)
-tryBuiltin1 :: Int -> Env -> Text -> Expr -> Maybe Expr
+-- (the argument is already reduced)
+tryBuiltin1 :: Text -> Expr -> Maybe Expr
 -- truthiness of any constructor is known from its tag, whatever its fields
-tryBuiltin1 d env "_truthy" x = case reduceD d env x of
+tryBuiltin1 "_truthy" x = case x of
   Record tag bs -> Just $ IntLit (if tag `elem` ["False", "Nil", "Nothing"] && null bs then 0 else 1)
   Lam _ _ -> Just (IntLit 1)
   rx -> foldPrim "_truthy" [rx]
 -- len of a list or Maybe built from unknown elements
-tryBuiltin1 d env "len" x = case reduceD d env x of
+tryBuiltin1 "len" x = case x of
   Record "Nothing" _ -> Just $ IntLit 0
   Record "Just" _ -> Just $ IntLit 1
   rx | Just xs <- consToList rx -> Just $ IntLit (fromIntegral (length xs))
      | otherwise -> foldPrim "len" [rx]
-tryBuiltin1 d env "abs" x = case reduceD d env x of
+tryBuiltin1 "abs" x = case x of
   IntLit n      -> Just $ IntLit (Prelude.abs n)
   FloatLit f    -> Just $ FloatLit (Prelude.abs f)
   SizedInt n w s -> Just $ sizedLit w s (Prelude.abs n)
   SizedFloat f w -> Just $ SizedFloat (Prelude.abs f) w
   _             -> Nothing
-tryBuiltin1 d env n x
-  | Just p <- lookupPrim n, primArity p == 1 = foldPrim n [reduceD d env x]
+tryBuiltin1 n x
+  | Just p <- lookupPrim n, primArity p == 1 = foldPrim n [x]
   | otherwise = Nothing
 
 -- | Recognise `if` after the prelude's `truthy` is inlined:
@@ -1521,7 +1525,7 @@ mergeOpenDefs bindings =
         Just old ->
           let oldBody = resolveAlias bodyMap (wrapLambda (bindParams old) (bindBody old))
               newBody = wrapLambda (bindParams b) (bindBody b)
-              merged = case chainBodies newBody oldBody of
+              merged = case chainOpen newBody oldBody of
                 Just body' -> b { bindBody = body', bindParams = [] }
                 Nothing    -> b
           in (Map.insert name merged seen,
@@ -1531,6 +1535,16 @@ mergeOpenDefs bindings =
       Just body -> resolveAlias bodyMap body
       Nothing   -> Name n
     resolveAlias _ e = e
+
+-- | Open function chaining: a redefined *function* whose match has no
+-- catch-all extends the earlier definition.  Plain values never chain: a
+-- block-local `x = y -> ...` that happens to share a name with an outer
+-- binding (as generated names like `val0` often do) is a new value, and
+-- chaining it made the old value its "fallback" -- which could even
+-- reintroduce the definition itself and reduce forever.
+chainOpen :: Expr -> Expr -> Maybe Expr
+chainOpen new@(Lam _ _) old = chainBodies new old
+chainOpen _ _ = Nothing
 
 chainBodies :: Expr -> Expr -> Maybe Expr
 chainBodies new old = case (new, old) of
@@ -2083,6 +2097,8 @@ inferExprE tenv (BinOp op l r)
       (_, TStr)   -> TStr
       (TFloat, _) -> TFloat
       (_, TFloat) -> TFloat
+      -- `+` also concatenates strings: with neither side known it could be either
+      (TAny, TAny) -> TAny
       _           -> TInt
   | op `elem` ["==", "/=", "<", ">", "<=", ">="] = TInt
   | op == ":" =
