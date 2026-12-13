@@ -54,6 +54,8 @@ total = collections.sum [1, 2, 3]
 
 The compiler downloads the file and caches it locally. On subsequent runs the cached version is used.
 
+A URL import has to be pinned (below) before the program will compile; an unpinned one is an error. Run `milang pin` on the file to add the pins.
+
 ## Pinned Imports with `import'`
 
 URL imports must be pinned by their SHA-256 hash using the `import'` form:
@@ -62,12 +64,14 @@ URL imports must be pinned by their SHA-256 hash using the `import'` form:
 lib = import' "https://example.com/lib.mi" ({sha256 = "a1b2c3..."})
 ```
 
-If the downloaded content does not match the hash, compilation fails. The `milang pin` command computes the hash for you:
+If the downloaded content does not match the hash, compilation fails. The hash also covers every module the import pulls in, so the imports inside a remote module need no pins of their own. The `milang pin` command computes the hashes and writes them into your file:
 
 ```bash
-$ milang pin https://example.com/lib.mi
-sha256 = "a1b2c3d4e5f6..."
+$ milang pin main.mi
+Pinned: https://example.com/lib.mi sha256="a1b2c3d4e5f6..."
 ```
+
+A remote module cannot pass build options (`flags`, `cc_flags`, `src`, `include`) to the C compiler: only local files can.
 
 ## C Header Imports
 

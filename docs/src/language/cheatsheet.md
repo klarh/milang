@@ -203,10 +203,10 @@ main world = greet world.io          -- only give IO, not process/fs
 math = import "lib/math.mi"
 x = math.square 5
 
--- URL import (cached locally)
+-- URL import (cached locally; refused until pinned with `milang pin`)
 lib = import "https://example.com/lib.mi"
 
--- URL import with sha256 pinning (required for reproducibility)
+-- URL import with sha256 pinning (required)
 lib = import' "https://example.com/lib.mi" ({sha256 = "a1b2c3..."})
 
 -- C header import (auto-parses function signatures)
