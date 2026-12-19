@@ -13,7 +13,7 @@ import Control.Monad (unless, when)
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy.Char8 as BSL
 import qualified Data.Text as T
-import Data.Char (isDigit)
+import Data.Char (isDigit, isSpace)
 import qualified Data.Text.IO as TIO
 import qualified Data.Text.Encoding as TE
 import Data.FileEmbed (embedDir)
@@ -565,8 +565,15 @@ resolveExpr _ _ e = pure e  -- literals, names, errors
 resolveImport :: ResCtx -> String -> String -> Maybe String -> Bool -> Maybe [T.Text] -> IO Expr
 resolveImport ctx dir pathStr expectedHash standardImport funFilter
   | isURL pathStr = resolveURLImport ctx (isURL dir) pathStr expectedHash standardImport
+  -- prelude, build, ast and std/ modules ship with the compiler, so a remote
+  -- module gets them the same way a local file does
+  | isBuiltinModule pathStr = resolveLocalImport ctx dir pathStr expectedHash standardImport funFilter
   | isURL dir     = resolveURLImport ctx True (resolveURL dir pathStr) expectedHash standardImport
   | otherwise     = resolveLocalImport ctx dir pathStr expectedHash standardImport funFilter
+
+-- | Import names served by the compiler itself rather than from a file.
+isBuiltinModule :: String -> Bool
+isBuiltinModule p = p `elem` ["prelude", "build", "ast"] || "std/" `isPrefixOf` p
 
 -- | Resolve a local file import
 resolveLocalImport :: ResCtx -> String -> String -> Maybe String -> Bool -> Maybe [T.Text] -> IO Expr
@@ -973,27 +980,57 @@ cmdPin cc noCache opts = do
         Right (_, _, merkleMap) -> do
           -- Rewrite the source file, adding sha256 hashes
           src <- TIO.readFile file
-          let updates = [ (url, hash)
-                        | (url, currentHash) <- urlImports
-                        , Nothing <- [currentHash]
-                        , Just hash <- [Map.lookup url merkleMap]
-                        ]
-          if null updates
-            then putStrLn "All URL imports are already pinned."
-            else do
-              let src' = foldl (\s (url, hash) -> pinImport s url hash) src updates
-              TIO.writeFile file src'
-              mapM_ (\(url, hash) -> putStrLn $ "Pinned: " ++ url ++ " sha256=\"" ++ hash ++ "\"") updates
+          let unpinned = nub [ url | (url, Nothing) <- urlImports ]
+              updates  = [ (url, hash) | url <- unpinned, Just hash <- [Map.lookup url merkleMap] ]
+              failed   = [ url | url <- unpinned, not (Map.member url merkleMap) ]
+              step (s, ok, bad) (url, hash) =
+                let s' = pinImport s url hash
+                in if s' == s then (s, ok, url : bad) else (s', (url, hash) : ok, bad)
+              (src', done, stuck) = foldl step (src, [], []) updates
+          when (src' /= src) $ TIO.writeFile file src'
+          mapM_ (\(url, hash) -> putStrLn $ "Pinned: " ++ url ++ " sha256=\"" ++ hash ++ "\"") (reverse done)
+          mapM_ (\url -> hPutStrLn stderr $ "Could not pin " ++ url ++ ": it failed to fetch or parse") failed
+          mapM_ (\url -> hPutStrLn stderr $ "Could not rewrite the import of " ++ url
+                    ++ "; add sha256 to its options by hand") (reverse stuck)
+          when (null unpinned) $ putStrLn "All URL imports are already pinned."
+          unless (null failed && null stuck) exitFailure
 
--- | Rewrite a source text to add sha256 to an import
+-- | Rewrite a source text to add sha256 to an import:
+--   import "url"            → import' "url" ({sha256 = "hash"})
+--   import' "url" ({opts})  → import' "url" ({sha256 = "hash"; opts})
+-- An import' whose record already has a sha256 is left alone.
 pinImport :: T.Text -> String -> String -> T.Text
-pinImport src url hash =
-  let urlT = T.pack url
-      hashT = T.pack hash
-      -- Pattern: import "url" → import' "url" ({sha256 = "hash"})
-      importPat = "import \"" <> urlT <> "\""
-      replacement = "import' \"" <> urlT <> "\" ({sha256 = \"" <> hashT <> "\"})"
-  in T.replace importPat replacement src
+pinImport src url hash = addToRecords (T.replace importPat replacement src)
+  where
+    urlT = T.pack url
+    shaField = "sha256 = \"" <> T.pack hash <> "\""
+    importPat = "import \"" <> urlT <> "\""
+    primePat = "import' \"" <> urlT <> "\""
+    replacement = primePat <> " ({" <> shaField <> "})"
+    addToRecords t = case T.breakOn primePat t of
+      (before, rest)
+        | T.null rest -> t
+        | otherwise ->
+            let afterPat = T.drop (T.length primePat) rest
+            in before <> primePat <> case openRecord afterPat of
+                 Just (opening, body)
+                   | not ("sha256" `T.isInfixOf` T.takeWhile (/= '}') body) ->
+                       opening <> fieldFor body <> addToRecords body
+                 _ -> addToRecords afterPat
+    -- whitespace, "(", whitespace, "{": returns that text and what follows
+    openRecord s = do
+      let (ws1, r1) = T.span isSpace s
+      r2 <- T.stripPrefix "(" r1
+      let (ws2, r3) = T.span isSpace r2
+      r4 <- T.stripPrefix "{" r3
+      pure (ws1 <> "(" <> ws2 <> "{", r4)
+    fieldFor body
+      | "}" `T.isPrefixOf` T.stripStart body = shaField
+      | "\n" `T.isPrefixOf` T.dropWhile (== ' ') body =
+          -- multi-line record: a new first line, indented like the next one
+          let nextLine = T.takeWhile (/= '\n') (T.drop 1 (T.dropWhile (/= '\n') body))
+          in "\n" <> T.takeWhile (== ' ') nextLine <> shaField
+      | otherwise = shaField <> "; "
 
 -- | Find URL imports in a parsed AST, returning (url, Maybe existing_hash)
 findURLImports :: Expr -> [(String, Maybe String)]

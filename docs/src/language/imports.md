@@ -56,6 +56,8 @@ The compiler downloads the file and caches it locally. On subsequent runs the ca
 
 A URL import has to be pinned (below) before the program will compile; an unpinned one is an error. Run `milang pin` on the file to add the pins.
 
+Inside a remote module, a relative path is resolved against the module's own URL, and a path starting with `/` against the root of its site. `std/` modules and the prelude come from the compiler, as they do for local files.
+
 ## Pinned Imports with `import'`
 
 URL imports must be pinned by their SHA-256 hash using the `import'` form:
@@ -64,7 +66,7 @@ URL imports must be pinned by their SHA-256 hash using the `import'` form:
 lib = import' "https://example.com/lib.mi" ({sha256 = "a1b2c3..."})
 ```
 
-If the downloaded content does not match the hash, compilation fails. The hash also covers every module the import pulls in, so the imports inside a remote module need no pins of their own. The `milang pin` command computes the hashes and writes them into your file:
+If the downloaded content does not match the hash, compilation fails. The hash also covers every module the import pulls in, so the imports inside a remote module need no pins of their own. The `milang pin` command computes the hashes and writes them into your file, both for plain `import` lines and for `import'` lines whose options have no `sha256` yet:
 
 ```bash
 $ milang pin main.mi

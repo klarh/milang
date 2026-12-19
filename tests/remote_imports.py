@@ -6,7 +6,10 @@ Serves a small set of modules from a local HTTP server and checks that
   * the pin covers every module the import pulls in, including sub-imports
     written with a leading slash, and a pin is checked every time a URL is
     imported, not only the first time;
-  * a remote module cannot pass flags or sources to the C compiler.
+  * a remote module cannot pass flags or sources to the C compiler;
+  * a remote module can import std/ modules, and "/x" in it means the site root;
+  * `milang pin` also pins import' lines that have options but no sha256, and
+    fails loudly when it cannot pin something.
 
 Usage: python tests/remote_imports.py -m path/to/milang [--cc gcc]
 Needs curl on PATH (milang fetches URLs with it).
@@ -70,13 +73,16 @@ class Env:
 
 
 def setup_site(site):
-    # pkg/lib.mi pulls in one relative and one slash-rooted sub-import.
+    # pkg/lib.mi pulls in a relative sub-import, one from the site root and a
+    # std module.
     write(os.path.join(site, "pkg", "lib.mi"),
           'helper = import "helper.mi"\n'
-          'rooted = import "/rooted.mi"\n'
+          'rooted = import "/shared/rooted.mi"\n'
+          '{scanLeft} = import "std/list"\n'
+          'steps = scanLeft (\\a b -> a + b) 0 [1, 2]\n'
           'value = helper.x + rooted.y\n')
     write(os.path.join(site, "pkg", "helper.mi"), "x = 40\n")
-    write(os.path.join(site, "pkg", "rooted.mi"), "y = 2\n")
+    write(os.path.join(site, "shared", "rooted.mi"), "y = 2\n")
 
 
 def main_source(base, opts=None):
@@ -137,7 +143,7 @@ def test_relative_sub_import_pinned(e, site):
 
 def test_rooted_sub_import_pinned(e, site):
     """A sub-import written as "/path" is part of the parent's hash too."""
-    check_tamper(e, site, os.path.join("pkg", "rooted.mi"), "y = 3\n")
+    check_tamper(e, site, os.path.join("shared", "rooted.mi"), "y = 3\n")
 
 
 def test_repeat_import_checked(e):
@@ -179,6 +185,45 @@ def test_remote_build_options_refused(e, site):
         assert "only local files may pass options" in err, err
 
 
+def test_pin_import_prime(e):
+    """milang pin adds sha256 to import' records that lack one."""
+    url = e.base + "/pkg/lib.mi"
+    main = os.path.join(e.root, "prime.mi")
+    write(main,
+          'a = import\' "%s" ({note = 1})\n'
+          'b = import\' "%s" ({})\n'
+          'c = import\' "%s" ({\n'
+          '  note = 2\n'
+          '})\n'
+          "main :~ [console]\n"
+          "main = world.io.println (a.value + b.value + c.value)\n" % (url, url, url))
+    rc, out, err = e.milang_cmd("pin", main)
+    assert rc == 0, "pin failed:\n" + out + err
+    with open(main) as f:
+        text = f.read()
+    assert text.count("sha256 = ") == 3, "not every import' was pinned:\n" + text
+    rc, out, err = e.milang_cmd("run", main)
+    assert rc == 0, "pinned import' lines failed:\n" + text + out + err
+    assert "126" in out, out
+
+
+def test_std_from_remote(e):
+    """A remote module's std/ import uses the bundled module."""
+    main = os.path.join(e.root, "pinned.mi")  # written by test_pin_then_run
+    rc, out, err = e.milang_cmd("run", main)
+    assert rc == 0, out + err
+    assert "steps = [0, 1, 3]" in out or "[0, 1, 3]" in out, out
+
+
+def test_pin_reports_failure(e):
+    """milang pin exits non-zero when it cannot fetch an import."""
+    main = os.path.join(e.root, "missing.mi")
+    write(main, 'lib = import "%s/nowhere.mi"\nvalue = 1\n' % e.base)
+    rc, out, err = e.milang_cmd("pin", main)
+    assert rc != 0, "pin reported success for a missing module:\n" + out + err
+    assert "Could not pin" in err, err
+
+
 def main():
     args = parser.parse_args()
     milang = os.path.abspath(shutil.which(args.milang) or args.milang)
@@ -200,6 +245,9 @@ def main():
         ("slash-rooted sub-import in pin", lambda: test_rooted_sub_import_pinned(e, site)),
         ("repeated import checks pin", lambda: test_repeat_import_checked(e)),
         ("remote build options refused", lambda: test_remote_build_options_refused(e, site)),
+        ("std module from a remote module", lambda: test_std_from_remote(e)),
+        ("pin adds sha256 to import' records", lambda: test_pin_import_prime(e)),
+        ("pin fails on a missing module", lambda: test_pin_reports_failure(e)),
     ]
     failed = 0
     try:
