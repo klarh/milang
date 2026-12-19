@@ -36,7 +36,12 @@ milang pin file.mi
 This command scans `file.mi` for URL imports, fetches each one, computes its
 hash, and records the result. On subsequent compilations the compiler verifies
 that the fetched content matches the pinned hash and refuses to proceed if it
-does not.
+does not. A URL import without a pin is refused too. The hash covers the module
+and every module it imports in turn.
+
+Remote modules may not pass build options (`flags`, `cc_flags`, `src`,
+`include`) to the C compiler, since those can run commands at build time. Only
+local files can set them.
 
 ## C FFI security
 

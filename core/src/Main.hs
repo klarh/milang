@@ -13,7 +13,7 @@ import Control.Monad (unless, when)
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy.Char8 as BSL
 import qualified Data.Text as T
-import Data.Char (isDigit)
+import Data.Char (isDigit, isSpace)
 import qualified Data.Text.IO as TIO
 import qualified Data.Text.Encoding as TE
 import Data.FileEmbed (embedDir)
@@ -66,7 +66,10 @@ data ResCtx = ResCtx
   , rcLinkRef    :: IORef LinkInfo                   -- accumulated link info
   , rcMerkle     :: IORef (Map.Map String String)    -- URL -> Merkle hash
   , rcHashErrs   :: IORef [(String, String, String)] -- (path, expected, actual)
+  , rcErrors     :: IORef [String]                   -- other fatal import errors (unpinned URLs, ...)
+  , rcChildren   :: IORef [[String]]                 -- URLs fetched by each remote module being resolved
   , rcNoCache    :: Bool                             -- disable disk cache for remote imports
+  , rcAllowUnpinned :: Bool                          -- accept URL imports without sha256 (milang pin)
   , rcCC         :: String                           -- C compiler for header parsing and compilation
   }
 
@@ -443,7 +446,7 @@ hasCircularRef _              = False
 -- Circular imports are replaced with Name references to top-level module bindings.
 resolveImports :: String -> Bool -> String -> Expr -> IO (Expr, LinkInfo)
 resolveImports cc noCache file expr = do
-  result <- resolveAndPin cc noCache file expr
+  result <- resolveAndPin cc noCache False file expr
   case result of
     Left err -> do
       hPutStrLn stderr err
@@ -451,27 +454,26 @@ resolveImports cc noCache file expr = do
     Right (ast, li, _) -> pure (ast, li)
 
 -- | Like resolveImports but also returns the Merkle hash map (URL → hash).
-resolveAndPin :: String -> Bool -> String -> Expr -> IO (Either String (Expr, LinkInfo, Map.Map String String))
-resolveAndPin cc noCache file expr = do
+-- When allowUnpinned is True (used by `milang pin`), URL imports without a
+-- sha256 are accepted so that their hashes can be computed.
+resolveAndPin :: String -> Bool -> Bool -> String -> Expr -> IO (Either String (Expr, LinkInfo, Map.Map String String))
+resolveAndPin cc noCache allowUnpinned file expr = do
   cache      <- newIORef Map.empty
   inProgress <- newIORef Set.empty
   circRefs   <- newIORef Set.empty
   linkRef    <- newIORef emptyLinkInfo
   merkle     <- newIORef Map.empty
   hashErrs   <- newIORef []
-  let ctx = ResCtx cache inProgress circRefs linkRef merkle hashErrs noCache cc
+  otherErrs  <- newIORef []
+  children   <- newIORef []
+  let ctx = ResCtx cache inProgress circRefs linkRef merkle hashErrs otherErrs children
+                   noCache allowUnpinned cc
   resolved <- resolveExpr ctx (takeDirectory file) expr
-  -- Check for hash verification errors
+  -- Check for hash verification and other import errors
   errs <- readIORef hashErrs
-  case errs of
-    (_:_) -> do
-      mapM_ (\(path, expected, actual) -> do
-        hPutStrLn stderr $ "Hash mismatch for " ++ path
-        hPutStrLn stderr $ "  expected: " ++ expected
-        hPutStrLn stderr $ "  actual:   " ++ actual
-        ) (reverse errs)
-      pure $ Left $ "sha256 verification failed for " ++ show (length errs) ++ " import(s)"
-    [] -> do
+  others <- nub . reverse <$> readIORef otherErrs
+  case (errs, others) of
+    ([], []) -> do
       -- Lift circular-referenced modules as top-level bindings
       circSet  <- readIORef circRefs
       cacheMap <- readIORef cache
@@ -493,6 +495,16 @@ resolveAndPin cc noCache file expr = do
                    Namespace bs -> Namespace (modBinds ++ bs)
                    _ -> resolved
       pure $ Right (result, li, mh)
+    _ -> do
+      mapM_ (\(path, expected, actual) -> do
+        hPutStrLn stderr $ "Hash mismatch for " ++ path
+        hPutStrLn stderr $ "  expected: " ++ expected
+        hPutStrLn stderr $ "  actual:   " ++ actual
+        ) (reverse errs)
+      mapM_ (hPutStrLn stderr . ("error: " ++)) others
+      pure $ Left $ if null others
+        then "sha256 verification failed for " ++ show (length errs) ++ " import(s)"
+        else "import failed: " ++ show (length errs + length others) ++ " error(s)"
 
 -- | Generate a stable reference name for a module file path
 moduleRefName :: FilePath -> T.Text
@@ -506,8 +518,15 @@ resolveExpr ctx dir (App (App (Name "import'") (StringLit path)) (Record _ opts)
       sha256  = extractSha256 opts
       standardImport = extractStandardImport opts
       funFilter = extractFilter opts
-  -- For local imports, extract link info
-  unless (isURL pathStr) $ do
+      buildOpts = nub [ bindName b | b <- opts, bindName b `elem` buildOptionNames ]
+  -- Build options (flags, src, ...) reach the C compiler command line, so only
+  -- local files may set them. A remote module asking for them is refused.
+  when (isURL dir && not (null buildOpts)) $
+    recordImportError ctx $ "a remote module under " ++ dir ++ " sets "
+      ++ intercalate ", " (map T.unpack buildOpts) ++ " on import " ++ show pathStr
+      ++ "; only local files may pass options to the C compiler"
+  -- For local imports from local files, extract link info
+  unless (isURL pathStr || isURL dir) $ do
     importOpts <- extractImportOpts dir opts
     modifyIORef (rcLinkRef ctx) (mergeLinkInfo importOpts)
   result <- resolveImport ctx dir pathStr sha256 standardImport funFilter
@@ -545,9 +564,16 @@ resolveExpr _ _ e = pure e  -- literals, names, errors
 -- | Unified import resolution: handles local files and URLs
 resolveImport :: ResCtx -> String -> String -> Maybe String -> Bool -> Maybe [T.Text] -> IO Expr
 resolveImport ctx dir pathStr expectedHash standardImport funFilter
-  | isURL pathStr = resolveURLImport ctx pathStr expectedHash standardImport
-  | isURL dir     = resolveURLImport ctx (resolveURL dir pathStr) expectedHash standardImport
+  | isURL pathStr = resolveURLImport ctx (isURL dir) pathStr expectedHash standardImport
+  -- prelude, build, ast and std/ modules ship with the compiler, so a remote
+  -- module gets them the same way a local file does
+  | isBuiltinModule pathStr = resolveLocalImport ctx dir pathStr expectedHash standardImport funFilter
+  | isURL dir     = resolveURLImport ctx True (resolveURL dir pathStr) expectedHash standardImport
   | otherwise     = resolveLocalImport ctx dir pathStr expectedHash standardImport funFilter
+
+-- | Import names served by the compiler itself rather than from a file.
+isBuiltinModule :: String -> Bool
+isBuiltinModule p = p `elem` ["prelude", "build", "ast"] || "std/" `isPrefixOf` p
 
 -- | Resolve a local file import
 resolveLocalImport :: ResCtx -> String -> String -> Maybe String -> Bool -> Maybe [T.Text] -> IO Expr
@@ -662,30 +688,57 @@ loadModuleSource ctx relPath src =
       modifyIORef (rcInProgress ctx) (Set.delete relPath)
       pure stripped
 
--- | Resolve a URL import with Merkle hash computation
-resolveURLImport :: ResCtx -> String -> Maybe String -> Bool -> IO Expr
-resolveURLImport ctx url expectedHash _standardImport = do
+-- | Import options that are passed to the C compiler.
+buildOptionNames :: [T.Text]
+buildOptionNames = ["flags", "cc_flags", "src", "include"]
+
+-- | Record a fatal import error, reported once resolution finishes.
+recordImportError :: ResCtx -> String -> IO ()
+recordImportError ctx msg = modifyIORef (rcErrors ctx) (msg :)
+
+-- | Resolve a URL import with Merkle hash computation.
+-- coveredByParent is True when the import appears inside a remote module, so
+-- the parent's pin already covers it and it needs no sha256 of its own.
+resolveURLImport :: ResCtx -> Bool -> String -> Maybe String -> Bool -> IO Expr
+resolveURLImport ctx coveredByParent url expectedHash _standardImport = do
+  -- Count this URL towards the Merkle hash of the remote module currently
+  -- being resolved (if any). Recording what is actually fetched, rather than
+  -- re-scanning the source, keeps the hash in step with the import resolver.
+  modifyIORef (rcChildren ctx) (\frames -> case frames of
+    (f:fs) -> (url : f) : fs
+    []     -> [])
   -- Check Merkle cache first (skip when --no-cache)
   merkleMap <- readIORef (rcMerkle ctx)
-  case if rcNoCache ctx then Nothing else Map.lookup url merkleMap of
-    Just _ -> do
+  found <- case if rcNoCache ctx then Nothing else Map.lookup url merkleMap of
+    Just merkleHash -> do
       cached <- Map.lookup url <$> readIORef (rcCache ctx)
       case cached of
-        Just expr -> pure expr
-        Nothing   -> pure $ Error (T.pack $ "internal error: Merkle cached but not import cached: " ++ url)
-    Nothing -> do
+        Just expr -> pure $ Right (expr, merkleHash)
+        Nothing   -> pure $ Left $ Error (T.pack $ "internal error: Merkle cached but not import cached: " ++ url)
+    Nothing -> fetchAndResolve
+  case found of
+    Left e -> pure e
+    Right (expr, merkleHash) -> do
+      verifyPin merkleHash
+      pure expr
+  where
+    fetchAndResolve = do
       result <- fetchRemote (rcNoCache ctx) url
       case result of
-        Left err -> pure $ Error (T.pack err)
+        Left err -> pure $ Left $ Error (T.pack err)
         Right localPath -> do
           src <- TIO.readFile localPath
           case parseProgram localPath src of
-            Left err -> pure $ Error (T.pack (errorBundlePretty err))
+            Left err -> pure $ Left $ Error (T.pack (errorBundlePretty err))
             Right parsedAST -> do
-              let baseDir = urlDirName url
-                  subURLs = collectImportURLs baseDir parsedAST
-              -- Resolve recursively
-              resolved <- resolveExpr ctx baseDir parsedAST
+              -- Resolve recursively, collecting the URLs this module fetches
+              modifyIORef (rcChildren ctx) ([] :)
+              resolved <- resolveExpr ctx (urlDirName url) parsedAST
+              frames <- readIORef (rcChildren ctx)
+              let (subURLs, rest) = case frames of
+                    (f:fs) -> (f, fs)
+                    []     -> ([], [])
+              writeIORef (rcChildren ctx) rest
               -- Compute Merkle hash
               contentHash <- hashFile localPath
               merkleMap' <- readIORef (rcMerkle ctx)
@@ -695,41 +748,19 @@ resolveURLImport ctx url expectedHash _standardImport = do
                   merkleHash = hashBytes (BS8.pack merkleInput)
               modifyIORef (rcMerkle ctx) (Map.insert url merkleHash)
               modifyIORef (rcCache ctx) (Map.insert url resolved)
-              -- Verify against expected hash
-              case expectedHash of
-                Nothing -> do
-                  hPutStrLn stderr $ "WARNING: no sha256 for import \"" ++ url ++ "\""
-                  hPutStrLn stderr $ "  sha256 = \"" ++ merkleHash ++ "\""
-                Just expected
-                  | expected == merkleHash -> pure ()
-                  | otherwise ->
-                      modifyIORef (rcHashErrs ctx) ((url, expected, merkleHash) :)
-              pure resolved
-
--- | Collect import URLs from a parsed AST (for Merkle hash computation)
-collectImportURLs :: String -> Expr -> [String]
-collectImportURLs base = go
-  where
-    resolve p = if isURL p then p else resolveURL base p
-    go (App (App (Name "import'") (StringLit path)) (Record _ _)) =
-      let p = T.unpack path
-      in if isURL p || not ("/" `isPrefixOf` p) then [resolve p] else []
-    go (Import path) =
-      let p = T.unpack path
-      in if isURL p || not ("/" `isPrefixOf` p) then [resolve p] else []
-    go (BinOp _ l r)      = go l ++ go r
-    go (App f x)          = go f ++ go x
-    go (Lam _ b)          = go b
-    go (With e bs)        = go e ++ concatMap (go . bindBody) bs
-    go (Record _ bs)      = concatMap (go . bindBody) bs
-    go (FieldAccess e _)  = go e
-    go (Namespace bs)     = concatMap (go . bindBody) bs
-    go (Case s as)        = go s ++ concatMap (\a -> maybe [] go (altGuard a) ++ go (altBody a)) as
-    go (Thunk b)          = go b
-    go (ListLit es)       = concatMap go es
-    go (Quote b)          = go b
-    go (Splice b)         = go b
-    go _                  = []
+              pure $ Right (resolved, merkleHash)
+    -- Verify against the expected hash; a URL imported from a local file
+    -- must carry one.
+    verifyPin merkleHash = case expectedHash of
+      Just expected
+        | expected == merkleHash -> pure ()
+        | otherwise -> modifyIORef (rcHashErrs ctx) ((url, expected, merkleHash) :)
+      Nothing
+        | coveredByParent || rcAllowUnpinned ctx -> pure ()
+        | otherwise -> recordImportError ctx $
+            "URL import \"" ++ url ++ "\" has no sha256 pin\n"
+            ++ "  run `milang pin` on the importing file, or add:\n"
+            ++ "  sha256 = \"" ++ merkleHash ++ "\""
 
 -- | Extract sha256 from import options
 extractSha256 :: [Binding] -> Maybe String
@@ -941,7 +972,7 @@ cmdPin cc noCache opts = do
     then putStrLn "No URL imports found."
     else do
       -- Resolve all imports to compute Merkle hashes
-      result <- resolveAndPin cc noCache file (injectPrelude True ast)
+      result <- resolveAndPin cc noCache True file (injectPrelude True ast)
       case result of
         Left err -> do
           hPutStrLn stderr err
@@ -949,27 +980,57 @@ cmdPin cc noCache opts = do
         Right (_, _, merkleMap) -> do
           -- Rewrite the source file, adding sha256 hashes
           src <- TIO.readFile file
-          let updates = [ (url, hash)
-                        | (url, currentHash) <- urlImports
-                        , Nothing <- [currentHash]
-                        , Just hash <- [Map.lookup url merkleMap]
-                        ]
-          if null updates
-            then putStrLn "All URL imports are already pinned."
-            else do
-              let src' = foldl (\s (url, hash) -> pinImport s url hash) src updates
-              TIO.writeFile file src'
-              mapM_ (\(url, hash) -> putStrLn $ "Pinned: " ++ url ++ " sha256=\"" ++ hash ++ "\"") updates
+          let unpinned = nub [ url | (url, Nothing) <- urlImports ]
+              updates  = [ (url, hash) | url <- unpinned, Just hash <- [Map.lookup url merkleMap] ]
+              failed   = [ url | url <- unpinned, not (Map.member url merkleMap) ]
+              step (s, ok, bad) (url, hash) =
+                let s' = pinImport s url hash
+                in if s' == s then (s, ok, url : bad) else (s', (url, hash) : ok, bad)
+              (src', done, stuck) = foldl step (src, [], []) updates
+          when (src' /= src) $ TIO.writeFile file src'
+          mapM_ (\(url, hash) -> putStrLn $ "Pinned: " ++ url ++ " sha256=\"" ++ hash ++ "\"") (reverse done)
+          mapM_ (\url -> hPutStrLn stderr $ "Could not pin " ++ url ++ ": it failed to fetch or parse") failed
+          mapM_ (\url -> hPutStrLn stderr $ "Could not rewrite the import of " ++ url
+                    ++ "; add sha256 to its options by hand") (reverse stuck)
+          when (null unpinned) $ putStrLn "All URL imports are already pinned."
+          unless (null failed && null stuck) exitFailure
 
--- | Rewrite a source text to add sha256 to an import
+-- | Rewrite a source text to add sha256 to an import:
+--   import "url"            → import' "url" ({sha256 = "hash"})
+--   import' "url" ({opts})  → import' "url" ({sha256 = "hash"; opts})
+-- An import' whose record already has a sha256 is left alone.
 pinImport :: T.Text -> String -> String -> T.Text
-pinImport src url hash =
-  let urlT = T.pack url
-      hashT = T.pack hash
-      -- Pattern: import "url" → import' "url" ({sha256 = "hash"})
-      importPat = "import \"" <> urlT <> "\""
-      replacement = "import' \"" <> urlT <> "\" ({sha256 = \"" <> hashT <> "\"})"
-  in T.replace importPat replacement src
+pinImport src url hash = addToRecords (T.replace importPat replacement src)
+  where
+    urlT = T.pack url
+    shaField = "sha256 = \"" <> T.pack hash <> "\""
+    importPat = "import \"" <> urlT <> "\""
+    primePat = "import' \"" <> urlT <> "\""
+    replacement = primePat <> " ({" <> shaField <> "})"
+    addToRecords t = case T.breakOn primePat t of
+      (before, rest)
+        | T.null rest -> t
+        | otherwise ->
+            let afterPat = T.drop (T.length primePat) rest
+            in before <> primePat <> case openRecord afterPat of
+                 Just (opening, body)
+                   | not ("sha256" `T.isInfixOf` T.takeWhile (/= '}') body) ->
+                       opening <> fieldFor body <> addToRecords body
+                 _ -> addToRecords afterPat
+    -- whitespace, "(", whitespace, "{": returns that text and what follows
+    openRecord s = do
+      let (ws1, r1) = T.span isSpace s
+      r2 <- T.stripPrefix "(" r1
+      let (ws2, r3) = T.span isSpace r2
+      r4 <- T.stripPrefix "{" r3
+      pure (ws1 <> "(" <> ws2 <> "{", r4)
+    fieldFor body
+      | "}" `T.isPrefixOf` T.stripStart body = shaField
+      | "\n" `T.isPrefixOf` T.dropWhile (== ' ') body =
+          -- multi-line record: a new first line, indented like the next one
+          let nextLine = T.takeWhile (/= '\n') (T.drop 1 (T.dropWhile (/= '\n') body))
+          in "\n" <> T.takeWhile (== ' ') nextLine <> shaField
+      | otherwise = shaField <> "; "
 
 -- | Find URL imports in a parsed AST, returning (url, Maybe existing_hash)
 findURLImports :: Expr -> [(String, Maybe String)]

@@ -34,7 +34,13 @@ urlDirName url =
 resolveURL :: String -> String -> String
 resolveURL base rel
   | isURL rel = rel
+  | "//" `isPrefixOf` rel = takeWhile (/= ':') base ++ ":" ++ rel  -- same scheme, another host
+  | "/" `isPrefixOf` rel  = normalizeURL (urlOrigin base ++ rel)    -- from the site root
   | otherwise = normalizeURL (base ++ "/" ++ rel)
+
+-- | The scheme and host of a URL, e.g. "https://example.com"
+urlOrigin :: String -> String
+urlOrigin url = intercalate "/" (take 3 (wordsBy (== '/') url))
 
 normalizeURL :: String -> String
 normalizeURL url =
