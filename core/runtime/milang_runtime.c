@@ -10,6 +10,7 @@
 #ifndef _WIN32
 #include <sys/wait.h>
 #endif
+// @MILANG_SYS@ (CFFI.hs splices runtime/milang_sys.c here)
 
 // ── Safe allocation wrappers (abort on OOM) ──
 static void *mi_safe_malloc(size_t size) {
@@ -573,13 +574,22 @@ __attribute__((constructor)) static void mi_install_crash_handler(void) {
 }
 #endif
 // The single float formatter (the compiler never folds float->string).
-// C %g, with inf/nan spelled the same on every platform (glibc may print
-// "-nan"; old Windows runtimes print "1.#INF").
-static void mi_fmt_double(char *out, size_t n, double d) {
-  if (d != d) snprintf(out, n, "nan");
-  else if (isinf(d)) snprintf(out, n, d > 0 ? "inf" : "-inf");
-  else snprintf(out, n, "%g", d);
+// %g style with the fewest significant digits that read back as the same
+// value (so no precision is lost), and inf/nan spelled the same on every
+// platform (glibc may print "-nan"; old Windows runtimes print "1.#INF").
+// is32: the value is a Float32, so round-trip through float.
+// Keep in sync with milang_fmt_g in core/cbits/milang_prim.c.
+static void mi_fmt_float(char *out, size_t n, double d, int is32) {
+  if (d != d) { snprintf(out, n, "nan"); return; }
+  if (isinf(d)) { snprintf(out, n, d > 0 ? "inf" : "-inf"); return; }
+  int maxp = is32 ? 9 : 17;
+  for (int p = 6; p <= maxp; p++) {
+    snprintf(out, n, "%.*g", p, d);
+    double back = strtod(out, NULL);
+    if (is32 ? ((float)back == (float)d) : (back == d)) return;
+  }
 }
+static void mi_fmt_double(char *out, size_t n, double d) { mi_fmt_float(out, n, d, 0); }
 static MiVal mi_raise_error(MiVal msg, void *env) {
   (void)env; mi_error(NULL, msg.type == MI_STRING ? msg.as.str.data : "error");
 }
@@ -1439,7 +1449,7 @@ static void mi_format_val_buf(MiVal v, char **buf, int *len, int *cap) {
     case MI_INT: snprintf(tmp, sizeof(tmp), "%" PRId64, v.as.i); mi_buf_append(buf,len,cap,tmp); break;
     case MI_SIZED_INT: if (v.as.sized.is_big) { int bsz = v.as.sized.big->len*10+16; char *t2 = (char*)mi_alloc(bsz); mi_bn_tostr(v.as.sized.big, t2, bsz); mi_buf_append(buf,len,cap,t2); } else { snprintf(tmp, sizeof(tmp), "%" PRId64, v.as.sized.i); mi_buf_append(buf,len,cap,tmp); } break;
     case MI_FLOAT: mi_fmt_double(tmp, sizeof(tmp), v.as.f); mi_buf_append(buf,len,cap,tmp); break;
-    case MI_FLOAT32: mi_fmt_double(tmp, sizeof(tmp), (double)v.as.f32); mi_buf_append(buf,len,cap,tmp); break;
+    case MI_FLOAT32: mi_fmt_float(tmp, sizeof(tmp), (double)v.as.f32, 1); mi_buf_append(buf,len,cap,tmp); break;
     case MI_STRING: {
       while (*len + v.as.str.len >= *cap) { *cap *= 2; *buf = mi_safe_realloc(*buf, *cap); }
       memcpy(*buf + *len, v.as.str.data, v.as.str.len); *len += v.as.str.len; (*buf)[*len] = 0;
@@ -1592,6 +1602,42 @@ static MiVal mi_builtin_byteAt(MiVal str, void *env) {
   e->str = mi_expect_string(str, "byteAt"); return mi_native_env(mi_builtin_byteAt2, e);
 }
 
+// _fmath1 op x / _fmath2 op x y: the libm functions of std/math
+struct mi_fmath_env { int op; double x; };
+static double mi_expect_double(MiVal v, const char *fn) {
+  v = mi_force(v, NULL);
+  if (!mi_is_numeric(v)) mi_errorf(NULL, "type error: %s expects a number, got %s", fn, mi_type_name(v));
+  return mi_as_double(v);
+}
+static MiVal mi_builtin_fmath1b(MiVal x, void *env) {
+  struct mi_fmath_env *e = (struct mi_fmath_env *)env;
+  double r;
+  if (milang_sys_fmath1(e->op, mi_expect_double(x, "std/math"), &r) != 0)
+    mi_errorf(NULL, "_fmath1: unknown operation %d", e->op);
+  return mi_float(r);
+}
+static MiVal mi_builtin_fmath1(MiVal op, void *env) {
+  (void)env; struct mi_fmath_env *e = mi_alloc(sizeof(struct mi_fmath_env));
+  e->op = (int)mi_expect_index(op, "_fmath1"); return mi_native_env(mi_builtin_fmath1b, e);
+}
+static MiVal mi_builtin_fmath2c(MiVal y, void *env) {
+  struct mi_fmath_env *e = (struct mi_fmath_env *)env;
+  double r;
+  if (milang_sys_fmath2(e->op, e->x, mi_expect_double(y, "std/math"), &r) != 0)
+    mi_errorf(NULL, "_fmath2: unknown operation %d", e->op);
+  return mi_float(r);
+}
+static MiVal mi_builtin_fmath2b(MiVal x, void *env) {
+  struct mi_fmath_env *e0 = (struct mi_fmath_env *)env;
+  struct mi_fmath_env *e = mi_alloc(sizeof(struct mi_fmath_env));
+  e->op = e0->op; e->x = mi_expect_double(x, "std/math");
+  return mi_native_env(mi_builtin_fmath2c, e);
+}
+static MiVal mi_builtin_fmath2(MiVal op, void *env) {
+  (void)env; struct mi_fmath_env *e = mi_alloc(sizeof(struct mi_fmath_env));
+  e->op = (int)mi_expect_index(op, "_fmath2"); return mi_native_env(mi_builtin_fmath2b, e);
+}
+
 // fromByte n: a one-byte string (n must be 0-255)
 static MiVal mi_builtin_fromByte(MiVal n, void *env) {
   (void)env;
@@ -1721,6 +1767,18 @@ static MiVal mi_builtin_tag(MiVal v, void *env) {
   (void)env; v = mi_force(v, NULL);
   if (v.type != MI_RECORD) return mi_string("");
   return mi_string(v.as.rec.tag);
+}
+// typeOf v: "Int", "Float", "Str", "Record", "Function" or "Pointer"
+static MiVal mi_builtin_typeOf(MiVal v, void *env) {
+  (void)env; v = mi_force(v, NULL);
+  switch (v.type) {
+  case MI_INT: case MI_SIZED_INT: return mi_string("Int");
+  case MI_FLOAT: case MI_FLOAT32: return mi_string("Float");
+  case MI_STRING: return mi_string("Str");
+  case MI_RECORD: return mi_string("Record");
+  case MI_POINTER: case MI_MANAGED: return mi_string("Pointer");
+  default: return mi_string("Function");
+  }
 }
 struct mi_getField_env { MiVal rec; };
 static MiVal mi_builtin_getField2(MiVal name, void *env) {
@@ -1977,6 +2035,94 @@ static MiVal mi_world_exit(MiVal code, void *env) {
   exit((int)c);
 }
 
+// ── time, random, directories (platform code in milang_sys.c) ──
+static double mi_expect_seconds(MiVal v, const char *fn) {
+  v = mi_force(v, NULL);
+  if (v.type == MI_FLOAT) return v.as.f;
+  if (v.type == MI_FLOAT32) return (double)v.as.f32;
+  return (double)mi_expect_index(v, fn);
+}
+static MiVal mi_world_time_now(MiVal unit, void *env) {
+  (void)unit; (void)env; return mi_float(milang_sys_time_now());
+}
+static MiVal mi_world_time_monotonic(MiVal unit, void *env) {
+  (void)unit; (void)env; return mi_float(milang_sys_time_monotonic());
+}
+static MiVal mi_world_time_sleep(MiVal secs, void *env) {
+  (void)env; fflush(stdout); milang_sys_sleep(mi_expect_seconds(secs, "time.sleep")); return mi_int(0);
+}
+static MiVal mi_world_random_bytes(MiVal n, void *env) {
+  (void)env;
+  int64_t len = mi_expect_index(n, "random.bytes");
+  if (len < 0) len = 0;
+  unsigned char *buf = mi_safe_malloc((size_t)len + 1);
+  if (milang_sys_random_bytes(buf, (size_t)len) != 0) mi_error(NULL, "random.bytes: no OS entropy source");
+  MiVal r = mi_stringn((const char *)buf, (int)len);
+  free(buf);
+  return r;
+}
+static MiVal mi_world_random_seed(MiVal unit, void *env) {
+  (void)unit; (void)env;
+  unsigned char b[8];
+  if (milang_sys_random_bytes(b, 8) != 0) mi_error(NULL, "random.seed: no OS entropy source");
+  uint64_t v = 0;
+  for (int i = 0; i < 8; i++) v = (v << 8) | b[i];
+  return mi_int((int64_t)(v & (uint64_t)INT64_MAX));
+}
+static MiVal mi_world_list(MiVal path, void *env) {
+  (void)env;
+  path = mi_expect_string(path, "fs.read.list");
+  int n = 0;
+  char **names = milang_sys_list_dir(path.as.str.data, &n);
+  if (!names) {
+    char buf[512]; snprintf(buf, sizeof(buf), "Cannot list directory: %s", path.as.str.data);
+    return mi_err(buf);
+  }
+  MiVal lst = mi_nil();
+  for (int i = n - 1; i >= 0; i--) lst = mi_cons(mi_string(names[i]), lst);
+  milang_sys_free_names(names, n);
+  return mi_ok(lst);
+}
+static MiVal mi_world_stat(MiVal path, void *env) {
+  (void)env;
+  path = mi_expect_string(path, "fs.read.stat");
+  int64_t size; int kind; double mtime;
+  if (milang_sys_stat(path.as.str.data, &size, &kind, &mtime) != 0) {
+    char buf[512]; snprintf(buf, sizeof(buf), "Cannot stat: %s", path.as.str.data);
+    return mi_err(buf);
+  }
+  const char **names = mi_alloc(4 * sizeof(const char*));
+  MiVal *fields = mi_alloc(4 * sizeof(MiVal));
+  names[0] = "size";   fields[0] = mi_int(size);
+  names[1] = "isFile"; fields[1] = mi_int(kind == 1);
+  names[2] = "isDir";  fields[2] = mi_int(kind == 2);
+  names[3] = "mtime";  fields[3] = mi_float(mtime);
+  MiVal r; r.type = MI_RECORD; r.as.rec.tag = ""; r.as.rec.nfields = 4;
+  r.as.rec.names = names; r.as.rec.fields = fields;
+  return mi_ok(r);
+}
+static MiVal mi_world_mkdir(MiVal path, void *env) {
+  (void)env;
+  path = mi_expect_string(path, "fs.write.mkdir");
+  if (milang_sys_mkdirs(path.as.str.data) == 0) return mi_ok(mi_int(0));
+  char buf[512]; snprintf(buf, sizeof(buf), "Cannot create directory: %s", path.as.str.data);
+  return mi_err(buf);
+}
+// readAll: the rest of stdin as one String
+static MiVal mi_world_readAll(MiVal unit, void *env) {
+  (void)unit; (void)env;
+  fflush(stdout);
+  size_t cap = 65536, total = 0, n;
+  char *buf = mi_safe_malloc(cap);
+  while ((n = fread(buf + total, 1, cap - total, stdin)) > 0) {
+    total += n;
+    if (total == cap) { cap *= 2; buf = mi_safe_realloc(buf, cap); }
+  }
+  MiVal r = mi_stringn(buf, (int)total);
+  free(buf);
+  return r;
+}
+
 static MiVal mi_make_record(const char *tag, int n, const char **names, MiVal *fields) {
   MiVal r; r.type = MI_RECORD; r.as.rec.tag = tag;
   r.as.rec.nfields = n; r.as.rec.names = names; r.as.rec.fields = fields;
@@ -1987,9 +2133,10 @@ static MiVal mi_build_world(int argc, char **argv) {
   MiVal argvList = mi_nil();
   for (int i = argc - 1; i >= 0; i--) argvList = mi_cons(mi_string(argv[i]), argvList);
 
-  const int io_n = 5;
+  const int io_n = 6;
   const char **io_names = mi_alloc(io_n * sizeof(const char*));
   MiVal *io_fields = mi_alloc(io_n * sizeof(MiVal));
+  io_names[5] = "readAll";  io_fields[5] = mi_native(mi_world_readAll);
   io_names[0] = "println";  io_fields[0] = mi_native(mi_builtin_println);
   io_names[1] = "print";    io_fields[1] = mi_native(mi_builtin_print);
   io_names[2] = "readLine"; io_fields[2] = mi_native(mi_world_readLine);
@@ -1997,16 +2144,19 @@ static MiVal mi_build_world(int argc, char **argv) {
   io_names[4] = "eprint";   io_fields[4] = mi_native(mi_builtin_eprint);
   MiVal io_rec = mi_make_record("_io_", io_n, io_names, io_fields);
 
-  const int fsr_n = 2;
+  const int fsr_n = 4;
   const char **fsr_names = mi_alloc(fsr_n * sizeof(const char*));
   MiVal *fsr_fields = mi_alloc(fsr_n * sizeof(MiVal));
+  fsr_names[2] = "list";   fsr_fields[2] = mi_native(mi_world_list);
+  fsr_names[3] = "stat";   fsr_fields[3] = mi_native(mi_world_stat);
   fsr_names[0] = "file";   fsr_fields[0] = mi_native(mi_world_readFile);
   fsr_names[1] = "exists"; fsr_fields[1] = mi_native(mi_world_exists);
   MiVal fsr_rec = mi_make_record("_fs_read_", fsr_n, fsr_names, fsr_fields);
 
-  const int fsw_n = 3;
+  const int fsw_n = 4;
   const char **fsw_names = mi_alloc(fsw_n * sizeof(const char*));
   MiVal *fsw_fields = mi_alloc(fsw_n * sizeof(MiVal));
+  fsw_names[3] = "mkdir";  fsw_fields[3] = mi_native(mi_world_mkdir);
   fsw_names[0] = "file";   fsw_fields[0] = mi_native(mi_world_writeFile);
   fsw_names[1] = "append"; fsw_fields[1] = mi_native(mi_world_appendFile);
   fsw_names[2] = "remove"; fsw_fields[2] = mi_native(mi_world_remove);
@@ -2026,9 +2176,26 @@ static MiVal mi_build_world(int argc, char **argv) {
   proc_names[1] = "exit"; proc_fields[1] = mi_native(mi_world_exit);
   MiVal proc_rec = mi_make_record("_process_", proc_n, proc_names, proc_fields);
 
-  const int world_n = 5;
+  const int time_n = 3;
+  const char **time_names = mi_alloc(time_n * sizeof(const char*));
+  MiVal *time_fields = mi_alloc(time_n * sizeof(MiVal));
+  time_names[0] = "now";       time_fields[0] = mi_native(mi_world_time_now);
+  time_names[1] = "monotonic"; time_fields[1] = mi_native(mi_world_time_monotonic);
+  time_names[2] = "sleep";     time_fields[2] = mi_native(mi_world_time_sleep);
+  MiVal time_rec = mi_make_record("_time_", time_n, time_names, time_fields);
+
+  const int rand_n = 2;
+  const char **rand_names = mi_alloc(rand_n * sizeof(const char*));
+  MiVal *rand_fields = mi_alloc(rand_n * sizeof(MiVal));
+  rand_names[0] = "bytes"; rand_fields[0] = mi_native(mi_world_random_bytes);
+  rand_names[1] = "seed";  rand_fields[1] = mi_native(mi_world_random_seed);
+  MiVal rand_rec = mi_make_record("_random_", rand_n, rand_names, rand_fields);
+
+  const int world_n = 7;
   const char **world_names = mi_alloc(world_n * sizeof(const char*));
   MiVal *world_fields = mi_alloc(world_n * sizeof(MiVal));
+  world_names[5] = "time";    world_fields[5] = time_rec;
+  world_names[6] = "random";  world_fields[6] = rand_rec;
   world_names[0] = "argv";    world_fields[0] = argvList;
   world_names[1] = "getEnv";  world_fields[1] = mi_native(mi_world_getEnv);
   world_names[2] = "io";      world_fields[2] = io_rec;

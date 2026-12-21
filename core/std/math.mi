@@ -1,0 +1,85 @@
+-- std/math: floating-point math (the C library's libm).
+--   {sqrt; sin; pi} = import "std/math"
+--
+-- These are compiler primitives, not FFI: they fold at compile time when
+-- their arguments are known, give the same results in every mode, and work
+-- under --no-ffi. Arguments may be Ints or Floats; results are Floats.
+
+pi = 3.141592653589793
+tau = 6.283185307179586
+e = 2.718281828459045
+inf = 1.0 / 0.0
+nan = 0.0 / 0.0
+
+sqrt x = _fmath1 0 x
+sqrt :: Num : Float
+cbrt x = _fmath1 14 x
+cbrt :: Num : Float
+
+exp x = _fmath1 1 x
+exp :: Num : Float
+expm1 x = _fmath1 15 x
+expm1 :: Num : Float
+-- natural logarithm
+log x = _fmath1 2 x
+log :: Num : Float
+log10 x = _fmath1 3 x
+log10 :: Num : Float
+log2 x = _fmath1 4 x
+log2 :: Num : Float
+log1p x = _fmath1 16 x
+log1p :: Num : Float
+-- x to the power y (also the ** operator)
+pow x y = _fmath2 3 x y
+pow :: Num : Num : Float
+
+sin x = _fmath1 5 x
+sin :: Num : Float
+cos x = _fmath1 6 x
+cos :: Num : Float
+tan x = _fmath1 7 x
+tan :: Num : Float
+asin x = _fmath1 8 x
+asin :: Num : Float
+acos x = _fmath1 9 x
+acos :: Num : Float
+atan x = _fmath1 10 x
+atan :: Num : Float
+-- the angle of the point (x, y): atan2 y x
+atan2 y x = _fmath2 0 y x
+atan2 :: Num : Num : Float
+
+sinh x = _fmath1 11 x
+sinh :: Num : Float
+cosh x = _fmath1 12 x
+cosh :: Num : Float
+tanh x = _fmath1 13 x
+tanh :: Num : Float
+asinh x = _fmath1 18 x
+asinh :: Num : Float
+acosh x = _fmath1 19 x
+acosh :: Num : Float
+atanh x = _fmath1 20 x
+atanh :: Num : Float
+
+-- sqrt (x*x + y*y) without overflow
+hypot x y = _fmath2 1 x y
+hypot :: Num : Num : Float
+-- remainder of x / y with the sign of x
+fmod x y = _fmath2 2 x y
+fmod :: Num : Num : Float
+-- toward zero, as a Float (floor/ceil/round in the prelude give Ints)
+trunc x = _fmath1 17 x
+trunc :: Num : Float
+
+isNaN x = x /= x
+isNaN :: Num : Num
+isInf x = x == inf || x == 0.0 - inf
+isInf :: Num : Num
+isFinite x = (isNaN x || isInf x) == 0
+isFinite :: Num : Num
+
+degrees r = r * 180.0 / pi
+degrees :: Num : Float
+radians d = d * pi / 180.0
+radians :: Num : Float

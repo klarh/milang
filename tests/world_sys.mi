@@ -1,0 +1,31 @@
+-- world.time, world.random, fs.read.list/stat, fs.write.mkdir, io.readAll
+hex s = fold (\acc i -> acc + digit (byte s i / 16) + digit (byte s i % 16)) "" (range 0 (len s))
+byte s i = default 0 (byteAt s i)
+digit n = charAt "0123456789abcdef" n -> Just c = c; Nothing = "?"
+showDir r = r -> Ok = "file " + toString r.value.isFile + " dir " + toString r.value.isDir; Err = "error"
+showStat r = r -> Ok = "size " + toString r.value.size + " file " + toString r.value.isFile + " dir " + toString r.value.isDir; Err = "error"
+
+main world =
+  t0 = world.time.monotonic 0
+  world.time.sleep 0.02
+  world.io.println (toString (world.time.monotonic 0 - t0 >= 0.02))
+  world.io.println (toString (world.time.now 0 > 1700000000.0))
+  world.io.println (toString (len (world.random.bytes 8)))
+  world.io.println (toString (world.random.seed 0 >= 0))
+  dir = "_world_sys_" + hex (world.random.bytes 6)
+  world.io.println (toString (world.fs.write.mkdir (dir + "/sub/deeper")))
+  world.fs.write.file (dir + "/b.txt") "hello"
+  world.fs.write.file (dir + "/a.txt") ""
+  world.io.println (toString (world.fs.read.list dir))
+  world.io.println (showStat (world.fs.read.stat (dir + "/b.txt")))
+  world.io.println (showDir (world.fs.read.stat (dir + "/sub")))
+  world.io.println (showStat (world.fs.read.stat (dir + "/missing")))
+  world.io.println (tag (world.fs.write.mkdir (dir + "/b.txt")))
+  world.fs.write.remove (dir + "/sub/deeper")
+  world.fs.write.remove (dir + "/sub")
+  world.fs.write.remove (dir + "/a.txt")
+  world.fs.write.remove (dir + "/b.txt")
+  world.fs.write.remove dir
+  world.io.println (toString (world.fs.read.exists dir))
+  world.io.println (toString (len (world.io.readAll 0)))
+  0

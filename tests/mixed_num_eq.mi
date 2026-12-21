@@ -1,0 +1,9 @@
+-- == and /= compare an Int and a Float by value, like < and >, whether
+-- folded by the compiler or evaluated at run time
+isZero x = x == 0
+main world =
+  k = len world.argv
+  z = 0.0 * k
+  world.io.println [0.0 == 0, 1.5 == 1, 2 == 2.0, 2.0 /= 2, isZero 0.0, isZero z, isZero (z + 0.5)]
+  world.io.println [[1, 2.0] == [1.0, 2], ({a = 1}) == ({a = 1.0})]
+  0

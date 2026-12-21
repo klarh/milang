@@ -20,6 +20,8 @@ import Data.FileEmbed (embedDir)
 import qualified Data.Set as Set
 import qualified Data.Map.Strict as Map
 import Data.IORef
+import Data.Maybe (isJust)
+import System.IO.Unsafe (unsafePerformIO)
 import Data.List (nub, isPrefixOf, isInfixOf, sort, sortOn, intercalate)
 import Control.Exception (catch, IOException)
 import Data.Aeson.Encode.Pretty (encodePretty)
@@ -39,6 +41,7 @@ import Core.CHeader (parseCHeader, parseCHeaderInclude, CFunSig(..), CEnumConst(
 import Core.Remote (fetchRemote, hashFile, hashBytes, isURL, urlDirName, resolveURL)
 import Core.Version (version)
 import Core.IR (exprToJSON)
+import Core.Doc (renderDoc)
 
 -- | Link info accumulated during import resolution
 data LinkInfo = LinkInfo
@@ -80,10 +83,13 @@ data Command
   | CmdCompile CompileOpts
   | CmdReduce ReduceOpts
   | CmdPin PinOpts
+  | CmdDoc DocOpts
   | CmdRepl
 
 data GlobalOpts = GlobalOpts
   { optNoCache :: Bool
+  , optNoFfi   :: Bool
+  , optNoRemoteFfi :: Bool
   , optCC      :: Maybe String
   , optCommand :: Command
   }
@@ -111,6 +117,12 @@ data ReduceOpts = ReduceOpts
 data PinOpts = PinOpts
   { pinFile :: FilePath }
 
+data DocOpts = DocOpts
+  { docFile    :: FilePath
+  , docOutput  :: Maybe FilePath
+  , docPrivate :: Bool
+  }
+
 -- ── CLI parsers ──────────────────────────────────────────────────
 
 cliParser :: ParserInfo GlobalOpts
@@ -130,6 +142,9 @@ versionOpt = infoOption ("milang " ++ version)
 globalParser :: Parser GlobalOpts
 globalParser = GlobalOpts
   <$> switch (long "no-cache" <> help "Disable disk cache for remote URL imports")
+  <*> switch (long "no-ffi" <> help "Refuse all C FFI imports (.h headers)")
+  <*> switch (long "no-remote-ffi"
+        <> help "Refuse C FFI imports in modules imported by URL (and what they import)")
   <*> optional (strOption (long "cc" <> metavar "COMPILER"
         <> help "C compiler for header parsing and compilation"))
   <*> commandParser
@@ -148,6 +163,8 @@ commandParser = hsubparser
        (progDesc "Reduce without prelude (alias for reduce --no-prelude)"))
   <> command "pin" (info pinParser
        (progDesc "Add sha256 hashes to URL imports"))
+  <> command "doc" (info docParser
+       (progDesc "Write Markdown reference docs for a module (:? docs, or the -- comments above each binding)"))
   <> command "repl" (info (pure CmdRepl <**> helper)
        (progDesc "Interactive REPL"))
   )
@@ -193,6 +210,13 @@ rawReduceParser = fmap CmdReduce $ ReduceOpts
   <*> optional (strOption (short 'o' <> long "output" <> metavar "FILE"
         <> help "Write output to file (default: stdout)"))
 
+docParser :: Parser Command
+docParser = fmap CmdDoc $ DocOpts
+  <$> argument str (metavar "FILE" <> help "Milang source file")
+  <*> optional (strOption (long "output" <> short 'o' <> metavar "FILE"
+        <> help "Write the Markdown here (default: stdout)"))
+  <*> switch (long "private" <> help "Also document names starting with _")
+
 pinParser :: Parser Command
 pinParser = fmap CmdPin $ PinOpts
   <$> argument str (metavar "FILE" <> help "Milang source file")
@@ -221,6 +245,10 @@ resolveCC Nothing = tryFallbacks ["gcc", "clang", "cc"]
 main :: IO ()
 main = do
   gopts <- execParser cliParser
+  writeIORef ffiPolicyRef $
+    if optNoFfi gopts then FfiNone
+    else if optNoRemoteFfi gopts then FfiLocalOnly
+    else FfiAllowed
   let nc = optNoCache gopts
   cc <- resolveCC (optCC gopts)
   case optCommand gopts of
@@ -230,7 +258,48 @@ main = do
     CmdCompile opts -> cmdCompileNative cc nc opts
     CmdReduce opts  -> cmdReduce cc nc opts
     CmdPin opts     -> cmdPin cc nc opts
+    CmdDoc opts     -> cmdDoc opts
     CmdRepl         -> cmdRepl
+
+-- | milang doc: Markdown for one module, from its source alone (no
+-- imports are resolved, so it works on any module, including C FFI ones).
+cmdDoc :: DocOpts -> IO ()
+cmdDoc opts = do
+  let file = docFile opts
+  src <- TIO.readFile file
+  case parseProgram file src of
+    Left err -> do
+      hPutStrLn stderr (errorBundlePretty err)
+      exitFailure
+    Right prog -> do
+      let title = T.pack (takeBaseName file)
+          md = renderDoc title (docPrivate opts) src prog
+      maybe (TIO.putStr md) (\out -> TIO.writeFile out md) (docOutput opts)
+
+-- | Which C FFI imports are allowed (--no-ffi / --no-remote-ffi). Set once
+-- in main, before any import is resolved.
+data FfiPolicy = FfiAllowed | FfiLocalOnly | FfiNone deriving Eq
+
+{-# NOINLINE ffiPolicyRef #-}
+ffiPolicyRef :: IORef FfiPolicy
+ffiPolicyRef = unsafePerformIO (newIORef FfiAllowed)
+
+-- | Why a header import is refused under the current policy, if it is.
+-- A header is in the remote zone when the importing module came from a URL
+-- (relative imports of a URL module are URLs too) or the header itself is.
+ffiRefusal :: String -> String -> IO (Maybe String)
+ffiRefusal dir pathStr = do
+  policy <- readIORef ffiPolicyRef
+  let remote = isURL dir || isURL pathStr
+  pure $ case policy of
+    FfiNone -> Just ("C FFI import " ++ show pathStr ++ " refused: --no-ffi is set")
+    FfiLocalOnly | remote ->
+      Just ("C FFI import " ++ show pathStr ++ " refused: it is in a remotely imported module"
+            ++ (if isURL dir then " (" ++ dir ++ ")" else "") ++ " and --no-remote-ffi is set")
+    _ -> Nothing
+
+isHeaderImport :: String -> Bool
+isHeaderImport p = takeExtension p == ".h" || isJust (systemHeaderName p)
 
 -- | Load and parse a file
 loadAndParse :: String -> IO Expr
@@ -564,12 +633,32 @@ resolveExpr _ _ e = pure e  -- literals, names, errors
 -- | Unified import resolution: handles local files and URLs
 resolveImport :: ResCtx -> String -> String -> Maybe String -> Bool -> Maybe [T.Text] -> IO Expr
 resolveImport ctx dir pathStr expectedHash standardImport funFilter
+  | isHeaderImport pathStr = do
+      refusal <- ffiRefusal dir pathStr
+      case refusal of
+        Just msg -> pure (Error (T.pack msg))
+        Nothing -> resolveImportChecked ctx dir pathStr expectedHash standardImport funFilter
+  | otherwise = resolveImportChecked ctx dir pathStr expectedHash standardImport funFilter
+
+resolveImportChecked :: ResCtx -> String -> String -> Maybe String -> Bool -> Maybe [T.Text] -> IO Expr
+resolveImportChecked ctx dir pathStr expectedHash standardImport funFilter
+  -- "<name.h>" names a system header explicitly: found on the C compiler's
+  -- include path, even from a module imported by URL
+  | Just sysHdr <- systemHeaderName pathStr =
+      resolveLocalImport ctx "." sysHdr expectedHash True funFilter
   | isURL pathStr = resolveURLImport ctx (isURL dir) pathStr expectedHash standardImport
   -- prelude, build, ast and std/ modules ship with the compiler, so a remote
   -- module gets them the same way a local file does
   | isBuiltinModule pathStr = resolveLocalImport ctx dir pathStr expectedHash standardImport funFilter
   | isURL dir     = resolveURLImport ctx True (resolveURL dir pathStr) expectedHash standardImport
   | otherwise     = resolveLocalImport ctx dir pathStr expectedHash standardImport funFilter
+
+-- | "<name.h>" -> Just "name.h": an explicit system header.
+systemHeaderName :: String -> Maybe String
+systemHeaderName p = case p of
+  ('<':rest) | not (null rest), last rest == '>', takeExtension (init rest) == ".h"
+    -> Just (init rest)
+  _ -> Nothing
 
 -- | Import names served by the compiler itself rather than from a file.
 isBuiltinModule :: String -> Bool
@@ -614,10 +703,19 @@ resolveLocalImport ctx dir pathStr _expectedHash standardImport funFilter = do
         if takeExtension pathStr == ".h"
           then do
             let fullPath = if not (null pathStr) && head pathStr == '/' then pathStr else relPath
-            autoInfo <- autoLinkInfo fullPath
-            modifyIORef (rcLinkRef ctx) (mergeLinkInfo autoInfo)
-            result <- loadCHeader (rcCC ctx) fullPath pathStr standardImport funFilter
+            -- A header with no local file is a system header (math.h,
+            -- stdio.h, ...): found on the C compiler's include path.
+            localExists <- doesFileExist fullPath
+            let isSystem = standardImport || not localExists
+            unless isSystem $ do
+              autoInfo <- autoLinkInfo fullPath
+              modifyIORef (rcLinkRef ctx) (mergeLinkInfo autoInfo)
+            result <- loadCHeader (rcCC ctx) fullPath pathStr isSystem funFilter
             case result of
+              Left _ | not localExists && not standardImport ->
+                pure $ Error (T.pack ("import not found: " ++ pathStr
+                  ++ " (no such file next to this module, and the C compiler"
+                  ++ " has no system header of that name)"))
               Left err -> pure $ Error (T.pack err)
               Right ns -> do
                 modifyIORef (rcCache ctx) (Map.insert relPath ns)

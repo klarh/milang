@@ -14,6 +14,9 @@ This page collects practical tips for building Milang programs and the documenta
   - `milang reduce --no-reduce file.mi` — show parsed AST before reduction (formerly `dump`)
   - `milang reduce --no-prelude file.mi` — reduce without prelude injection (formerly `raw-reduce`)
   - `milang reduce --json file.mi` — output structured JSON IR for use in external backends
+  - `milang doc file.mi -o file.md` — Markdown reference docs from `:?` annotations and `--` comments
+  - `milang pin file.mi` — add sha256 pins to URL imports
+  - `milang --no-ffi run file.mi` / `milang --no-remote-ffi run file.mi` — refuse C FFI imports everywhere / in remote modules
   - `milang repl` — interactive REPL
 
 ## C toolchain

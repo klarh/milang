@@ -17,11 +17,13 @@ main world =
 
 | Path | Description |
 |------|-------------|
-| `world.io` | Console IO (println, print, eprintln, eprint, readLine) |
-| `world.fs.read` | Read-only filesystem (file, exists) |
-| `world.fs.write` | Write filesystem (file, append, remove) |
+| `world.io` | Console IO (println, print, eprintln, eprint, readLine, readAll) |
+| `world.fs.read` | Read-only filesystem (file, exists, list, stat) |
+| `world.fs.write` | Write filesystem (file, append, remove, mkdir) |
 | `world.fs` | Full filesystem access (read + write) |
 | `world.process` | Process execution and exit |
+| `world.time` | Wall clock, monotonic clock, sleep |
+| `world.random` | Random bytes and seeds from the OS entropy source |
 | `world.argv` | Command-line arguments (pure — no effect) |
 | `world.getEnv` | Read environment variables |
 
@@ -33,7 +35,12 @@ world.io.print msg            -- print to stdout without newline
 world.io.eprintln msg         -- print to stderr with trailing newline
 world.io.eprint msg           -- print to stderr without newline
 line = world.io.readLine "> " -- show a prompt ("" for none), read one line
+input = world.io.readAll 0     -- the rest of stdin as one String
 ```
+
+Operations with no natural input, like `readAll`, take a placeholder
+argument (write `0`). That makes each use a separate call: two
+`world.io.readAll 0` or `world.time.now 0` expressions run twice, in order.
 
 Values print exactly as `toString` formats them, except that strings are
 printed without quotes.
@@ -59,8 +66,14 @@ content = world.fs.read.file "data.txt"      -- Ok contents / Err msg
 world.fs.write.file "out.txt" "text"         -- Ok 0 / Err msg
 world.fs.write.append "log.txt" "new line\n" -- Ok 0 / Err msg
 exists = world.fs.read.exists "data.txt"     -- 1 or 0
-world.fs.write.remove "tmp.txt"              -- Ok 0 / Err msg
+world.fs.write.remove "tmp.txt"              -- Ok 0 / Err msg (a file or an empty directory)
+world.fs.write.mkdir "out/logs"              -- Ok 0 / Err msg (creates parents; Ok if it exists)
+names = world.fs.read.list "src"             -- Ok [names] / Err msg (sorted, no . or ..)
+info = world.fs.read.stat "data.txt"         -- Ok {size; isFile; isDir; mtime} / Err msg
 ```
+
+`stat` gives the size in bytes, `isFile` and `isDir` as `1`/`0`, and the
+modification time `mtime` in seconds since the Unix epoch (a Float).
 
 ```milang
 showFile io fs path = (fs.file path) -> Ok {value} = io.println value; Err {msg} = io.eprintln msg
@@ -77,6 +90,28 @@ world.process.exit 1                                -- exit immediately with a s
 literally (quoted, so spaces, `$` and `;` in arguments are not
 interpreted). It returns `Ok` with the command's standard output, or
 `Err` if the command exits with a non-zero status.
+
+## Time
+
+```milang
+now = world.time.now 0             -- wall clock: seconds since the Unix epoch (Float)
+t0 = world.time.monotonic 0        -- seconds from an arbitrary start; never goes backwards
+world.time.sleep 0.25              -- pause (seconds, Int or Float)
+```
+
+Use `monotonic` to measure elapsed time and `now` for timestamps.
+
+## Randomness
+
+```milang
+seed = world.random.seed 0         -- a non-negative Int from the OS entropy source
+key = world.random.bytes 32        -- a String of 32 random bytes
+```
+
+Both read the operating system's secure random source. For many random
+numbers, seed a pseudo-random generator (milang-bits' `random` package)
+with `world.random.seed 0`, which also makes runs reproducible when you
+fix the seed instead.
 
 ## Command-Line Arguments and Environment
 

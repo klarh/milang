@@ -73,6 +73,19 @@ distance x1 y1 x2 y2 = (x2 - x1)**2 + (y2 - y1)**2
 
 The domains are `=` (value), `::` (type), `:~` (traits), `:?` (docs), and `:!` (parse). They are independent and can appear in any order before the value binding.
 
-## Future: `milang doc`
+## Generating Reference Docs: `milang doc`
 
-A planned `milang doc` command will extract `:?` annotations from source files and generate reference documentation automatically.
+`milang doc FILE` writes Markdown reference documentation for a module:
+
+```sh
+milang doc shapes.mi -o shapes.md
+```
+
+For each top-level binding, in source order, it shows the binding's head as
+written (`area s`), its `::` type and `:~` trait annotations, and its
+documentation: the `:?` annotation if there is one, otherwise the `--`
+comment lines directly above the binding. The comment block at the top of
+the file becomes the introduction, and indented lines in comments become code
+blocks. Names starting with `_` are private and left out unless you pass
+`--private`. Imports are not resolved, so any module can be documented,
+including ones that use the C FFI.

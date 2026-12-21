@@ -1,0 +1,27 @@
+-- shapes: a small module for testing `milang doc`.
+--
+-- Example:
+--   s = import "shapes.mi"
+--   s.area (s.Circle 1.0)
+
+-- A shape
+Shape = {Circle r; Rect w h}
+
+-- The area of a shape
+area :: Shape : Num
+area s = s -> Circle = 3.14159 * s.r * s.r; Rect = s.w * s.h
+
+scale :? {
+  summary = "Scale a shape"
+  params = {
+    k = "factor"
+    s = "the shape"
+  }
+  returns = "a shape of the same kind"
+}
+scale k s = s -> Circle = Circle (s.r * k); Rect = Rect (s.w * k) (s.h * k)
+
+describe :~ [console]
+describe io s = io.println (area s)
+
+_helper x = x

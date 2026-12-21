@@ -1,0 +1,8 @@
+-- typeOf: the kind of a value, at compile time and at run time
+kinds k = join " " [typeOf (5 + k), typeOf (2.5 + k), typeOf ("s" + toString k), typeOf [k], typeOf ({a = k}), typeOf (Just k), typeOf (\x -> x + k), typeOf (UInt' 8 (k + 3))]
+main world =
+  k = len world.argv
+  world.io.println (kinds k)
+  world.io.println (kinds 0)
+  world.io.println (typeOf 12345678901234567890123 + " " + typeOf (0.0 / 0.0))
+  0

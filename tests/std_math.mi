@@ -1,0 +1,11 @@
+-- std/math: libm primitives, folded at compile time or run at runtime alike
+m = import "std/math"
+main world =
+  k = len world.argv
+  world.io.println (toString (m.sqrt 2))
+  world.io.println (toString (m.sqrt (k + 1)))
+  world.io.println (toString (m.sin (m.pi / 6.0)) + " " + toString (m.atan2 1 1) + " " + toString (m.log m.e))
+  world.io.println (toString (m.hypot 3 4) + " " + toString (m.fmod 7.5 2) + " " + toString (m.pow 2 10))
+  world.io.println (toString (m.isNaN m.nan) + " " + toString (m.isInf m.inf) + " " + toString (m.isFinite 1.0) + " " + toString (m.isNaN (m.sqrt (0 - 1))))
+  world.io.println (toString (m.trunc (0.0 - 2.7)) + " " + toString (m.degrees m.pi))
+  0

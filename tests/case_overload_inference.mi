@@ -1,0 +1,9 @@
+-- After concat is inlined, its body is a case over both List and Maybe
+-- constructors (Nil/Nothing/Just). The checker must not take the `Just`
+-- branch as the type of a list concatenation.
+drop_n n xs = if (n <= 0) xs (drop_n (n - 1) (default [] (tail xs)))
+push_drop x xs = drop_n 1 (concat [x] xs)
+
+main world =
+  world.io.println (toString (push_drop 0 [1, 2, 3]))
+  world.io.println (toString (concat (Just 4) Nothing))

@@ -19,11 +19,13 @@ greet world = world.io.println "hello"
 
 | Effect | Capabilities covered |
 |--------|---------------------|
-| `console` | `println`, `print`, `eprintln`, `eprint`, `readLine` |
-| `fs.read` | `readFile`, `exists` |
-| `fs.write` | `writeFile`, `appendFile`, `remove` |
-| `exec` | `process.exec` |
+| `console` | `io.println`, `io.print`, `io.eprintln`, `io.eprint`, `io.readLine`, `io.readAll` |
+| `fs.read` | `fs.read.file`, `fs.read.exists`, `fs.read.list`, `fs.read.stat` |
+| `fs.write` | `fs.write.file`, `fs.write.append`, `fs.write.remove`, `fs.write.mkdir` |
+| `process` | `process.exec`, `process.exit` |
 | `env` | `getEnv` |
+| `time` | `time.now`, `time.monotonic`, `time.sleep` |
+| `random` | `random.bytes`, `random.seed` |
 
 Use `[]` (empty list) or define a name bound to `[]` to declare a function as pure:
 

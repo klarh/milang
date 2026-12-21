@@ -47,7 +47,8 @@ local files can set them.
 
 Milang can call C functions via its FFI. Native C code operates outside the
 capability model, so FFI is the one place where the structural guarantee can be
-bypassed. Two CLI flags are described to let you lock this down (note: these flags are not currently implemented in the core compiler):
+bypassed. Two global CLI flags lock this down (they go before the command,
+e.g. `milang --no-remote-ffi run app.mi`):
 
 - **`--no-ffi`** — disallow all C FFI imports. The program may only use pure
   milang and the built-in `world` capabilities.
@@ -59,6 +60,9 @@ bypassed. Two CLI flags are described to let you lock this down (note: these fla
 Trust is transitive: if your local file imports a remote module `A`, and `A`
 imports a relative module `B`, then `B` is also in the remote trust zone and
 subject to `--no-remote-ffi`.
+
+The built-in `world` capabilities and the `std/` modules (including
+`std/math`) are not FFI, so they stay available under both flags.
 
 ## Structural security summary
 

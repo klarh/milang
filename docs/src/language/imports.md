@@ -79,7 +79,7 @@ A remote module cannot pass build options (`flags`, `cc_flags`, `src`, `include`
 
 When the path ends in `.h`, the compiler parses the C header and exposes its functions as milang bindings. See the [C FFI](./ffi.md) chapter for details.
 
-```milang
+```milang,run
 m = import "math.h"
 result = m.sin 1.0
 ```

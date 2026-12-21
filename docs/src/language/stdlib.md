@@ -102,7 +102,9 @@ These functions work on `List` values. Functions marked with † also work on `M
 String operations provided by the C runtime. Strings are byte sequences
 (UTF-8 encoded): lengths and indices count bytes, and case mapping and
 trimming only affect ASCII characters. The compiler folds these calls at
-compile time with exactly the same rules.
+compile time with exactly the same rules. To work with characters rather
+than bytes, use the UTF-8 functions in `std/string` (`codepoints`,
+`fromCodepoint`, `charCount`, `chars`).
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
@@ -137,7 +139,7 @@ multiplication and division by powers of two.
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `toString` | `a : Str` | Convert to string (extensible — see above). Floats are formatted `%g`-style (about 6 significant digits; `inf`, `-inf`, `nan`); the exact digits come from the platform's C library, so don't rely on them for exact output. |
+| `toString` | `a : Str` | Convert to string (extensible — see above). Floats are formatted `%g`-style with the fewest digits (at least 6) that read back as the same value, so `toFloat (toString x)` gives `x` back: `0.1 + 0.2` prints `0.30000000000000004`, `2.0` prints `2`, and a `Float' 32` prints the shortest form for its own precision. Infinities and NaN print as `inf`, `-inf`, `nan`. |
 | `toInt` | `a : Maybe` | `Just` an integer: Ints unchanged, finite Floats truncated toward zero, Strings of the form `[+-]?[0-9]+` (no spaces; any size). `Nothing` otherwise. |
 | `toFloat` | `a : Maybe` | `Just` a float: numbers converted, Strings parsed as C `strtod` does (but not starting with whitespace). `Nothing` otherwise. |
 | `float` | `Num : Float` | Convert a number to a float. |
@@ -155,6 +157,7 @@ Functions for inspecting and modifying record structure at runtime:
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `tag` | `Record : Str` | Constructor `tag` name (e.g., `tag (Just 1)` -> `"Just"`). |
+| `typeOf` | `a : Str` | The kind of a value: `"Int"`, `"Float"`, `"Str"`, `"Record"` (including lists, `Just`, ... — see `tag`), `"Function"` or `"Pointer"`. |
 | `fields` | `Record : List` | List of field values; returns `[]` for non-record values. |
 | `fieldNames` | `Record : List` | List of field names; returns `[]` for non-record values. |
 | `getField` | `Record : Str : Maybe` | Dynamic field access by name; returns `Just value` if present, `Nothing` otherwise. |
@@ -179,7 +182,8 @@ str = import "std/string"
 | Module | Functions |
 |--------|-----------|
 | `std/list` | `sort xs`, `sortBy cmp xs` (merge sort; `cmp` returns negative / 0 / positive), `nub xs`, `nubBy eq xs`, `groupBy eq xs`, `partition pred xs` (`{yes; no}`), `flatMap f xs` (also on `Maybe`), `foldRight f z xs`, `scanLeft f acc xs`, `unfold f seed` (`f` returns `Nothing` or `Just ({fst = elem; snd = nextSeed})`), `iterate f x` (lazy, infinite) |
-| `std/string` | `startsWith s prefix`, `endsWith s suffix`, `words s`, `lines s`, `unwords xs`, `unlines xs` |
+| `std/string` | `startsWith s prefix`, `endsWith s suffix`, `words s`, `lines s`, `unwords xs`, `unlines xs`; UTF-8: `codepoints s` (list of Ints), `fromCodepoint n`, `fromCodepoints ns`, `charCount s` (characters, not bytes), `chars s` (one string per character) |
+| `std/math` | `sqrt`, `cbrt`, `exp`, `expm1`, `log` (natural), `log10`, `log2`, `log1p`, `pow x y`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2 y x`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `hypot x y`, `fmod x y`, `trunc` (to a Float), `isNaN`, `isInf`, `isFinite`, `degrees`, `radians`, and the constants `pi`, `tau`, `e`, `inf`, `nan`. These are compiler primitives (the C library's libm), not FFI: they fold at compile time and work under `--no-ffi`. |
 | `std/function` | `curry f a b`, `uncurry f pair`, `on f g a b`, `fst pair`, `snd pair` (pairs are `{fst; snd}` records) |
 | `std/monad` | `monad {bind; return}` builds a do-block processor; `maybe` is the `Maybe` monad |
 

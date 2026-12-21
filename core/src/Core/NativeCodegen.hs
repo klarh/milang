@@ -38,6 +38,8 @@ data NCGState = NCGState
   , ncgFlatFns  :: IORef (Map.Map Text (String, Int))  -- milang name → (flatFnCName, arity)
   , ncgCurrentFlatFn :: Maybe Text     -- name of function whose flat body we're compiling
   , ncgDeopt :: Maybe String           -- inside an unboxed int loop: label to jump to on overflow
+  , ncgForceCaptures :: Maybe [Text]   -- next Lam: use exactly these captures (a flat fn's env)
+  , ncgFlatGroup :: Map.Map Text [Text] -- bindings being emitted that have flat fns -> captures
   }
 
 newNCGState :: IO NCGState
@@ -63,6 +65,8 @@ newNCGState = do
     , ncgFlatFns = flatFns
     , ncgCurrentFlatFn = Nothing
     , ncgDeopt = Nothing
+    , ncgForceCaptures = Nothing
+    , ncgFlatGroup = Map.empty
     }
 
 freshId :: NCGState -> IO Int
@@ -393,7 +397,9 @@ nExprToC st (Lam param body) = do
       isEffectiveGlobal fv = Set.member fv (ncgGlobals st) &&
         Map.lookup fv (ncgScope st) == Just (cVarName fv)
       -- Filter to only variables actually in scope AND not effectively-global AND not self-names
-      capturedFvs = filter (\fv -> Map.member fv (ncgScope st) &&
+      capturedFvs = case ncgForceCaptures st of
+        Just caps -> caps
+        Nothing -> filter (\fv -> Map.member fv (ncgScope st) &&
                                    not (isEffectiveGlobal fv) &&
                                    not (Set.member fv (ncgSelfNames st))) fvs
       -- Self-referencing names that need reconstruction
@@ -413,7 +419,7 @@ nExprToC st (Lam param body) = do
           -- Clear self-names and forward-decls so inner lambdas capture normally
           bodyScope = (withScope st innerScope)
             { ncgSelfNames = Set.difference (ncgSelfNames st) (Set.fromList selfFvs)
-            , ncgForwardDecls = Set.empty }
+            , ncgForwardDecls = Set.empty, ncgForceCaptures = Nothing }
       bodyC <- nExprToC bodyScope body
       addTopDef st $ unlines
         [ "static MiVal " ++ fnName ++ "(MiVal _arg, void *_env_raw) {"
@@ -447,7 +453,7 @@ nExprToC st (Lam param body) = do
           -- Clear self-names and forward-decls so inner lambdas capture normally
           bodyScope = (withScope st innerScope)
             { ncgSelfNames = Set.difference (ncgSelfNames st) (Set.fromList selfFvs)
-            , ncgForwardDecls = Set.empty }
+            , ncgForwardDecls = Set.empty, ncgForceCaptures = Nothing }
       bodyC <- nExprToC bodyScope body
       addTopDef st $ unlines
         [ "static MiVal " ++ fnName ++ "(MiVal _arg, void *_env_raw) {"
@@ -607,9 +613,13 @@ nExprToC st (With body bindings)
       let initDecls = concat [ "MiVal " ++ pv ++ " = " ++ ic ++ "; " ++
                                "mi_gc_root_push(&" ++ pv ++ "); "
                              | (pv, ic) <- zip gParamVars initCs ]
-          rootPop = "mi_nenv_pop_mark(); mi_gc_root_count -= " ++ show (length gParamVars) ++ "; "
-          gcCheck = "if (mi_arena_total > mi_arena_gc_next) mi_gc_collect_arena(); "
-      pure $ "({ " ++ initDecls ++ "MiVal " ++ gResultVar ++ "; " ++
+          -- Each iteration starts from the root count after the loop
+          -- variables, so roots pushed by an iteration that ends in a tail
+          -- call (rooted case scrutinees, ...) don't accumulate.
+          rcVar = glabel ++ "_rc"
+          rootPop = "mi_nenv_pop_mark(); mi_gc_root_count = " ++ rcVar ++ " - " ++ show (length gParamVars) ++ "; "
+          gcCheck = "mi_gc_root_count = " ++ rcVar ++ "; if (mi_arena_total > mi_arena_gc_next) mi_gc_collect_arena(); "
+      pure $ "({ " ++ initDecls ++ "int " ++ rcVar ++ " = mi_gc_root_count; MiVal " ++ gResultVar ++ "; " ++
              "mi_nenv_push_mark(); " ++
              "MiArenaMark " ++ gMark ++ " = mi_arena_mark(); " ++
              glabel ++ ": " ++ gcCheck ++ gResultVar ++ " = " ++ bodyC ++ "; " ++
@@ -655,8 +665,15 @@ nExprToC st (Case scrut alts) = do
       cid <- freshId st
       let scrutVar = "_cs_" ++ show cid
       altCodes <- mapM (nAltToC st scrutVar) alts
-      -- the scrutinee may be a lazy value (e.g. the tail of `Cons x ~rest`)
-      pure $ "({ MiVal " ++ scrutVar ++ " = mi_whnf(" ++ sc ++ "); " ++
+      -- the scrutinee may be a lazy value (e.g. the tail of `Cons x ~rest`).
+      -- Pattern fields are read from it lazily, so when an alternative can
+      -- reach a GC (which moves values) it must be a GC root.
+      if any (\(Alt _ g b) -> mayTriggerGC b || maybe False mayTriggerGC g) alts
+        then pure $ "({ MiVal " ++ scrutVar ++ " = mi_whnf(" ++ sc ++ "); " ++
+             "int " ++ scrutVar ++ "_rc = mi_gc_root_count; mi_gc_root_push(&" ++ scrutVar ++ "); " ++
+             "MiVal " ++ scrutVar ++ "_v = " ++ buildTernaryChain altCodes ++ "; " ++
+             "mi_gc_root_count = " ++ scrutVar ++ "_rc; " ++ scrutVar ++ "_v; })"
+        else pure $ "({ MiVal " ++ scrutVar ++ " = mi_whnf(" ++ sc ++ "); " ++
              buildTernaryChain altCodes ++ "; })"
 
 nExprToC st (Thunk body) = do
@@ -961,7 +978,7 @@ matchSaturatedCall expr = go expr []
 -- | Generate a flat (multi-arg) C function for a multi-arg binding.
 -- The flat function takes all params as C function args instead of currying.
 -- Self-recursive tail calls become goto loops.
-emitFlatFn :: NCGState -> Text -> [Text] -> Expr -> IO ()
+emitFlatFn :: NCGState -> Text -> [Text] -> Expr -> IO [Text]
 emitFlatFn st name allParams innerBody = do
   cid <- freshId st
   let flatFnName = "_nfn_flat_" ++ show cid
@@ -1024,11 +1041,11 @@ emitFlatFn st name allParams innerBody = do
       labelDecl = if isSelfRec
         then let rootPush = concat [ "  mi_gc_root_push(&" ++ cv ++ ");\n"
                                    | cv <- paramCVars ]
-                 gcCheck = "  if (mi_arena_total > mi_arena_gc_next) mi_gc_collect_arena();\n"
-             in rootPush ++ "  mi_nenv_push_mark();\n" ++ "  MiArenaMark " ++ label ++ "_am = mi_arena_mark();\n  " ++ label ++ ":;\n" ++ gcCheck
+                 gcCheck = "  mi_gc_root_count = " ++ label ++ "_rc;\n  if (mi_arena_total > mi_arena_gc_next) mi_gc_collect_arena();\n"
+             in rootPush ++ "  int " ++ label ++ "_rc = mi_gc_root_count;\n  mi_nenv_push_mark();\n" ++ "  MiArenaMark " ++ label ++ "_am = mi_arena_mark();\n  " ++ label ++ ":;\n" ++ gcCheck
         else ""
       rootPop = if isSelfRec
-        then "  mi_nenv_pop_mark();\n  mi_gc_root_count -= " ++ show (length paramCVars) ++ ";\n"
+        then "  mi_nenv_pop_mark();\n  mi_gc_root_count = " ++ label ++ "_rc - " ++ show (length paramCVars) ++ ";\n"
         else ""
   if isSelfRec
     then addTopDef st $ unlines
@@ -1051,6 +1068,29 @@ emitFlatFn st name allParams innerBody = do
         , "}"
         , ""
         ]
+  pure capturedNames
+
+-- | The closure value of a binding that has a flat function: curried
+-- lambdas whose innermost body is the saturated call, which compiles to a
+-- call of the flat function, instead of a second copy of the body. Its
+-- outermost closure must carry the flat function's env (ncgForceCaptures),
+-- since that call passes the closure's env along.
+flatWrapper :: Text -> Expr -> Expr
+flatWrapper name e = go e []
+  where
+    go (Lam p b) ps = Lam p (go b (lamParamName p : ps))
+    go _ ps = foldl App (Name name) (map Name (reverse ps))
+
+-- | The state and expression to compile a binding's value with: the flat
+-- wrapper when the binding has a flat function in this group.
+flatBinding :: NCGState -> Binding -> Expr -> (NCGState, Expr)
+flatBinding st b bodyExpr = case Map.lookup (bindName b) (ncgFlatGroup st) of
+  Just caps | bindDomain b /= Lazy ->
+    ( st { ncgForceCaptures = Just caps
+         , ncgSelfNames = Set.insert (bindName b) (ncgSelfNames st)
+         , ncgFlatGroup = Map.empty }
+    , flatWrapper (bindName b) bodyExpr )
+  _ -> (st { ncgFlatGroup = Map.empty }, bodyExpr)
 
 -- ── Unboxed Integer Loop Optimization ──────────────────────────────
 
@@ -1488,8 +1528,15 @@ nTailBodyToC st funcName nparams paramVars label (Case scrut alts) = do
       cid <- freshId st
       let scrutVar = "_cs_" ++ show cid
       altCodes <- mapM (nTailAltToC st funcName nparams paramVars label scrutVar) alts
-      -- the scrutinee may be a lazy value (e.g. the tail of `Cons x ~rest`)
-      pure $ "({ MiVal " ++ scrutVar ++ " = mi_whnf(" ++ sc ++ "); " ++
+      -- the scrutinee may be a lazy value (e.g. the tail of `Cons x ~rest`).
+      -- Rooted as in nExprToC; a tail call's goto leaves the root pushed,
+      -- and the loop head resets the root count.
+      if any (\(Alt _ g b) -> mayTriggerGC b || maybe False mayTriggerGC g) alts
+        then pure $ "({ MiVal " ++ scrutVar ++ " = mi_whnf(" ++ sc ++ "); " ++
+             "int " ++ scrutVar ++ "_rc = mi_gc_root_count; mi_gc_root_push(&" ++ scrutVar ++ "); " ++
+             "MiVal " ++ scrutVar ++ "_v = " ++ buildTernaryChain altCodes ++ "; " ++
+             "mi_gc_root_count = " ++ scrutVar ++ "_rc; " ++ scrutVar ++ "_v; })"
+        else pure $ "({ MiVal " ++ scrutVar ++ " = mi_whnf(" ++ sc ++ "); " ++
              buildTernaryChain altCodes ++ "; })"
 
 nTailBodyToC st funcName nparams paramVars label (With body bindings) = do
@@ -1523,7 +1570,8 @@ nTailAltToC st funcName nparams paramVars label scrutVar (Alt pat guard body) = 
 -- | Emit C declarations for a list of bindings, returning the decl strings,
 --   a scope map of the new variable names, and the updated type knowledge.
 emitBindings :: NCGState -> [Binding] -> IO ([String], Map.Map Text String, NCGState)
-emitBindings st bindings = do
+emitBindings st0 bindings = do
+  let st = st0
   -- Pre-compute all binding names and cvars for self-recursive support
   -- Handle duplicate names by suffixing with unique counter
   cid <- freshId st
@@ -1549,7 +1597,7 @@ emitBindings st bindings = do
   -- Pre-generate flat functions for multi-arg local bindings
   -- (only for bindings that don't participate in mutual recursion)
   let bindingNames = Set.fromList [bindName b | b <- bindings]
-  mapM_ (\b -> do
+  flatCaps <- mapM (\b -> do
     let bodyExpr = if null (bindParams b) then bindBody b
                    else foldr Lam (bindBody b) (bindParams b)
         (allParams, innerBody) = unwrapLams bodyExpr
@@ -1557,9 +1605,12 @@ emitBindings st bindings = do
         bodyFvs = exprFreeVars bodyExpr
         otherBindings = Set.delete (bindName b) bindingNames
         hasMutualRefs = not (Set.null (Set.intersection bodyFvs otherBindings))
-    when (length allParams >= 2 && bindDomain b /= Lazy && not hasMutualRefs) $
-      emitFlatFn st (bindName b) allParams innerBody
+    if length allParams >= 2 && bindDomain b /= Lazy && not hasMutualRefs
+      then do caps <- emitFlatFn st (bindName b) allParams innerBody
+              pure [(bindName b, caps)]
+      else pure []
     ) bindings
+  let st = st0 { ncgFlatGroup = Map.fromList (concat flatCaps) }
   let -- Check for forward references: does any binding reference a later-defined name?
       hasForwardRef = any (\(i, b) ->
         let bodyFvs = exprFreeVars (bindBody b)
@@ -1605,7 +1656,8 @@ emitBindings st bindings = do
         then pure (bindBody b)
         else pure $ foldr Lam (bindBody b) (bindParams b)
       let compiledExpr = if bindDomain b == Lazy then Thunk bodyExpr else bodyExpr
-      code <- nExprToC curScope' compiledExpr
+          (codeSt, codeExpr) = flatBinding curScope' b compiledExpr
+      code <- nExprToC codeSt codeExpr
       let decl = if bindDomain b == Lazy
             then "MiVal " ++ cvar ++ " = " ++ code ++ "; "
             else if isNativeWHNF bodyExpr
@@ -1635,7 +1687,8 @@ emitBindings st bindings = do
       let compiledExpr = if bindDomain b == Lazy then Thunk bodyExpr else bodyExpr
       -- Snapshot patches before compilation
       patchesBefore <- readIORef (ncgEnvPatches curSt)
-      code <- nExprToC curScope' compiledExpr
+      let (codeSt, codeExpr) = flatBinding curScope' b compiledExpr
+      code <- nExprToC codeSt codeExpr
       -- Collect new patches and associate with this binding's cvar
       patchesAfter <- readIORef (ncgEnvPatches curSt)
       writeIORef (ncgEnvPatches curSt) patchesBefore
@@ -1841,13 +1894,16 @@ nativeNamespaceToC st hidden allBindings = do
   -- Emit user bindings (all assignments, no declarations)
   -- Track inferred types as we process each binding for type propagation
   -- Pre-generate flat functions for multi-arg top-level bindings
-  mapM_ (\b -> do
+  topFlat <- mapM (\b -> do
     let bodyExpr = if null (bindParams b) then bindBody b
                    else foldr Lam (bindBody b) (bindParams b)
         (allParams, _innerBody) = unwrapLams bodyExpr
-    when (length allParams >= 2 && bindDomain b /= Lazy) $
-      emitFlatFn st' (bindName b) allParams _innerBody
+    if length allParams >= 2 && bindDomain b /= Lazy
+      then do caps <- emitFlatFn st' (bindName b) allParams _innerBody
+              pure [(bindName b, caps)]
+      else pure []
     ) liveBs
+  let topFlatGroup = Map.fromList (concat topFlat)
   emit "  // User bindings\n"
   let emitBinding curSt b = do
         let name = bindName b
@@ -1857,7 +1913,8 @@ nativeNamespaceToC st hidden allBindings = do
           else pure $ foldr Lam (bindBody b) (bindParams b)
         -- Lazy bindings: wrap body in Thunk to defer evaluation
         let compiledExpr = if bindDomain b == Lazy then Thunk bodyExpr else bodyExpr
-        code <- nExprToC curSt compiledExpr
+            (codeSt, codeExpr) = flatBinding curSt { ncgFlatGroup = topFlatGroup } b compiledExpr
+        code <- nExprToC codeSt codeExpr
         -- Value bindings: force (no-op for non-thunks, evaluates deferred thunks)
         let forceCode = if bindDomain b == Lazy then code
                         else "mi_force(" ++ code ++ ", NULL)"

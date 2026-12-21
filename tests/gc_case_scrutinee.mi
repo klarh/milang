@@ -1,0 +1,17 @@
+-- A GC moves values: a case scrutinee whose fields are bound by the pattern
+-- and read after a call that can collect must be a GC root. (Without the
+-- root this read freed memory; AddressSanitizer reports it.)
+
+-- a loop that allocates a record per step (and so triggers collections)
+spin n acc = if (n <= 0) acc.total (spin (n - 1) ({total = acc.total + 1; prev = acc}))
+
+Pair = {P a b}
+-- reads the pair's b field after spin has run
+pairSum p = p ->
+  P {a; b} = spin a ({total = 0; prev = 0}) + b
+
+main world =
+  k = len world.argv
+  pairs = map (\i -> P (2000 + k) i) (range 0 2000)
+  world.io.println (fold (\acc p -> acc + pairSum p) 0 pairs)
+  0

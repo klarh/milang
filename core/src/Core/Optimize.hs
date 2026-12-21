@@ -4,7 +4,7 @@
 module Core.Optimize (optimize) where
 
 import Core.Syntax
-import Core.Reduce (substExpr, exprFreeVars)
+import Core.Reduce (substExpr, exprFreeVars, exprSize)
 import qualified Data.Text as T
 import qualified Data.Set as Set
 import Data.List (nub)
@@ -79,18 +79,32 @@ fuseFoldMap e = e
 specializeKnownCalls :: Expr -> Expr
 
 -- fold (\a x -> body) init xs →
---   let _sfoldN acc lst = case lst of
+--   let _sfoldN lst acc = case lst of
 --         Nil → acc
---         Cons{head=h, tail=t} → _sfoldN body[a:=acc, x:=h] t
+--         Cons{head=h, tail=t} → _sfoldN t body[a:=acc, x:=h]
 --         Nothing → acc
 --         Just{val=v} → body[a:=acc, x:=v]
 --         _ → fold (\a x -> body) acc _   (wildcard fallback)
---   in _sfoldN init xs
+--   in _sfoldN xs init
 specializeKnownCalls
-  (App (App (App (Name "fold") (Lam a (Lam x body))) initE) xs)
-  = With (App (App (Name specName) initE) xs) [specBinding]
+  (App (App (App (Name "fold") (Lam a0 (Lam x0 body0))) initE) xs)
+  = With (App (App (Name specName) xs) initE) (stepBindings ++ [specBinding])
   where
-    specName = freshPrefix "_sfold" (body, initE, xs)
+    -- A large step body is not copied into each branch (Cons, Just and the
+    -- fallback's lambda): it becomes one known function the branches call
+    -- directly, which the backend compiles to a plain C call.
+    bigBody = exprSize body0 > 30
+    stepName = specName <> "_step"
+    (a, x, body)
+      | bigBody = (stepName <> "_pa", stepName <> "_px",
+                   App (App (Name stepName) (Name (stepName <> "_pa"))) (Name (stepName <> "_px")))
+      | otherwise = (a0, x0, body0)
+    stepBindings
+      | bigBody = [Binding { bindName = stepName, bindParams = []
+                           , bindBody = Lam a0 (Lam x0 body0)
+                           , bindDomain = Value, bindPos = Nothing }]
+      | otherwise = []
+    specName = freshPrefix "_sfold" (body0, initE, xs)
     aP = specName <> "_a"
     lstP = specName <> "_l"
     hP = specName <> "_h"
@@ -101,16 +115,19 @@ specializeKnownCalls
     valP = specName <> "_v"
     fallbackP = specName <> "_f"
     bodyJust = subst a (Name aP) (subst x (Name valP) body)
-    origLam = Lam a (Lam x body)
+    origLam = if bigBody then Name stepName else Lam a (Lam x body)
     fallback = App (App (App (Name "fold") origLam) (Name aP)) (Name fallbackP)
     specBinding = Binding
       { bindName = specName
       , bindParams = []
-      , bindBody = Lam aP (Lam lstP
+      -- The list comes first so that a recursive call reads the cell's tail
+      -- before running the step: the step can trigger a GC, and the
+      -- matched cell is not a GC root.
+      , bindBody = Lam lstP (Lam aP
           (Case (Name lstP)
             [ Alt (PRec "Nil" []) Nothing (Name aP)
             , Alt (PRec "Cons" [("head", PVar hP), ("tail", PVar tP)]) Nothing
-                (App (App (Name specName) body') (Name tP))
+                (App (App (Name specName) (Name tP)) body')
             , Alt (PRec "Nothing" []) Nothing (Name aP)
             , Alt (PRec "Just" [("val", PVar valP)]) Nothing bodyJust
             , Alt (PVar fallbackP) Nothing fallback

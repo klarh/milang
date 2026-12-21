@@ -32,6 +32,7 @@ clean:
 
 test:
 	$(PYTHON) tests/run.py -m ${MILANG} --docs docs/src $(if $(CC),--cc $(CC),)
+	$(PYTHON) tests/doc_check.py -m ${MILANG}
 
 # Remote (URL) import checks; serves modules from a local HTTP server and needs curl.
 test-remote:

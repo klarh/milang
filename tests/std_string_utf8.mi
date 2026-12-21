@@ -1,0 +1,12 @@
+{codepoints; fromCodepoint; fromCodepoints; charCount; chars} = import "std/string"
+
+main world =
+  word = "aλ€😀" + default "" (at world.argv 5)
+  world.io.println (toString (codepoints word))
+  world.io.println (fromCodepoints [104, 233, 108, 108, 246, 32, 9731])
+  world.io.println (toString (charCount word) + " chars, " + toString (len word) + " bytes")
+  world.io.println (toString (chars "héllo"))
+  world.io.println (toString (codepoints (fromByte 255 + "a" + fromByte 206)))
+  world.io.println (toString (map (\n -> codepoints (fromCodepoint n)) [0 - 1, 55296, 1114112, 1114111]))
+  world.io.println (toString (fromCodepoints (codepoints word) == word))
+  0

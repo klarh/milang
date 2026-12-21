@@ -1,0 +1,14 @@
+-- A chain of || / && inside an if condition: the right operand of a lazy
+-- operator is passed as written, not pre-reduced and re-quoted.
+inRange n = if (n < 0 || n > 10 || (n >= 3 && n <= 4)) "out" "in"
+both n = if (n > 0 && n < 100 && n % 2 == 0) "even" "other"
+lazy n = n > 0 || error "right side must not run"
+
+main world =
+  k = len world.argv
+  world.io.println (inRange (k + 19))
+  world.io.println (inRange (k + 2))
+  world.io.println (inRange (k + 2) + " " + inRange 20 + " " + inRange 3 + " " + inRange (0 - 1))
+  world.io.println (both (k + 1) + " " + both 42 + " " + both 101)
+  world.io.println (toString (lazy (k + 1)))
+  0

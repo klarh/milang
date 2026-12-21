@@ -1,0 +1,12 @@
+-- A residual argument used more than once by the callee is bound once
+-- (not copied into each use site). Results must match substitution.
+twice s = s + "|" + s
+both n = n * n + n
+pick xs = if (len xs > 1) (default "?" (at xs 1)) (default "none" (head xs))
+
+check a = (len (twice (a + "!")) == 2 * len a + 3) + (both (len a + 2) > 0) + (len (pick (map (\c -> c + c) [a, a])) == 2 * len a)
+
+main world =
+  world.io.println (toString (fold (\acc a -> acc + check a) 0 world.argv == 3 * len world.argv))
+  world.io.println (toString (both 3))
+  0

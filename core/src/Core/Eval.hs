@@ -42,6 +42,7 @@ import qualified System.Info
 import Foreign.Ptr (nullPtr)
 
 import Core.Prim
+import Core.Sys
 import Core.Reduce (isIfCase)
 import Core.Syntax
 import Core.Value
@@ -456,6 +457,7 @@ buildWorld argv = VRec "_world_"
       , ("readLine", ioFn "readLine" readLineV)
       , ("eprintln", ioFn "eprintln" $ \v -> writeOut stderr v >> BS.hPut stderr "\n" >> pure (VInt 0))
       , ("eprint", ioFn "eprint" $ \v -> writeOut stderr v >> pure (VInt 0))
+      , ("readAll", ioFn "readAll" $ \_ -> hFlush stdout >> VStr <$> BS.hGetContents stdin)
       ])
   , ("fs", VRec "_fs_"
       [ ("read", VRec "_fs_read_"
@@ -469,6 +471,22 @@ buildWorld argv = VRec "_world_"
                 path <- expectStr "fs.read.exists" p
                 e <- doesPathExist (pathOf path)
                 pure (VInt (if e then 1 else 0)))
+          , ("list", ioFn "fs.read.list" $ \p -> do
+                path <- expectStr "fs.read.list" p
+                r <- sysListDir path
+                pure $ case r of
+                  Just names -> mkOk (listToValue (map VStr names))
+                  Nothing -> mkErr ("Cannot list directory: " <> path))
+          , ("stat", ioFn "fs.read.stat" $ \p -> do
+                path <- expectStr "fs.read.stat" p
+                r <- sysStat path
+                pure $ case r of
+                  Just (size, kind, mtime) -> mkOk (VRec ""
+                    [ ("size", VInt (fromIntegral size))
+                    , ("isFile", VInt (if kind == 1 then 1 else 0))
+                    , ("isDir", VInt (if kind == 2 then 1 else 0))
+                    , ("mtime", VFloat mtime) ])
+                  Nothing -> mkErr ("Cannot stat: " <> path))
           ])
       , ("write", VRec "_fs_write_"
           [ ("file", ioFn2 "fs.write.file" $ writeFileV "fs.write.file" "write" BS.writeFile)
@@ -481,7 +499,32 @@ buildWorld argv = VRec "_world_"
                 pure $ case r of
                   Right () -> mkOk (VInt 0)
                   Left (_ :: IOException) -> mkErr ("Cannot remove: " <> path))
+          , ("mkdir", ioFn "fs.write.mkdir" $ \p -> do
+                path <- expectStr "fs.write.mkdir" p
+                ok <- sysMkdirs path
+                pure (if ok then mkOk (VInt 0) else mkErr ("Cannot create directory: " <> path)))
           ])
+      ])
+  , ("time", VRec "_time_"
+      [ ("now", ioFn "time.now" $ \_ -> VFloat <$> sysTimeNow)
+      , ("monotonic", ioFn "time.monotonic" $ \_ -> VFloat <$> sysTimeMonotonic)
+      , ("sleep", ioFn "time.sleep" $ \v -> do
+            secs <- expectSeconds "time.sleep" v
+            hFlush stdout
+            sysSleep secs
+            pure (VInt 0))
+      ])
+  , ("random", VRec "_random_"
+      [ ("bytes", ioFn "random.bytes" $ \v -> do
+            n <- expectCount "random.bytes" v
+            r <- sysRandomBytes (max 0 n)
+            maybe (failV "random.bytes: no OS entropy source") (pure . VStr) r)
+      , ("seed", ioFn "random.seed" $ \_ -> do
+            r <- sysRandomBytes 8
+            case r of
+              Nothing -> failV "random.seed: no OS entropy source"
+              Just b -> pure (VInt (BS.foldl' (\acc w -> acc * 256 + fromIntegral w) 0 b
+                                     `mod` (2 ^ (63 :: Int)))))
       ])
   , ("process", VRec "_process_"
       [ ("exec", ioFn2 "process.exec" execV)
@@ -503,6 +546,24 @@ buildWorld argv = VRec "_world_"
       pure $ case r of
         Right () -> mkOk (VInt 0)
         Left (_ :: IOException) -> mkErr (BS.concat ["Cannot ", what, " file: ", path])
+
+expectSeconds :: Text -> Value -> IO Double
+expectSeconds fn v0 = do
+  v <- forceV v0
+  case v of
+    VFloat d -> pure d
+    VFloat32 f -> pure (realToFrac f)
+    VInt n -> pure (fromIntegral n)
+    VSized _ _ n -> pure (fromIntegral n)
+    _ -> failV (T.concat ["type error: ", fn, " expects a number of seconds, got ", typeName v])
+
+expectCount :: Text -> Value -> IO Int
+expectCount fn v0 = do
+  v <- forceV v0
+  case v of
+    VInt n -> pure (fromIntegral n)
+    VSized _ _ n -> pure (fromIntegral n)
+    _ -> failV (T.concat ["type error: ", fn, " expects an Int, got ", typeName v])
 
 readLineV :: Value -> IO Value
 readLineV p = do

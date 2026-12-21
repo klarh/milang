@@ -34,6 +34,7 @@ runtimeBuiltins =
   , ("fields",      "mi_builtin_fields")
   , ("fieldNames",  "mi_builtin_fieldNames")
   , ("tag",         "mi_builtin_tag")
+  , ("typeOf",      "mi_builtin_typeOf")
   , ("getField",    "mi_builtin_getField")
   , ("setField",    "mi_builtin_setField")
   , ("gc_manage",   "mi_builtin_gc_manage")
@@ -43,6 +44,8 @@ runtimeBuiltins =
   , ("bitAnd",      "mi_builtin_bitAnd")
   , ("bitOr",       "mi_builtin_bitOr")
   , ("bitXor",      "mi_builtin_bitXor")
+  , ("_fmath1",     "mi_builtin_fmath1")
+  , ("_fmath2",     "mi_builtin_fmath2")
   , ("__sized_int", "mi_builtin_sized_int")
   , ("__sized_uint","mi_builtin_sized_uint")
   ]

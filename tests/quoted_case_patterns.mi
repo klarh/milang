@@ -1,0 +1,19 @@
+-- && and || take their right operand quoted. When the operand reaches them
+-- as residual code (a case from an inlined filter or if, or a builtin call)
+-- quoting and splicing it back must keep patterns, guards and builtins.
+digitsOk s = len s > 0 && len (filter (\c -> c < "0" || c > "9") (split s "")) == 0
+unwrap m = m ->
+  Just v = v
+  Nothing = 0
+pick m = 0 || unwrap m
+choose x = 1 && (if (x > 1) 5 6)
+countBig xs = 1 && len (filter (\c -> c > 1) xs)
+main world =
+  k = len world.argv
+  dyn s = s + slice "" 0 k
+  world.io.println (map digitsOk ["123", "12a", ""])
+  world.io.println (map (\s -> digitsOk (dyn s)) ["123", "12a", ""])
+  world.io.println [pick (Just 7), pick Nothing]
+  world.io.println [choose 0, choose 2, choose k, choose (k + 2)]
+  world.io.println [countBig [1, 2, 3], countBig (map (\i -> i + k) [1, 2, 3])]
+  0

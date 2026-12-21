@@ -17,7 +17,7 @@ Milang can call C functions directly by importing a `.h` header file. The compil
 | `uint8_t`, `unsigned char` | `Byte` | `uint8_t` |
 | `double` | `Float` | `double` |
 | `float` | `Float' 32` | `float` |
-| `char*` | `Str` | `char*` |
+| `char*` | `Str` (a returned `char*` is `Maybe Str`: `Nothing` for NULL) | `char*` |
 | `void*`, opaque pointers | Opaque handle | `void*` |
 | `Nothing` (milang value) | NULL pointer | `NULL` |
 | `void` return | `Int` (0) | — |
@@ -33,12 +33,19 @@ The compiler generates `::` type annotations for all imported C functions using 
 
 Import a system header the same way you import a `.mi` file:
 
-```milang
+```milang,run
 m = import "math.h"
 
 result = m.sin 1.0
 root = m.sqrt 144.0
 ```
+
+A header path is looked up next to the importing file first. If there is no
+such file, it is a system header, found on the C compiler's include path.
+Write `"<math.h>"` to skip the local lookup and always use the system header
+(for example when a local file of the same name exists). In a module imported
+by URL, a plain `"name.h"` is fetched relative to that module's URL, so such
+modules must write `"<name.h>"` for system headers.
 
 The result is a record whose `fields` are the C functions declared in the header. Use dot notation to call them.
 
@@ -46,7 +53,7 @@ The result is a record whose `fields` are the C functions declared in the header
 
 If you only need a few functions, or need to attach compilation options, use the `import'` form:
 
-```milang
+```milang,run
 m = import' "math.h" ({})
 result = m.cos 0.0
 ```
@@ -75,6 +82,7 @@ The options record passed to `import'` supports several `fields`:
 | `include` | `Str` | Additional include directory |
 | `filter` | `List` | Selective import: only import the named functions (e.g. `["SDL_Init", "SDL_Quit"]`) |
 | `pkg` | `Str` | pkg-config package name — auto-discovers flags and includes |
+| `standard_import` | `Int` | `1` = always use the system header (same as writing `"<name.h>"`) |
 | `annotate` | `Function` | Annotation function for struct/out/opaque declarations (see [FFI Annotations](#ffi-annotations)) |
 
 Example with multiple options:
@@ -101,7 +109,6 @@ When importing large system headers (e.g., `<SDL2/SDL.h>`), the compiler generat
 sdl = import' "<SDL2/SDL.h>" ({
   filter = ["SDL_Init", "SDL_CreateWindow", "SDL_DestroyWindow", "SDL_Quit"]
   flags = "-lSDL2"
-  standard_import = 1
 })
 
 sdl.SDL_Init sdl.SDL_INIT_VIDEO

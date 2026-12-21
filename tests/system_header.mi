@@ -1,0 +1,10 @@
+-- A header with no local file is a system header; "<name.h>" forces it.
+m = import "math.h"
+m2 = import "<math.h>"
+s = import' "<stdlib.h>" ({filter = ["abs"]})
+
+main world =
+  world.io.println (toString (m.sqrt 144.0))
+  world.io.println (toString (m2.floor 2.5))
+  world.io.println (toString (s.abs (0 - 7)))
+  0

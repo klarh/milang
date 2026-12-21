@@ -1,0 +1,11 @@
+-- A recursive function passed to map as a value (sz passes itself): this
+-- used to expand without bound at compile time.
+T = {L n; N items}
+sz v = v ->
+  L = v.n
+  N = sum (map sz v.items)
+main world =
+  k = len world.argv
+  world.io.println (sz (N [L 1, N [L 2, L (3 + k)], N []]))
+  world.io.println (sz (N [L 1, N [L 2, L 3], N []]))
+  0

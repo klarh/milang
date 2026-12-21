@@ -1,0 +1,202 @@
+/* Platform layer for the time, random and directory capabilities of `world`.
+ *
+ * Shared verbatim by both backends: CFFI.hs splices this file into
+ * milang_runtime.c (at the MILANG_SYS marker) for compiled programs, and
+ * cbits/milang_prim.c includes it for the compiler's interpreter, so both
+ * modes behave identically.  Plain C types only; no MiVal. */
+#include <stdint.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#include <sys/stat.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <direct.h>
+/* RtlGenRandom; advapi32 is linked by default with MinGW */
+BOOLEAN NTAPI SystemFunction036(PVOID buffer, ULONG len);
+#else
+#include <time.h>
+#include <errno.h>
+#include <unistd.h>
+#include <dirent.h>
+#include <stdio.h>
+#endif
+
+/* Seconds since the Unix epoch (wall clock). */
+static double milang_sys_time_now(void) {
+#ifdef _WIN32
+  FILETIME ft; GetSystemTimeAsFileTime(&ft);
+  uint64_t t = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+  return (double)(t - 116444736000000000ULL) / 1e7;
+#else
+  struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+  return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+#endif
+}
+
+/* Seconds from an arbitrary fixed point; never goes backwards. */
+static double milang_sys_time_monotonic(void) {
+#ifdef _WIN32
+  LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f);
+  return (double)c.QuadPart / (double)f.QuadPart;
+#else
+  struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+#endif
+}
+
+static void milang_sys_sleep(double secs) {
+  if (!(secs > 0)) return;
+#ifdef _WIN32
+  Sleep((DWORD)(secs * 1000.0));
+#else
+  struct timespec req, rem;
+  req.tv_sec = (time_t)secs;
+  req.tv_nsec = (long)((secs - (double)req.tv_sec) * 1e9);
+  while (nanosleep(&req, &rem) != 0 && errno == EINTR) req = rem;
+#endif
+}
+
+/* Fill buf with n bytes from the OS's entropy source. 0 on success. */
+static int milang_sys_random_bytes(unsigned char *buf, size_t n) {
+#ifdef _WIN32
+  return SystemFunction036(buf, (ULONG)n) ? 0 : -1;
+#else
+  FILE *f = fopen("/dev/urandom", "rb");
+  if (!f) return -1;
+  size_t got = fread(buf, 1, n, f);
+  fclose(f);
+  return got == n ? 0 : -1;
+#endif
+}
+
+/* kind: 1 = regular file, 2 = directory, 3 = other. 0 on success. */
+static int milang_sys_stat(const char *path, int64_t *size, int *kind, double *mtime) {
+  struct stat st;
+  if (stat(path, &st) != 0) return -1;
+  *size = (int64_t)st.st_size;
+  *kind = (st.st_mode & S_IFMT) == S_IFDIR ? 2 : (st.st_mode & S_IFMT) == S_IFREG ? 1 : 3;
+  *mtime = (double)st.st_mtime;
+  return 0;
+}
+
+static int milang_sys_mkdir1(const char *path) {
+#ifdef _WIN32
+  return _mkdir(path);
+#else
+  return mkdir(path, 0777);
+#endif
+}
+
+/* Create a directory and any missing parents (mkdir -p). 0 on success,
+ * including when it already exists as a directory. */
+static int milang_sys_mkdirs(const char *path) {
+  size_t n = strlen(path);
+  if (n == 0) return -1;
+  char *p = (char *)malloc(n + 1);
+  if (!p) return -1;
+  memcpy(p, path, n + 1);
+  for (size_t i = 1; i <= n; i++) {
+    if (i == n || p[i] == '/' || p[i] == '\\') {
+      char c = p[i]; p[i] = '\0';
+      int64_t sz; int kind; double mt;
+      if (milang_sys_stat(p, &sz, &kind, &mt) != 0) {
+        if (milang_sys_mkdir1(p) != 0 && milang_sys_stat(p, &sz, &kind, &mt) != 0) {
+          free(p); return -1;
+        }
+      } else if (kind != 2) { free(p); return -1; }
+      p[i] = c;
+    }
+  }
+  free(p);
+  return 0;
+}
+
+static int milang_sys_cmp_names(const void *a, const void *b) {
+  return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* The entries of a directory (without . and ..), sorted bytewise.
+ * Returns a malloc'd array of malloc'd names and sets *count, or NULL on
+ * error.  Free with milang_sys_free_names. */
+static char **milang_sys_list_dir(const char *path, int *count) {
+  int n = 0, cap = 16;
+  char **names = (char **)malloc(cap * sizeof(char *));
+  if (!names) return NULL;
+#ifdef _WIN32
+  size_t plen = strlen(path);
+  char *pat = (char *)malloc(plen + 3);
+  memcpy(pat, path, plen);
+  memcpy(pat + plen, "\\*", 3);
+  WIN32_FIND_DATAA fd;
+  HANDLE h = FindFirstFileA(pat, &fd);
+  free(pat);
+  if (h == INVALID_HANDLE_VALUE) { free(names); return NULL; }
+  do {
+    const char *nm = fd.cFileName;
+#else
+  DIR *d = opendir(path);
+  if (!d) { free(names); return NULL; }
+  struct dirent *ent;
+  while ((ent = readdir(d)) != NULL) {
+    const char *nm = ent->d_name;
+#endif
+    if (strcmp(nm, ".") == 0 || strcmp(nm, "..") == 0) continue;
+    if (n == cap) { cap *= 2; names = (char **)realloc(names, cap * sizeof(char *)); }
+    size_t l = strlen(nm);
+    names[n] = (char *)malloc(l + 1);
+    memcpy(names[n], nm, l + 1);
+    n++;
+#ifdef _WIN32
+  } while (FindNextFileA(h, &fd));
+  FindClose(h);
+#else
+  }
+  closedir(d);
+#endif
+  qsort(names, n, sizeof(char *), milang_sys_cmp_names);
+  *count = n;
+  return names;
+}
+
+static void milang_sys_free_names(char **names, int count) {
+  for (int i = 0; i < count; i++) free(names[i]);
+  free(names);
+}
+
+/* libm functions behind std/math's _fmath1 / _fmath2 primitives. The op
+ * codes are part of std/math (core/std/math.mi); -1 marks an unknown op. */
+static int milang_sys_fmath1(int op, double x, double *out) {
+  switch (op) {
+  case 0: *out = sqrt(x); break;   case 1: *out = exp(x); break;
+  case 2: *out = log(x); break;    case 3: *out = log10(x); break;
+  case 4: *out = log2(x); break;   case 5: *out = sin(x); break;
+  case 6: *out = cos(x); break;    case 7: *out = tan(x); break;
+  case 8: *out = asin(x); break;   case 9: *out = acos(x); break;
+  case 10: *out = atan(x); break;  case 11: *out = sinh(x); break;
+  case 12: *out = cosh(x); break;  case 13: *out = tanh(x); break;
+  case 14: *out = cbrt(x); break;  case 15: *out = expm1(x); break;
+  case 16: *out = log1p(x); break; case 17: *out = trunc(x); break;
+  case 18: *out = asinh(x); break; case 19: *out = acosh(x); break;
+  case 20: *out = atanh(x); break;
+  default: return -1;
+  }
+  return 0;
+}
+static int milang_sys_fmath2(int op, double x, double y, double *out) {
+  switch (op) {
+  case 0: *out = atan2(x, y); break;
+  case 1: *out = hypot(x, y); break;
+  case 2: *out = fmod(x, y); break;
+  case 3: *out = pow(x, y); break;
+  default: return -1;
+  }
+  return 0;
+}

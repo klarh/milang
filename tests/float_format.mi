@@ -1,0 +1,10 @@
+-- Floats print with the fewest digits that read back as the same value.
+roundtrips x = default 0 (toFloat (toString x)) == x
+
+main world =
+  world.io.println (toString (0.1 + 0.2))
+  world.io.println (toString (1234567.0 + 0.5))
+  world.io.println (toString 2.0)
+  world.io.println (toString (Float' 32 0.1))
+  world.io.println (toString (fold (\acc x -> acc + roundtrips (x / 7.0)) 0 (range 1 (len world.argv + 200))))
+  0

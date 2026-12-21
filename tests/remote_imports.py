@@ -9,7 +9,8 @@ Serves a small set of modules from a local HTTP server and checks that
   * a remote module cannot pass flags or sources to the C compiler;
   * a remote module can import std/ modules, and "/x" in it means the site root;
   * `milang pin` also pins import' lines that have options but no sha256, and
-    fails loudly when it cannot pin something.
+    fails loudly when it cannot pin something;
+  * --no-remote-ffi refuses C headers in remote modules, --no-ffi everywhere.
 
 Usage: python tests/remote_imports.py -m path/to/milang [--cc gcc]
 Needs curl on PATH (milang fetches URLs with it).
@@ -215,6 +216,30 @@ def test_std_from_remote(e):
     assert "steps = [0, 1, 3]" in out or "[0, 1, 3]" in out, out
 
 
+def test_no_remote_ffi(e, site):
+    """--no-remote-ffi refuses headers in remote modules (also through their
+    relative imports) but not in local files; --no-ffi refuses all."""
+    write(os.path.join(site, "ffi", "lib.mi"), 'inner = import "inner.mi"\nvalue = inner.value\n')
+    write(os.path.join(site, "ffi", "inner.mi"), 'm = import "<math.h>"\nvalue = m.sqrt 16.0\n')
+    main = os.path.join(e.root, "ffi_remote.mi")
+    write(main, 'lib = import "%s/ffi/lib.mi"\n'
+                "main :~ [console]\n"
+                "main = world.io.println lib.value\n" % e.base)
+    rc, out, err = e.milang_cmd("pin", main)
+    assert rc == 0, "pin failed:\n" + out + err
+    rc, out, err = e.milang_cmd("run", main)
+    assert rc == 0 and "4" in out, "remote FFI without the flag failed:\n" + out + err
+    rc, out, err = e.milang_cmd("--no-remote-ffi", "run", main)
+    assert rc != 0, "--no-remote-ffi accepted a remote header:\n" + out + err
+    assert "--no-remote-ffi is set" in err, err
+    local = os.path.join(e.root, "ffi_local.mi")
+    write(local, 'm = import "math.h"\nmain :~ [console]\nmain = world.io.println (m.sqrt 9.0)\n')
+    rc, out, err = e.milang_cmd("--no-remote-ffi", "run", local)
+    assert rc == 0 and "3" in out, "--no-remote-ffi refused a local header:\n" + out + err
+    rc, out, err = e.milang_cmd("--no-ffi", "run", local)
+    assert rc != 0 and "--no-ffi is set" in err, "--no-ffi accepted a header:\n" + out + err
+
+
 def test_pin_reports_failure(e):
     """milang pin exits non-zero when it cannot fetch an import."""
     main = os.path.join(e.root, "missing.mi")
@@ -248,6 +273,7 @@ def main():
         ("std module from a remote module", lambda: test_std_from_remote(e)),
         ("pin adds sha256 to import' records", lambda: test_pin_import_prime(e)),
         ("pin fails on a missing module", lambda: test_pin_reports_failure(e)),
+        ("--no-remote-ffi / --no-ffi", lambda: test_no_remote_ffi(e, site)),
     ]
     failed = 0
     try:

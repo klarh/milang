@@ -4,8 +4,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-/* %g, as mi_fmt_double uses for finite values */
-int milang_fmt_g(double d, char *out, int n) { return snprintf(out, n, "%g", d); }
+/* %g with the fewest significant digits (at least 6) that read back as the
+ * same value, as mi_fmt_float in the runtime formats finite values.
+ * is32: round-trip through float (a Float32 value). */
+int milang_fmt_g(double d, char *out, int n, int is32) {
+  int maxp = is32 ? 9 : 17, len = 0;
+  for (int p = 6; p <= maxp; p++) {
+    len = snprintf(out, n, "%.*g", p, d);
+    double back = strtod(out, NULL);
+    if (is32 ? ((float)back == (float)d) : (back == d)) break;
+  }
+  return len;
+}
 
 /* %p, as the runtime prints pointers */
 int milang_fmt_ptr(void *p, char *out, int n) { return snprintf(out, n, "%p", p); }
@@ -15,4 +25,45 @@ int milang_strtod(const char *s, double *out) {
   char *end;
   *out = strtod(s, &end);
   return (int)(end - s);
+}
+
+/* The world's time/random/directory capabilities for the interpreter: the
+ * same platform code the C runtime splices in (runtime/milang_sys.c). */
+#include "../runtime/milang_sys.c"
+
+double milang_time_now(void) { return milang_sys_time_now(); }
+double milang_time_monotonic(void) { return milang_sys_time_monotonic(); }
+void milang_sleep(double secs) { milang_sys_sleep(secs); }
+int milang_random_bytes(unsigned char *buf, int n) { return milang_sys_random_bytes(buf, (size_t)n); }
+int milang_stat(const char *path, int64_t *size, int *kind, double *mtime) {
+  return milang_sys_stat(path, size, kind, mtime);
+}
+int milang_mkdirs(const char *path) { return milang_sys_mkdirs(path); }
+/* Directory listing: names joined with NUL bytes, total length in *len.
+ * Returns NULL on error; the caller frees with free(). */
+char *milang_list_dir(const char *path, int *len) {
+  int n = 0;
+  char **names = milang_sys_list_dir(path, &n);
+  if (!names) return NULL;
+  size_t total = 0;
+  for (int i = 0; i < n; i++) total += strlen(names[i]) + 1;
+  char *out = (char *)malloc(total + 1);
+  size_t off = 0;
+  for (int i = 0; i < n; i++) {
+    size_t l = strlen(names[i]);
+    memcpy(out + off, names[i], l + 1);
+    off += l + 1;
+  }
+  milang_sys_free_names(names, n);
+  *len = (int)total;
+  return out;
+}
+
+/* std/math's primitives for the compiler (folding and the interpreter);
+ * NaN-boxed failure: *ok = 0 for an unknown op. */
+double milang_fmath1(int op, double x, int *ok) {
+  double r = 0; *ok = milang_sys_fmath1(op, x, &r) == 0; return r;
+}
+double milang_fmath2(int op, double x, double y, int *ok) {
+  double r = 0; *ok = milang_sys_fmath2(op, x, y, &r) == 0; return r;
 }

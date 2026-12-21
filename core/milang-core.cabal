@@ -27,6 +27,8 @@ executable milang-core
                   , Core.Prim
                   , Core.Eval
                   , Core.FFIBridge
+                  , Core.Sys
+                  , Core.Doc
   hs-source-dirs:   src
   c-sources:        cbits/milang_prim.c
   default-language:  Haskell2010

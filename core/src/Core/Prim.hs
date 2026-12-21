@@ -45,18 +45,43 @@ import Core.Value
 
 -- ── libc-backed formatting and parsing ──────────────────────────────
 
-foreign import ccall unsafe "milang_fmt_g" c_fmt_g :: CDouble -> CString -> CInt -> IO CInt
+foreign import ccall unsafe "milang_fmt_g" c_fmt_g :: CDouble -> CString -> CInt -> CInt -> IO CInt
+foreign import ccall unsafe "milang_fmath1" c_fmath1 :: CInt -> CDouble -> Ptr CInt -> IO CDouble
+foreign import ccall unsafe "milang_fmath2" c_fmath2 :: CInt -> CDouble -> CDouble -> Ptr CInt -> IO CDouble
+
+-- | std/math's libm call, through the same C code as the runtime, so folded
+-- and runtime results are bit-identical. Nothing for an unknown op.
+fmath1 :: Int -> Double -> Maybe Double
+fmath1 op x = unsafeDupablePerformIO $ alloca $ \ok -> do
+  r <- c_fmath1 (fromIntegral op) (CDouble x) ok
+  good <- peek ok
+  pure (if good /= 0 then Just (realToFrac r) else Nothing)
+
+fmath2 :: Int -> Double -> Double -> Maybe Double
+fmath2 op x y = unsafeDupablePerformIO $ alloca $ \ok -> do
+  r <- c_fmath2 (fromIntegral op) (CDouble x) (CDouble y) ok
+  good <- peek ok
+  pure (if good /= 0 then Just (realToFrac r) else Nothing)
+
 foreign import ccall unsafe "milang_fmt_ptr" c_fmt_ptr :: Ptr () -> CString -> CInt -> IO CInt
 foreign import ccall unsafe "milang_strtod" c_strtod :: CString -> Ptr CDouble -> IO CInt
 
--- | A float as the runtime prints it: C's %g, with nan/inf spelled the same
--- on every platform.
+-- | A float as the runtime prints it: %g style with the fewest digits that
+-- round-trip, with nan/inf spelled the same on every platform.
 fmtDouble :: Double -> BS.ByteString
-fmtDouble d
+fmtDouble = fmtFloatWith 0
+
+-- | A Float32 as the runtime prints it (shortest form that round-trips as
+-- a float, not a double).
+fmtFloat32 :: Float -> BS.ByteString
+fmtFloat32 = fmtFloatWith 1 . float2Double
+
+fmtFloatWith :: CInt -> Double -> BS.ByteString
+fmtFloatWith is32 d
   | isNaN d = "nan"
   | isInfinite d = if d > 0 then "inf" else "-inf"
   | otherwise = unsafeDupablePerformIO $ allocaBytes 64 $ \buf -> do
-      n <- c_fmt_g (CDouble d) buf 64
+      n <- c_fmt_g (CDouble d) buf 64 is32
       BS.packCStringLen (buf, fromIntegral n)
 
 fmtPtr :: Ptr () -> BS.ByteString
@@ -77,6 +102,13 @@ intOf :: Value -> Maybe Integer
 intOf (VInt n) = Just n
 intOf (VSized _ _ n) = Just n
 intOf _ = Nothing
+
+-- | A number as a Double (Ints converted)
+floatOf :: Value -> Maybe Double
+floatOf v = case v of
+  VFloat x -> Just x
+  VFloat32 x -> Just (realToFrac x)
+  _ -> fromInteger <$> intOf v
 
 isNumeric :: Value -> Bool
 isNumeric v = case v of
@@ -171,6 +203,8 @@ valsEqual a0 b0 = do
     _ | Just x <- intOf a, Just y <- intOf b -> pure (x == y)
     (VFloat x, VFloat y) -> pure (x == y)
     (VFloat32 x, VFloat32 y) -> pure (x == y)
+    -- Mixed numbers compare by value, as < and the native runtime do
+    _ | Just x <- floatOf a, Just y <- floatOf b -> pure (x == y)
     (VStr x, VStr y) -> pure (x == y)
     (VRec t1 f1, VRec t2 f2)
       | t1 /= t2 || length f1 /= length f2 -> pure False
@@ -321,7 +355,7 @@ formatB v0 = do
     VInt n -> pure (B.integerDec n)
     VSized _ _ n -> pure (B.integerDec n)
     VFloat d -> pure (B.byteString (fmtDouble d))
-    VFloat32 f -> pure (B.byteString (fmtDouble (float2Double f)))
+    VFloat32 f -> pure (B.byteString (fmtFloat32 f))
     VStr s -> pure (B.byteString s)
     VRec tag fs -> do
       items <- consItems v
@@ -548,6 +582,15 @@ prims =
       pure $ case v of
         VRec t _ -> VStr (TE.encodeUtf8 t)
         _ -> VStr ""
+  , Prim "typeOf" 1 $ \[v0] -> do
+      v <- forceV v0
+      pure $ VStr $ case v of
+        VInt _ -> "Int"; VSized {} -> "Int"
+        VFloat _ -> "Float"; VFloat32 _ -> "Float"
+        VStr _ -> "Str"
+        VRec _ _ -> "Record"
+        VPtr _ -> "Pointer"; VExt {} -> "Pointer"
+        _ -> "Function"
   , Prim "getField" 2 $ \[r0, n0] -> do
       r <- forceV r0
       case r of
@@ -593,10 +636,25 @@ prims =
   , Prim "bitAnd" 2 $ \[a, b] -> bitop "bitAnd" (.&.) a b
   , Prim "bitOr" 2 $ \[a, b] -> bitop "bitOr" (.|.) a b
   , Prim "bitXor" 2 $ \[a, b] -> bitop "bitXor" xor a b
+  , Prim "_fmath1" 2 $ \[o0, x0] -> do
+      op <- expectIndex "_fmath1" o0
+      x <- expectDouble "std/math" x0
+      maybe (failV ("_fmath1: unknown operation " <> T.pack (show op))) (pure . VFloat)
+        (fmath1 (fromIntegral op) x)
+  , Prim "_fmath2" 3 $ \[o0, x0, y0] -> do
+      op <- expectIndex "_fmath2" o0
+      x <- expectDouble "std/math" x0
+      y <- expectDouble "std/math" y0
+      maybe (failV ("_fmath2: unknown operation " <> T.pack (show op))) (pure . VFloat)
+        (fmath2 (fromIntegral op) x y)
   , Prim "__sized_int" 2 (sizedConvert True)
   , Prim "__sized_uint" 2 (sizedConvert False)
   ]
   where
+    expectDouble fn v0 = do
+      v <- forceV v0
+      if isNumeric v then pure (toDouble v)
+        else failV (T.concat ["type error: ", fn, " expects a number, got ", typeName v])
     truncFloat d
       | isNaN d || isInfinite d = mkNothing
       | otherwise = mkJust (VInt (truncate d))

@@ -7,7 +7,7 @@ module Core.CFFI (emitPreamble, runtimeSource, CGState(..), cfunctionToC, cRetTy
 import qualified Data.Text as T
 import Data.IORef
 import qualified Data.Map.Strict as Map
-import Data.List (intercalate, isInfixOf, foldl')
+import Data.List (intercalate, isInfixOf, isPrefixOf, foldl')
 import Core.Syntax
 import System.IO (Handle, hPutStr)
 import Data.FileEmbed (embedStringFile)
@@ -374,4 +374,10 @@ emitPreamble h = hPutStr h runtimeSource
 -- | The C runtime shared by both backends (core/runtime/milang_runtime.c),
 -- embedded into the compiler binary at build time.
 runtimeSource :: String
-runtimeSource = $(embedStringFile "runtime/milang_runtime.c")
+runtimeSource = spliceSys $(embedStringFile "runtime/milang_runtime.c")
+  where
+    -- The platform layer (runtime/milang_sys.c) goes where the runtime
+    -- marks it, after the runtime's own includes and feature macros.
+    marker = "// @MILANG_SYS@"
+    spliceSys src = unlines [ if marker `isPrefixOf` l then sysSource else l | l <- lines src ]
+    sysSource = $(embedStringFile "runtime/milang_sys.c")
