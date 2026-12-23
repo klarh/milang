@@ -1024,6 +1024,12 @@ preludeNames = Set.fromList names
       Namespace ctors -> map bindName ctors
       _ -> []
 
+-- | Top-level bindings the optimizer adds (merged mutual-recursion loops,
+-- named _S0_...): not part of a script's results
+optimizerNames :: Expr -> Set.Set T.Text
+optimizerNames (Namespace bs) = Set.fromList [bindName b | b <- bs, "_S0_" `T.isPrefixOf` bindName b]
+optimizerNames _ = Set.empty
+
 -- | Names to leave out of script-mode output: the prelude's bindings, the
 -- shadow-protected copies the reducer makes of them (_S<hash>_name), and the
 -- injected `build` record.
@@ -1198,8 +1204,9 @@ cmdRun :: String -> Bool -> RunOpts -> IO ()
 cmdRun cc noCache opts = do
   let file = runFile opts
   (reduced, li) <- loadAndReduce cc noCache file
-  hidden <- scriptHidden file reduced
+  hidden0 <- scriptHidden file reduced
   let stripped = optimize (stripDeepModules 3 reduced)
+      hidden = hidden0 <> optimizerNames stripped
   -- (headers are found relative to the program, as when compiling it)
   ffi <- ffiHooks cc (("-I" ++ takeDirectory file) : linkArgs li) stripped
   hFlush stdout
@@ -1234,8 +1241,9 @@ cmdCompileNative cc noCache opts = do
   let file = compFile opts
   cwd <- getCurrentDirectory
   (reduced, li) <- loadAndReduce cc noCache file
-  hidden <- scriptHidden file reduced
+  hidden0 <- scriptHidden file reduced
   let stripped = optimize (stripDeepModules 3 reduced)
+      hidden = hidden0 <> optimizerNames stripped
       extraFlags = nub ("-lm" : linkFlags li)
       extraSrcs  = nub (linkSources li)
       extraIncls = nub (map ("-I" ++) (linkIncludes li))
@@ -1274,8 +1282,9 @@ cmdRunNative cc noCache opts = do
   let file = runFile opts
   cwd <- getCurrentDirectory
   (reduced, li) <- loadAndReduce cc noCache file
-  hidden <- scriptHidden file reduced
+  hidden0 <- scriptHidden file reduced
   let stripped = optimize (stripDeepModules 3 reduced)
+      hidden = hidden0 <> optimizerNames stripped
       cFile = dropExtension file ++ "_native.c"
       binBase = takeDirectory file </> (takeBaseName file ++ "_native")
       extraFlags = nub ("-lm" : linkFlags li)

@@ -226,6 +226,13 @@ recordArgument f bs =
       Name m -> m == n
       _ -> any (mentions n) (exprChildren e)
 
+-- | Braces after an expression: a record argument (see recordArgument),
+-- otherwise local bindings
+withOrRecordArg :: Expr -> [Binding] -> Expr
+withOrRecordArg f bs
+  | recordArgument f bs = App f (Record "" bs)
+  | otherwise = With f bs
+
 pBindOp :: Parser Domain
 pBindOp = (Value <$ try (string "=" <* notFollowedBy (oneOf ("+-*/^<>=!&|@%?:" :: String)) <* sc))
       <|> (Lazy <$ symbol ":=")
@@ -338,7 +345,7 @@ pGuardAlt = do
   _ <- symbol "="
   body <- pExpr
   mWith <- optional (try pBraceWith)
-  let body' = maybe body (With body) mWith
+  let body' = maybe body (withOrRecordArg body) mWith
       guard' = case cond of { Name "_" -> Nothing; _ -> Just cond }
   pure $ Alt PWild guard' body'
 
@@ -349,7 +356,7 @@ pPatternAlt = do
   _ <- symbol "="
   body <- pExpr
   mWith <- optional (try pBraceWith)
-  let body' = maybe body (With body) mWith
+  let body' = maybe body (withOrRecordArg body) mWith
   pure $ Alt pat mGuard body'
 
 pBraceWith :: Parser [Binding]
@@ -658,7 +665,7 @@ pBraceBinding = do
         Just alts -> Case body alts
         Nothing   -> body
   mWith <- optional (try pBraceWith)
-  let body'' = maybe body' (With body') mWith
+  let body'' = maybe body' (withOrRecordArg body') mWith
   body''' <- case body'' of
     Case scrut existingAlts -> do
       alts <- many $ try $ do

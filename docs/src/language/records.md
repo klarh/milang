@@ -21,8 +21,8 @@ a = norm {x = 3; y = 4}
 b = [norm {x = 1; y = 2}]
 ```
 
-At the end of a binding, braces after an expression can also give it local
-bindings (`area = w * h {w = 3; h = 4}`). They are read that way when the
+At the end of a binding or of a match alternative, braces after an
+expression can also give it local bindings (`area = w * h {w = 3; h = 4}`). They are read that way when the
 expression uses at least one of the names, or a name starts with `_` (a
 binding run for its effect); otherwise they are a record argument, as in
 `a` above.

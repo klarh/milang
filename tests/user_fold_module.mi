@@ -1,0 +1,13 @@
+-- A module may define its own fold / map / range: the prelude's type
+-- signatures and the optimizer's rewrites for those names must not apply
+-- to them (they were: the call failed to type check, and fold with a
+-- lambda was compiled as a list fold).
+s = import "user_fold_mod/seq.mi"
+
+main world =
+  k = len world.argv
+  world.io.println (s.toList (s.range 0 (3 + k)))
+  world.io.println (s.fold (\a x -> a + x) 0 (s.map (\x -> x * 10) (s.range 0 (4 + k))))
+  -- the prelude's fold and map are unaffected
+  world.io.println (fold (\a x -> a + x) 0 (map (\x -> x * 2) [k, 2, 3]))
+  0

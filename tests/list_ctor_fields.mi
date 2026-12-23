@@ -1,0 +1,10 @@
+-- Records in one list may hold [] in a field where others hold [x]: Nil
+-- and Cons (and Nothing / Just) are the same type for the checker.
+tree = [{name = "a"; kids = []}, {name = "b"; kids = [{name = "c"; kids = []}]}]
+opts = [{v = Nothing}, {v = Just 1}]
+count t = 1 + sum (map (\c -> count c) t.kids)
+
+main world =
+  world.io.println (sum (map count tree))
+  world.io.println (len (filter (\o -> o.v /= Nothing) opts))
+  0

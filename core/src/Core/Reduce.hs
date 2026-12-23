@@ -583,14 +583,18 @@ reduceD d env (With body bindings) =
 -- the braces are its argument. (Point {x = 1; y = 2} still names Point's
 -- fields; so does {_0 = ...}.)
 reduceD d env (Record tag bindings)
-  | Just (params@(_:_)) <- ctorFields env tag
-  , not (null bindings)
-  , all (\b -> null (bindParams b) && bindDomain b `elem` [Value, Lazy]) bindings
-  , not (any (\b -> bindName b `elem` params || positional (bindName b)) bindings)
-  = reduceD d env (App (Name tag) (Record "" bindings))
-  where positional t = case T.uncons t of
-          Just ('_', rest) -> not (T.null rest) && T.all isDigit rest
-          _ -> False
+  | bracesAreArgument env tag bindings
+  = case ctorFields env tag of
+      -- built directly (applying the constructor's lambda could capture:
+      -- its parameter names are the field names, e.g. Cons's tail)
+      -- (for more fields, a function taking the rest under fresh names)
+      Just (p : ps) ->
+        let rest = [(q, "_ctorArg" <> T.pack (show i)) | (q, i) <- zip ps [1 :: Int ..]]
+        in foldr (\(_, v) e -> Lam v e)
+                 (Record tag (mkBind p (reduceD d env (Record "" bindings))
+                              : [mkBind q (Name v) | (q, v) <- rest]))
+                 rest
+      _ -> reduceD d env (App (Name tag) (Record "" bindings))
 reduceD d env (Record tag bindings) =
   Record tag (map (reduceBind d env) bindings)
 
@@ -734,8 +738,10 @@ evalBindings d env bindings =
         let name = bindName b
             -- (operators used infix count: x = f 1 with f using && must
             -- come after &&'s definition)
+            -- (and constructor tags of record literals: `Cons {a = 1} t`
+            -- needs Cons's definition to read the braces as its argument)
             refs = let e = wrapLambda (bindParams b) (bindBody b)
-                   in Set.union (exprFreeVars e) (exprOpNames e)
+                   in Set.unions [exprFreeVars e, exprOpNames e, exprRecordTags e]
             -- Self-references: always include (for self-recursion)
             selfRef = if name `Set.member` refs then Set.singleton name else Set.empty
             -- Cross-references: only to names NOT in parent scope or builtins
@@ -957,6 +963,12 @@ reduceApp _ _ (Record "Float'" [b]) val
   | Just w <- intVal (bindBody b), Just d <- floatVal val = SizedFloat d (fromInteger w)
   | Just w <- intVal (bindBody b), Just n <- intVal val   = SizedFloat (fromInteger n) (fromInteger w)
   | Just _ <- intVal (bindBody b) = val  -- Float coercion is a no-op at runtime
+-- `Cons {a = 1} acc` reaching here unreduced: the braces are Cons's first
+-- argument, as reduceD's Record case would have made them
+reduceApp d env (Record tag fields) arg
+  | bracesAreArgument env tag fields = case ctorFields env tag of
+      Just [p0, p1] -> Record tag [mkBind p0 (reduceD d env (Record "" fields)), mkBind p1 arg]
+      _ -> reduceD d env (App (App (Name tag) (Record "" fields)) arg)
 reduceApp _ _ (Record tag fields) arg =
   -- Auto-constructor application: extend record with positional field
   let idx = length fields
@@ -2568,6 +2580,9 @@ checkCompatWith subst0 pos name expected actual = go subst0 expected actual
     go subst (TUnion n1 _) (TUnion n2 _)
       | n1 == n2 = (subst, [])
     go subst (TRecord etag efields) (TRecord atag afields)
+      -- two constructors of the same built-in type: a field inferred from
+      -- [] (Nil) may hold [x] (Cons) elsewhere
+      | etag /= atag, sameBuiltinUnion etag atag = (subst, [])
       | etag /= "" && atag /= "" && etag /= atag =
         (subst, [mkErr ("tag mismatch: expected " <> etag <> ", got " <> atag)])
       | otherwise =
@@ -2690,12 +2705,15 @@ checkOperands tenv0 pos0 name expr0 = snd (go pos0 tenv0 0 expr0)
           (c3, errs2) = go pos tenv c2 x
       in (c3, argErrs ++ ifErrs ++ errs1 ++ errs2)
     go pos tenv c (Lam p body) = go pos (Map.delete p tenv) c body
-    go pos tenv c (With body bs)  =
-      let (c1, e1) = go pos tenv c body
+    -- names bound locally (block bindings, pattern variables) are not the
+    -- outer definitions of the same name: their types are unknown here
+    go pos tenv0 c (With body bs)  =
+      let tenv = foldr Map.delete tenv0 [bindName b | b <- bs, bindDomain b `elem` [Value, Lazy]]
+          (c1, e1) = go pos tenv c body
           (c2, e2) = foldl (\(ci, ei) b -> let (ci', ei') = go (bpos pos b) tenv ci (bindBody b) in (ci', ei ++ ei')) (c1, []) bs
       in (c2, e1 ++ e2)
     go pos tenv c (Case scrut alts) =
-      let (c1, bodyErrs) = foldl (\(ci, ei) (Alt _ _ body) -> let (ci', ei') = go pos tenv ci body in (ci', ei ++ ei')) (c, []) alts
+      let (c1, bodyErrs) = foldl (\(ci, ei) (Alt pat _ body) -> let (ci', ei') = go pos (Set.foldr Map.delete tenv (patVars pat)) ci body in (ci', ei ++ ei')) (c, []) alts
           exhaustErrs = checkExhaustiveness tenv pos name scrut alts
       in (c1, bodyErrs ++ exhaustErrs)
     go pos tenv c (Record _ bs) =
@@ -2716,6 +2734,11 @@ checkOperands tenv0 pos0 name expr0 = snd (go pos0 tenv0 0 expr0)
     go pos tenv c (FieldAccess e _) = go pos tenv c e
     go pos tenv c (Thunk e)       = go pos tenv c e
     go _ _ c _             = (c, [])
+
+-- | Constructors of the same built-in union (List, Maybe, Bool)
+sameBuiltinUnion :: Text -> Text -> Bool
+sameBuiltinUnion a b = any (\u -> a `elem` u && b `elem` u)
+  [["Nil", "Cons"], ["Nothing", "Just"], ["True", "False"]]
 
 -- | Two values built with different constructors (`Nothing` / `Just x`)
 -- are alternatives of a sum type, so branches or list elements may differ
@@ -3240,7 +3263,7 @@ evalConstCall env call = do
         (Name n, _) -> n
         _ -> ""
   deps <- closedDeps env call
-  v <- evalBudgeted key (if null deps then call else With call deps)
+  v <- evalBudgeted key call deps
   e <- valueToExpr v
   if sizeExceeds maxEvalResultSize e then Nothing else Just e
 
@@ -3249,6 +3272,15 @@ evalConstCall env call = do
 -- output.
 maxEvalResultSize :: Int
 maxEvalResultSize = 20000
+
+-- | Constructor-like tags of record literals in an expression (not the
+-- prelude's, whose fields ctorFields knows without a definition in scope)
+exprRecordTags :: Expr -> Set.Set Text
+exprRecordTags ex = case ex of
+  Record tag _ | Just (c, _) <- T.uncons tag, isUpper c
+               , not (Map.member tag preludeCtorFields) ->
+    Set.insert tag (Set.unions (map exprRecordTags (exprChildren ex)))
+  _ -> Set.unions (map exprRecordTags (exprChildren ex))
 
 -- | Operators used infix that are defined as functions (&&, |>, ...);
 -- exprFreeVars does not include them.
@@ -3323,24 +3355,35 @@ evalTooBig = unsafePerformIO (newIORef Set.empty)
 -- | Results of earlier evaluations, by the closed expression: the reducer
 -- may reduce the same call more than once.
 {-# NOINLINE evalMemo #-}
-evalMemo :: IORef (Map.Map String (Maybe Value))
+-- Keyed by the call's text; each entry also keeps the definitions the call
+-- used, compared structurally on lookup, since the same text can name
+-- different definitions in different scopes. The same call is often
+-- reduced many times, and the definitions it needs (e.g. a whole parser)
+-- are too large to print into the key.
+evalMemo :: IORef (Map.Map String [([(Text, Expr)], Maybe Value)])
 evalMemo = unsafePerformIO (newIORef Map.empty)
 
 {-# NOINLINE evalBudgeted #-}
-evalBudgeted :: Text -> Expr -> Maybe Value
-evalBudgeted key e
+evalBudgeted :: Text -> Expr -> [Binding] -> Maybe Value
+evalBudgeted key call deps
   -- (printing a large expression can cost far more than evaluating it:
   -- reduced expressions share subtrees, which show expands)
-  | sizeExceeds 2000 e = unsafePerformIO (evalFresh key e)
+  | sizeExceeds 2000 call = unsafePerformIO (evalFresh key whole)
   | otherwise = unsafePerformIO $ do
-  let k = show e
+  let k = show call
+      ds = [(bindName b, bindBody b) | b <- deps]
   memo <- readIORef evalMemo
-  case Map.lookup k memo of
-    Just r -> pure r
-    Nothing -> do
-      r <- evalFresh key e
-      atomicModifyIORef' evalMemo (\m -> (Map.insert k r m, ()))
+  case [r | (ds', r) <- Map.findWithDefault [] k memo, sameDeps ds ds'] of
+    r : _ -> pure r
+    [] -> do
+      r <- evalFresh key whole
+      atomicModifyIORef' evalMemo (\m -> (Map.insertWith (++) k [(ds, r)] m, ()))
       pure r
+  where
+    whole = if null deps then call else With call deps
+    -- (== fails on a NaN literal, which equals itself in text)
+    sameDeps xs ys = length xs == length ys
+      && and (zipWith (\(n, a) (m, b) -> n == m && (a == b || show a == show b)) xs ys)
 
 evalFresh :: Text -> Expr -> IO (Maybe Value)
 evalFresh key e = do
@@ -3367,13 +3410,33 @@ recordLike (Record _ _) = True
 recordLike (Namespace _) = True
 recordLike _ = False
 
+-- | Fields of the prelude's constructors with fields (List, Maybe, Result)
+preludeCtorFields :: Map.Map Text [Text]
+preludeCtorFields = Map.fromList
+  [("Cons", ["head", "tail"]), ("Just", ["val"]), ("Ok", ["value"]), ("Err", ["msg"])]
+
+-- | `Tag {..}` where Tag is a constructor none of whose fields the braces
+-- name: Tag applied to the record (see reduceD's Record case).
+bracesAreArgument :: Env -> Text -> [Binding] -> Bool
+bracesAreArgument env tag bindings
+  | Just (params@(_:_)) <- ctorFields env tag =
+      not (null bindings)
+      && all (\b -> null (bindParams b) && bindDomain b `elem` [Value, Lazy]) bindings
+      && not (any (\b -> bindName b `elem` params || positional (bindName b)) bindings)
+  | otherwise = False
+  where positional t = case T.uncons t of
+          Just ('_', rest) -> not (T.null rest) && T.all isDigit rest
+          _ -> False
+
 -- | The fields of a constructor in scope (Just -> ["val"]), if tag names one.
+-- The prelude's are known even before their definitions are in scope.
 ctorFields :: Env -> Text -> Maybe [Text]
 ctorFields env tag
   | Just (c, _) <- T.uncons tag, isUpper c
   , Just v <- envLookup tag env
   , (_, Record tag' fs) <- collectLams (unwrapWith v)
   , tag' == tag = Just (map bindName fs)
+  | Nothing <- envLookup tag env = Map.lookup tag preludeCtorFields
   | otherwise = Nothing
   where unwrapWith (With e _) = unwrapWith e
         unwrapWith e = e

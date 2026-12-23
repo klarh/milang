@@ -12,9 +12,53 @@ import Data.List (nub)
 -- | Apply all optimization passes to the top-level expression.
 optimize :: Expr -> Expr
 optimize = wrapTailRecBindings
-         . everywhere specializeKnownCalls
+         . everywherePrelude specializeKnownCalls
          . everywhere betaReduce
-         . everywhere fuseFoldMap
+         . everywherePrelude fuseFoldMap
+
+-- | Names the fusion and specialization rules recognise as the prelude's
+-- (fold, map, filter, range).
+ruleNames :: Set.Set T.Text
+ruleNames = Set.fromList ["fold", "map", "filter", "range", "_range_acc", "_foldRange"]
+
+-- | Like everywhere, but f is only applied where none of ruleNames is bound
+-- to anything other than the prelude's definition (a block binding that is
+-- the prelude alias, `fold = _S123_fold`). A module defining its own fold,
+-- or a lambda parameter named map, must not get the prelude's rewrites.
+everywherePrelude :: (Expr -> Expr) -> Expr -> Expr
+everywherePrelude f = goS Set.empty
+  where
+    goS sh e = (if Set.null sh then f else id) (go sh e)
+    go sh (BinOp op l r)      = BinOp op (goS sh l) (goS sh r)
+    go sh (App fn arg)        = App (goS sh fn) (goS sh arg)
+    go sh (Lam p body)        = Lam p (goS (shadow sh [p]) body)
+    go sh (Record tag bs)     = Record tag (map (goB sh) bs)
+    go sh (FieldAccess e fld) = FieldAccess (goS sh e) fld
+    go sh (Namespace bs)      = let sh' = bindScope sh bs in Namespace (map (goB sh') bs)
+    go sh (Case scrut alts)   = Case (goS sh scrut) (map (goA sh) alts)
+    go sh (Thunk body)        = Thunk (goS sh body)
+    go sh (ListLit es)        = ListLit (map (goS sh) es)
+    go sh (With body bs)      = let sh' = bindScope sh bs in With (goS sh' body) (map (goB sh') bs)
+    go sh (Quote e)           = Quote (goS sh e)
+    go sh (Splice e)          = Splice (goS sh e)
+    go _ e                    = e
+    goB sh b = b { bindBody = goS sh (bindBody b) }
+    goA sh (Alt pat guard body) =
+      let sh' = shadow sh (Set.toList (patBound pat))
+      in Alt pat (fmap (goS sh') guard) (goS sh' body)
+    shadow sh ns = Set.union sh (Set.intersection ruleNames (Set.fromList ns))
+    bindScope sh bs = foldl scopeOf sh [b | b <- bs, bindDomain b `elem` [Value, Lazy]]
+    scopeOf sh b
+      | not (bindName b `Set.member` ruleNames) = sh
+      | isPreludeAlias (bindName b) (bindBody b) = Set.delete (bindName b) sh
+      | otherwise = Set.insert (bindName b) sh
+    isPreludeAlias n (Name m) = m /= n && stripShadowPrefix m == n
+    isPreludeAlias _ _ = False
+    patBound PWild = Set.empty
+    patBound (PVar v) = Set.singleton v
+    patBound (PLit _) = Set.empty
+    patBound (PRec _ fs) = Set.unions [patBound q | (_, q) <- fs]
+    patBound (PList ps mr) = Set.unions (map patBound ps) `Set.union` maybe Set.empty Set.singleton mr
 
 -- | Apply a transformation to every sub-expression (bottom-up).
 everywhere :: (Expr -> Expr) -> Expr -> Expr
@@ -586,15 +630,20 @@ applyMutualGroups groups bs = foldr applyGroup (bs, []) groups
 wrapMutualGroup :: [Binding] -> [Binding] -> [Binding]
 wrapMutualGroup grpBs allBs =
   let names = map bindName grpBs
-      loopName = "_" <> T.intercalate "_" names <> "_loop"
+      -- (named like the reducer's internal copies, _S<n>_..., so it is not
+      -- listed among a script's results)
+      loopName = "_S0_" <> T.intercalate "_" names <> "_loop"
       tagParam = "_mtag"
 
-      -- Compute max arity; use params from the binding with most params
+      -- The loop takes as many params as the largest member. They get fresh
+      -- names (_mp0, _mp1, ...): renaming each member's params to another
+      -- member's names one at a time would capture whenever the names are
+      -- permuted (f a b vs g b a).
       arityOf b = length (fst (unwrapLams' (bindBody b)))
       maxArity = maximum (map arityOf grpBs)
-      maxArityBinding = head [b | b <- grpBs, arityOf b == maxArity]
-      (params, _) = unwrapLams' (bindBody maxArityBinding)
-      paramNames = map bindName params
+      paramNames = [loopName <> "_p" <> T.pack (show i) | i <- [0 .. maxArity - 1]]
+      params = [Binding { bindName = p, bindParams = [], bindBody = Name p
+                        , bindDomain = Value, bindPos = Nothing } | p <- paramNames]
 
       -- Build tag->index mapping
       nameToTag = zip names [0::Int ..]
@@ -643,9 +692,9 @@ wrapMutualGroup grpBs allBs =
         in Binding
           { bindName = name
           , bindParams = []
-          , bindBody = wrapLams funcParams
-              (With (foldl App (Name loopName) callArgs)
-                    [loopBinding])
+          -- (the loop is one sibling binding: a copy inside each wrapper
+          -- made the output grow with the square of the group's size)
+          , bindBody = wrapLams funcParams (foldl App (Name loopName) callArgs)
           , bindDomain = Value
           , bindPos = Nothing
           }
@@ -656,7 +705,11 @@ wrapMutualGroup grpBs allBs =
       replaceBinding b = case lookup (bindName b) (zip names wrappers) of
         Just w  -> w
         Nothing -> b
-  in map replaceBinding allBs
+      -- the loop goes just before the group's first member, so a value
+      -- computed between the members and the end of a block can call them
+      firstAt = length (takeWhile (\b -> bindName b `notElem` names) allBs)
+      (before, after) = splitAt firstAt (map replaceBinding allBs)
+  in before ++ [loopBinding] ++ after
 
 -- | Rename calls to a function name into calls to a tagged loop function.
 -- Pads calls with IntLit 0 when the call has fewer args than maxArity.

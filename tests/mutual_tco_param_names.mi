@@ -1,0 +1,16 @@
+-- Mutually tail-recursive functions are merged into one loop. Their
+-- parameters used to be renamed to one member's names one at a time, which
+-- mixed up parameters whose names were permuted between members (here a b
+-- vs b a, and a member with fewer parameters).
+ping a b n = if (n == 0) [a, b] (pong a b (n - 1))
+pong b a n = if (n == 0) [b, a] (pung ((a * 10) % 1000) (n - 1))
+pung a n = if (n == 0) [a] (ping a (a + 1) (n - 1))
+
+main world =
+  k = len world.argv
+  world.io.println (ping k 2 0)
+  world.io.println (ping k 2 1)
+  world.io.println (ping k 2 2)
+  world.io.println (ping k 2 3)
+  world.io.println (ping k 2 300001)
+  0
