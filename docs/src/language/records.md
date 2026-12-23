@@ -13,6 +13,20 @@ point = {x = 3; y = 4}
 person = {name = "Alice"; age = 30}
 ```
 
+A record literal can be passed to a function directly, without parentheses:
+
+```milang,run
+norm p = p.x * p.x + p.y * p.y
+a = norm {x = 3; y = 4}
+b = [norm {x = 1; y = 2}]
+```
+
+At the end of a binding, braces after an expression can also give it local
+bindings (`area = w * h {w = 3; h = 4}`). They are read that way when the
+expression uses at least one of the names, or a name starts with `_` (a
+binding run for its effect); otherwise they are a record argument, as in
+`a` above.
+
 ## Field Access
 
 Use dot notation to read a field. Dots chain for nested records.
@@ -103,6 +117,16 @@ other higher-order functions:
 
 ```milang,run
 values = map (\x -> Just x) [1, 2, 3]
+```
+
+`Tag {fields}` builds a tagged record directly. When `Tag` is a constructor
+and none of the names in the braces are its fields, the braces are instead
+its argument: `Just {a = 1}` is `Just` holding the record `{a = 1}`, while
+`Just {val = 1}` is the same as `Just 1`.
+
+```milang,run
+wrapped = Just {a = 1}
+inner = wrapped.val.a
 ```
 
 ## Pattern Matching on Tags

@@ -1,0 +1,15 @@
+pair via wrapper: [1, 1] get=1
+unused statement: 0 get=2
+statements in order: [4, 3]
+sum of two calls: 11 get=6
+map in order: [7, 8, 9]
+condition once: small get=10
+bound once, used twice: [12, 12] get=12
+times zero: 0 get=13
+len of list: 2 get=15
+one field of a record: 5 get=16
+ignored argument: 7 get=17
+constant function: 1 get=18
+known constructor: 1 get=19
+  (printed)
+world effect in a record: 5

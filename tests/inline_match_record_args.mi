@@ -1,0 +1,27 @@
+-- Matches inside expressions, record literals as arguments, and a
+-- constructor applied to a record.
+Shape = {Circle r; Rect w h}
+show r = r.a + r.b
+pick k r = getField r k
+desc m = (m -> Just = "just " + toString m.val; Nothing = "nothing")
+area s = (s ->
+  Circle = 3 * s.r * s.r
+  Rect = s.w * s.h)
+done r = 0
+x = show {a = 5; b = 5}
+main world =
+  world.io.println (desc (Just 3))
+  world.io.println (desc Nothing)
+  world.io.println (len world.argv -> 1 = "one arg"; _ = "more")
+  world.io.println (map area [Circle 1, Rect 2 3])
+  world.io.println (show {a = 1; b = 2})
+  world.io.println (default 0 (pick "a" {a = 1}) + 1)
+  world.io.println [show {a = 3; b = 4}]
+  world.io.println x
+  done {a = 1}
+  world.io.println (Just {a = 1})
+  world.io.println (Just {val = 2})
+  world.io.println (Ok {x = 1; y = 2} -> Ok {value = v} = v.x + v.y; Err = 0)
+  world.io.println (Rect {w = 2; h = 3})
+  world.io.println (Circle {radius = 1})
+  0

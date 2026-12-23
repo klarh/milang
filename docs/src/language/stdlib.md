@@ -85,7 +85,7 @@ These functions work on `List` values. Functions marked with † also work on `M
 | `take` | `Num : List : List` | First `n` elements. |
 | `drop` | `Num : List : List` | Drop first `n` elements. |
 | `enumerate` | `List : List` | Pair each element with its index: `[[0, a], [1, b], ...]`. |
-| `join` | `Str : List : Str` | Join string list with separator. |
+| `join` | `Str : List : Str` | Join string list with separator (in linear time: build long strings as a list of pieces and join them, rather than with repeated `+`). |
 | `len` † | `a : Num` | Length of a string, list, or `Maybe` (`1` for `Just`, `0` for `Nothing`). |
 
 ## Numeric Functions
@@ -184,6 +184,8 @@ str = import "std/string"
 | `std/list` | `sort xs`, `sortBy cmp xs` (merge sort; `cmp` returns negative / 0 / positive), `nub xs`, `nubBy eq xs`, `groupBy eq xs`, `partition pred xs` (`{yes; no}`), `flatMap f xs` (also on `Maybe`), `foldRight f z xs`, `scanLeft f acc xs`, `unfold f seed` (`f` returns `Nothing` or `Just ({fst = elem; snd = nextSeed})`), `iterate f x` (lazy, infinite) |
 | `std/string` | `startsWith s prefix`, `endsWith s suffix`, `words s`, `lines s`, `unwords xs`, `unlines xs`; UTF-8: `codepoints s` (list of Ints), `fromCodepoint n`, `fromCodepoints ns`, `charCount s` (characters, not bytes), `chars s` (one string per character) |
 | `std/math` | `sqrt`, `cbrt`, `exp`, `expm1`, `log` (natural), `log10`, `log2`, `log1p`, `pow x y`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2 y x`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `hypot x y`, `fmod x y`, `trunc` (to a Float), `isNaN`, `isInf`, `isFinite`, `degrees`, `radians`, and the constants `pi`, `tau`, `e`, `inf`, `nan`. These are compiler primitives (the C library's libm), not FFI: they fold at compile time and work under `--no-ffi`. |
+| `std/result` | `andThen f r`, `map f r`, `mapErr f r`, `withDefault d r`, `orElse f r` (recover from an `Err`), `collect rs` (`Ok` list of values, or the first `Err`), `partition rs` (`{oks; errs}`), `isOk r`, `isErr r`, `fromMaybe msg m`, `toMaybe r`. Import it whole (`res = import "std/result"`): its `map` would shadow the prelude's |
+| `std/builder` | `new`, `from s`, `add b s`, `addAll b strs`, `addLine b s`, `addByte b n`, `addBytes b ns`, `size b` (bytes so far), `toString b`. Builds a string (or binary data) piece by piece in linear time; `acc + piece` in a loop copies the whole string each time. |
 | `std/function` | `curry f a b`, `uncurry f pair`, `on f g a b`, `fst pair`, `snd pair` (pairs are `{fst; snd}` records) |
 | `std/monad` | `monad {bind; return}` builds a do-block processor; `maybe` is the `Maybe` monad |
 

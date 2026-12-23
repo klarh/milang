@@ -15,10 +15,13 @@ module Core.Eval
   ( runInterpreted
   , FFIHooks(..), noFFI
   , applyValue, reportError
+  , evalClosed
   ) where
 
 import Control.Exception
 import Control.Monad (forM_, when, unless)
+import GHC.Conc (setAllocationCounter, getAllocationCounter, enableAllocationLimit, disableAllocationLimit)
+import Data.Int (Int64)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
 import Data.Char (isUpper)
@@ -43,7 +46,6 @@ import Foreign.Ptr (nullPtr)
 
 import Core.Prim
 import Core.Sys
-import Core.Reduce (isIfCase)
 import Core.Syntax
 import Core.Value
 
@@ -169,13 +171,19 @@ compile cx sc expr = case expr of
     let fc = compile cx sc f; xc = compile cx sc x; lbl = cxLabel cx
     in \env -> do
       fv <- fc env >>= forceV
-      xv <- xc env
-      applyIn lbl fv xv
+      case fv of
+        -- a quoted parameter (if's branches, &&'s right operand) gets its
+        -- argument unevaluated
+        VQFun _ g -> newIORef (Pending (xc env)) >>= g . VThunk
+        _ -> do
+          xv <- xc env
+          applyIn lbl fv xv
 
   Lam p body ->
     let bc = compile cx (S1 (lamParamName p) : sc) body
         lbl = cxLabel cx
-    in \env -> pure (VFun lbl (\x -> bc (F1 x env)))
+        mk = if isQuotedParam p then VQFun else VFun
+    in \env -> pure (mk lbl (\x -> bc (F1 x env)))
 
   With body bs -> compileBlock cx sc (runtimeBindings bs) $ \sc' ->
     let bc = compile cx sc' body in \env' _ -> bc env'
@@ -402,6 +410,7 @@ fieldOf lbl v field = case v of
 applyIn :: Text -> Value -> Value -> IO Value
 applyIn lbl f x = case f of
   VFun _ g -> g x
+  VQFun _ g -> g x
   VBuiltin _ g -> inFn lbl (g x)
   VCFun _ g -> inFn lbl (g x)
   VThunk _ -> forceV f >>= \f' -> applyIn lbl f' x
@@ -682,3 +691,43 @@ reportError ex
       hPutStrLn stderr "error: stack overflow (most likely deep non-tail recursion)"
   | Just (ec :: ExitCode) <- fromException ex = throwIO ec
   | otherwise = hPutStrLn stderr ("error: " ++ show ex)
+
+-- ── Compile-time evaluation ─────────────────────────────────────────
+
+-- | Evaluate a closed expression for the reducer: no world, no C
+-- functions. The result is forced completely (record fields, list cells).
+-- Nothing when evaluation fails or allocates more than the budget (bytes),
+-- which also stops deep or endless recursion. Allocation, unlike time,
+-- is the same on every run, so compilation stays deterministic. Also
+-- returns the bytes allocated, and whether it stopped for lack of budget
+-- (or stack) rather than an error in the program.
+evalClosed :: Int64 -> Expr -> IO (Maybe Value, Int64, Bool)
+evalClosed budget e = do
+  cache <- newIORef Map.empty
+  let prims' = Map.fromList [(primName p, primValue p) | p <- prims]
+      noGc = VBuiltin "gc_manage" (\_ -> pure (VBuiltin "gc_manage" (\_ -> failV "gc_manage is not available at compile time")))
+      cx = Ctx "<compile time>" (Map.insert "gc_manage" noGc prims') noFFI cache
+  r <- try (do
+         setAllocationCounter budget
+         enableAllocationLimit
+         v <- compile cx [] e Top >>= deepForce
+         disableAllocationLimit
+         pure v)
+  disableAllocationLimit
+  left <- getAllocationCounter
+  let used = max 0 (min budget (budget - left))
+  pure (case r of
+    Right v -> (Just v, used, False)
+    Left (ex :: SomeException) -> (Nothing, used, exhausted ex))
+  where
+    exhausted ex = case fromException ex of
+      Just AllocationLimitExceeded -> True
+      Nothing -> case fromException ex of
+        Just StackOverflow -> True
+        Just HeapOverflow -> True
+        _ -> False
+    deepForce v0 = do
+      v <- forceV v0
+      case v of
+        VRec t fs -> VRec t <$> mapM (\(n, x) -> (,) n <$> deepForce x) fs
+        _ -> pure v

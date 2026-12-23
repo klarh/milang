@@ -1,6 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 module Core.Syntax where
 
+import Data.Char (isDigit)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.List (intercalate)
@@ -62,6 +63,12 @@ data CType = CInt !Int | CUInt !Int | CLong | CULong | CFloat | CFloat32 | CStri
            | CStruct Text [(Text, CType)]
            | CStructPtr Text [(Text, CType)]  -- pointer to struct (record → &struct)
            | CCallback CType [CType]  -- return type, parameter types
+           | CBytes !Int !Text   -- returned pointer to bytes whose length C writes
+                                 -- through parameter N (a CLenOut); the C function
+                                 -- to free the pointer with afterwards ("" = none)
+           | CLenOut Text        -- out-parameter receiving a length (pointee type),
+                                 -- not part of the result
+           | CStrNonNull         -- returned char* as a Str (NULL becomes "")
   deriving (Show, Eq)
 
 -- | A binding in any domain. The domain tag determines how the
@@ -190,3 +197,37 @@ prettyPat (PList ps mrest) =
   "[" ++ intercalate ", " (map prettyPat ps) ++
   maybe "" (\r -> ", ..." ++ T.unpack r) mrest ++ "]"
 prettyPat PWild        = "_"
+
+-- | Strip the shadow-protection prefix (_S<hash>_) from a name, if present.
+-- This allows builtins (tryBuiltin1) to fire for shadow-protected names.
+stripShadowPrefix :: Text -> Text
+stripShadowPrefix n
+  | Just rest <- T.stripPrefix "_S" n
+  , (digits, withUnderscore) <- T.span isDigit rest
+  , not (T.null digits)
+  , Just stripped <- T.stripPrefix "_" withUnderscore
+  = stripped
+  | otherwise = n
+
+-- | Recognise `if` after the prelude's `truthy` is inlined:
+--   (truthy c) -> 0 = else; _ = then
+-- with truthy's cases [False, Nil, Nothing -> 0; v -> _truthy v], possibly
+-- inside a block binding the condition.  Returns (condition, then, else);
+-- backends compile it as one truthiness test (mi_truthy / Prim.truthy).
+isIfCase :: Expr -> [Alt] -> Maybe (Expr, Expr, Expr)
+isIfCase scrut [Alt (PLit (IntLit 0)) Nothing elseBr, Alt PWild Nothing thenBr] = case scrut of
+  Case c alts | truthyAlts alts -> Just (c, thenBr, elseBr)
+  With (Case c alts) bs | truthyAlts alts -> Just (With c bs, thenBr, elseBr)
+  _ -> Nothing
+  where
+    truthyAlts [ Alt (PRec "False" []) Nothing (IntLit 0)
+               , Alt (PRec "Nil" []) Nothing (IntLit 0)
+               , Alt (PRec "Nothing" []) Nothing (IntLit 0)
+               , Alt p Nothing (App t arg) ] = isTruthyFn t && boundBy p arg
+    truthyAlts _ = False
+    isTruthyFn (Builtin "_truthy") = True
+    isTruthyFn (Name n) = stripShadowPrefix n == "_truthy"
+    isTruthyFn _ = False
+    boundBy (PVar v) (Name a) = v == a
+    boundBy _ _ = False
+isIfCase _ _ = Nothing

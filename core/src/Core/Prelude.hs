@@ -55,7 +55,7 @@ preludeSrc = T.unlines
   , "drop n lst = if (n == 0) lst (_drop_step n lst)"
   , "_drop_step n lst = lst -> Nil = []; Cons h t = drop (n - 1) t"
   , "enumerate lst = zip (range 0 (len lst)) lst"
-  , "join sep lst = lst -> Nil = \"\"; Cons h t = fold (\\acc el -> acc + sep + el) h t"
+  , "join sep lst = _joinStr sep lst"
   , "abs x = if (x < 0) (0 - x) x"
   , "neg x = 0 - x"
   , "min a b = if (a < b) a b"
@@ -181,6 +181,9 @@ ffiFunctions = T.unlines
   , "opaque name = {_ffi = \"opaque\"; name = name; accessors = []}"
   , "accessor path ctype desc = desc <- {accessors = Cons {head = {name = path; ctype = ctype}; tail = desc.accessors}}"
   , "include path desc = desc <- {include = path}"
+  , "bytes func lenIndex = {_ffi = \"bytes\"; func = func; len = lenIndex; free = \"\"; params = []}"
+  , "free fname desc = desc <- {free = fname}"
+  , "nonnull func = {_ffi = \"nonnull\"; func = func}"
   ]
 
 -- | Build the ffi namespace for the C backend.

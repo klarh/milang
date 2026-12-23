@@ -26,6 +26,12 @@ import Core.Syntax
 import Core.Value (Value(..), FoldStop(..), runFold, wrapSized, listToValue)
 import Core.Prim (Prim(..), lookupPrim, prims, binop, binopNames)
 import Core.Prelude (ffiNamespace)
+import Core.Eval (evalClosed)
+import Data.IORef (IORef, newIORef, readIORef, atomicModifyIORef')
+import Data.Int (Int64)
+import System.IO.Unsafe (unsafePerformIO)
+import System.Environment (lookupEnv)
+import System.IO (hPutStrLn, stderr)
 
 -- ── Environment ───────────────────────────────────────────────────
 
@@ -201,6 +207,51 @@ isWorldTainted env expr =
   let fvs = exprFreeVars expr
   in "world" `Set.member` fvs || any (`envIsImpure` env) (Set.toList fvs)
 
+-- | True if evaluating the expression runs an effect: a C function call,
+-- a call through `world`, or a call of a function marked impure. Function
+-- bodies (lambdas), quoted code and thunks are not run by evaluating them.
+-- The reducer must not drop or duplicate such an expression.
+hasEffect :: Env -> Expr -> Bool
+hasEffect env e = case e of
+  Lam _ _ -> False
+  Quote _ -> False
+  Thunk _ -> False
+  App _ _ | effectfulCall env e -> True
+  _ -> any (hasEffect env) (exprChildren e)
+
+-- | Like hasEffect, but also looking inside function bodies: whether calling
+-- a function defined by the expression may run an effect.
+mayCallEffect :: Env -> Expr -> Bool
+mayCallEffect env e = case e of
+  Quote _ -> False
+  App _ _ | effectfulCall env e -> True
+  _ -> any (mayCallEffect env) (exprChildren e)
+
+effectfulCall :: Env -> Expr -> Bool
+effectfulCall env e = case fst (collectApp e) of
+  CFunction {} -> True
+  h | cFunctionRef h -> True
+  h -> case root h of
+    Just n -> n == "world" || (envIsImpure n env && not (isPureTrait n env))
+    Nothing -> False
+  where root (Name n) = Just n
+        root (FieldAccess x _) = root x
+        root _ = Nothing
+        -- a C function reached by name (lib.f, or a name bound to one), as
+        -- in an expression not reduced yet
+        cFunctionRef x = case resolve x of
+          Just CFunction {} -> True
+          _ -> False
+        resolve (Name n) = envLookup n env
+        resolve (FieldAccess x f) = case resolve x of
+          Just (Namespace bs) -> fieldOf f bs
+          Just (Record _ bs) -> fieldOf f bs
+          _ -> Nothing
+        resolve _ = Nothing
+        fieldOf f bs = case [bindBody b | b <- bs, bindName b == f] of
+          (v : _) -> Just v
+          [] -> Nothing
+
 collectApp :: Expr -> (Expr, [Expr])
 collectApp (App f x) = let (h, args) = collectApp f in (h, args ++ [x])
 collectApp e         = (e, [])
@@ -216,17 +267,6 @@ isCFunctionCall :: Expr -> Bool
 isCFunctionCall e = case collectApp e of
   (CFunction {}, _:_) -> True
   _ -> False
-
--- | Strip the shadow-protection prefix (_S<hash>_) from a name, if present.
--- This allows builtins (tryBuiltin1) to fire for shadow-protected names.
-stripShadowPrefix :: Text -> Text
-stripShadowPrefix n
-  | Just rest <- T.stripPrefix "_S" n
-  , (digits, withUnderscore) <- T.span isDigit rest
-  , not (T.null digits)
-  , Just stripped <- T.stripPrefix "_" withUnderscore
-  = stripped
-  | otherwise = n
 
 -- | True if a name has a :~ [pure] trait annotation, allowing inlining
 -- of its value even when it's a CFunction call.
@@ -296,6 +336,17 @@ reduceD d env (Name n) =
       Just (Name m) | m == n -> Name n  -- self-reference; don't recurse
       Just (Name m) | d <= 0 -> Name m  -- depth limit: substitute but don't recurse
       Just (Name m) -> reduceD (d - 1) env (Name m)  -- follow name aliases
+      -- A recursive function bound in this program (not a parameter) stays a
+      -- reference: its env value may be its unreduced definition (bindings
+      -- in a cycle are entered before they are reduced), and a copy of that
+      -- used as a value, e.g. stored in a list, would keep calls of if/&&
+      -- unexpanded, which compiled code cannot pass arguments to lazily.
+      Just (Lam _ _) | n `Set.member` envRec env, n `Set.member` envLetBound env -> Name n
+      -- Likewise a record that refers to itself ({even = \n -> ... r.odd ...}):
+      -- inlining it would copy it into its own fields without end.
+      -- (Modules, __mod_*__, are not bindings at run time: they stay inlined.)
+      Just v | recordLike v, n `Set.member` envRec env, n `Set.member` envLetBound env
+             , not ("__mod_" `T.isPrefixOf` n) -> Name n
       Just val@(Lam _ _) -> val
       -- With-wrapped Lam: safe to inline — functions are values, not
       -- side-effectful computations, so duplicating them is harmless.
@@ -352,11 +403,14 @@ reduceD d env (App f x) =
   -- can't fold doesn't cost a second reduction of its argument (which made
   -- nested builtin calls exponential).
   let xr = reduceArg d env x in
+  -- (not when the argument has an effect: len [c.f 1, c.f 2] must still
+  -- make both calls)
+  let pureArg = not (hasEffect env xr) in
   case f of
-    Name n    | Just r <- tryBuiltin1 (stripShadowPrefix n) xr -> r
-    Builtin n | Just r <- tryBuiltin1 n xr -> r
+    Name n    | pureArg, Just r <- tryBuiltin1 (stripShadowPrefix n) xr -> r
+    Builtin n | pureArg, Just r <- tryBuiltin1 n xr -> r
     -- FieldAccess on builtins (e.g. p.len "hello" via import "prelude")
-    FieldAccess _ n | Just r <- tryBuiltin1 n xr -> r
+    FieldAccess _ n | pureArg, Just r <- tryBuiltin1 n xr -> r
     _ -> case collectApp (App f x) of
       (Name n0, args) | n <- resolveAlias env n0, envIsRec n env ->
         let args' = map (reduceArg d env) (init args) ++ [xr]
@@ -378,10 +432,13 @@ reduceD d env (App f x) =
             let hasSplice = containsSplice fn
                 effMaxUnrolls = if hasSplice then maxSpliceUnrolls
                                              else maxRecUnrolls
+                closedCall = foldl App (Name n) args'
                 canUnroll = all isConcrete args' && d >= minRecDepth
                               && unrolls < effMaxUnrolls
                               && (hasSplice || argSz <= maxRecArgSize)
-            in if canUnroll
+            in case (if all isConcrete args' && not hasSplice then evalConstCall env closedCall else Nothing) of
+             Just v -> v
+             Nothing -> if canUnroll
                then let (params, body) = collectLams fn
                         nApply = min (length params) (length args')
                         applyParams = take nApply params
@@ -496,6 +553,20 @@ reduceD d env (Lam p b)
        else let env' = envDelete p env
             in Lam p (reduceD d env' b)
 
+-- A binder that clashes with a free variable of a value in env is renamed
+-- first: otherwise a value substituted into the bindings or body (env maps
+-- x to the outer r) would be captured by the inner binder r, and since
+-- With bindings are recursive, r = f r would refer to itself.
+reduceD d env (With body bindings)
+  | not (Set.null clash) =
+      let used = Set.unions [ envFVCache env, Map.keysSet (envMap env)
+                            , exprAllVars (With body bindings) ]
+          renames = snd (foldl (\(u, acc) n -> let f = freshName n u in (Set.insert f u, (n, f) : acc))
+                               (used, []) (Set.toList clash))
+          ren x = foldl (\acc (old, new) -> substExpr old (Name new) acc) x renames
+          newName n = maybe n id (lookup n renames)
+      in reduceD d env (With (ren body) [ b { bindName = newName (bindName b), bindBody = ren (bindBody b) } | b <- bindings ])
+  where clash = Set.filter (`Set.member` envFVCache env) (Set.fromList (map bindName bindings))
 reduceD d env (With body bindings) =
   let letNames = Set.fromList [bindName b | b <- bindings]
       envWithLet = env { envLetBound = Set.union letNames (envLetBound env) }
@@ -504,15 +575,33 @@ reduceD d env (With body bindings) =
       bs' = map (reduceBind d env') bindings
       keepBinding b = isResidual (bindBody b) || envIsImpure (bindName b) env'
       residualBs = filter keepBinding bs'
-      result = if null residualBs then body' else With body' residualBs
+      result = if null residualBs then body' else pruneDeadWith (With body' residualBs)
       in result
 
+-- `Just {a = 1}` is Just applied to a record, not a Just with a field a:
+-- when the tag is a constructor whose fields share no name with the braces,
+-- the braces are its argument. (Point {x = 1; y = 2} still names Point's
+-- fields; so does {_0 = ...}.)
+reduceD d env (Record tag bindings)
+  | Just (params@(_:_)) <- ctorFields env tag
+  , not (null bindings)
+  , all (\b -> null (bindParams b) && bindDomain b `elem` [Value, Lazy]) bindings
+  , not (any (\b -> bindName b `elem` params || positional (bindName b)) bindings)
+  = reduceD d env (App (Name tag) (Record "" bindings))
+  where positional t = case T.uncons t of
+          Just ('_', rest) -> not (T.null rest) && T.all isDigit rest
+          _ -> False
 reduceD d env (Record tag bindings) =
   Record tag (map (reduceBind d env) bindings)
 
 reduceD d env (FieldAccess e field) =
   let e' = forceThunk d env (reduceD d env e)
-      result = reduceFieldAccess e' field
+      -- selecting one field of a record literal drops the others: not when
+      -- one of them has an effect ({a = c.f 1; b = 2}.b still calls c.f)
+      othersEffect = case e' of
+        Record _ bs -> any (\b -> bindName b /= field && hasEffect env (bindBody b)) bs
+        _ -> False
+      result = if othersEffect then FieldAccess e' field else reduceFieldAccess e' field
   in case result of
        With _ _ -> reduceD d env result
        _        -> result
@@ -643,7 +732,10 @@ evalBindings d env bindings =
       newOnlyNames = Set.difference bindNames outerNames
       depsOf b =
         let name = bindName b
-            refs = exprFreeVars (wrapLambda (bindParams b) (bindBody b))
+            -- (operators used infix count: x = f 1 with f using && must
+            -- come after &&'s definition)
+            refs = let e = wrapLambda (bindParams b) (bindBody b)
+                   in Set.union (exprFreeVars e) (exprOpNames e)
             -- Self-references: always include (for self-recursion)
             selfRef = if name `Set.member` refs then Set.singleton name else Set.empty
             -- Cross-references: only to names NOT in parent scope or builtins
@@ -707,7 +799,7 @@ evalSCC d env (AcyclicSCC b) =
       -- if the reduced value is a C FFI call.
       env1 = if isPureTrait name env
              then env
-             else if isWorldTainted env body || isCFunctionCall val
+             else if isWorldTainted env body || isCFunctionCall val || mayCallEffect env val
                   then envMarkImpure name env else env
       -- Emit warnings for Error nodes in reduced value
       env2 = case val of
@@ -789,9 +881,8 @@ reduceApp d env (Lam p body) arg
 -- expression into every use site at each level.
 reduceApp d env (Lam p body) arg
   | usedTwice p body
-  , ar <- reduceD (d - 1) env arg
-  , isSharedComputation ar
-  , not (isWorldTainted env ar) =
+  , ar <- pruneDeadWith (reduceD (d - 1) env arg)
+  , isSharedComputation ar =
     let used = Set.unions [ exprFreeVars ar, exprAllVars body, Map.keysSet (envMap env)
                           , envFVCache env ]
         fresh = freshName p used
@@ -834,6 +925,18 @@ reduceApp d env (Lam p body) arg
       _ -> False
     occurrences v (Name n) | n == v = [()]
     occurrences v e = concatMap (occurrences v) (exprChildren e)
+-- A parameter the body never uses: the argument is still evaluated (calls
+-- are strict) when it has an effect, before the body.
+reduceApp d env (Lam p body) arg
+  | not (isQuotedParam p)
+  , not (lamParamName p `Set.member` exprFreeVars body)
+  , hasEffect env arg            -- checked before reducing: arguments left
+  , ar <- reduceD (d - 1) env arg  -- unreduced must stay so (call-by-name)
+  , hasEffect env ar =
+    let used = Set.unions [ exprFreeVars ar, exprAllVars body, Map.keysSet (envMap env), envFVCache env ]
+        fresh = freshName "_arg" used
+    in With (reduceD (d - 1) env body)
+            [Binding { bindName = fresh, bindParams = [], bindBody = ar, bindDomain = Value, bindPos = Nothing }]
 reduceApp d env (Lam p body) arg = reduceAppLam d env p body arg
 
 -- Sized type constructors: Int' N val, UInt' N val, Float' N val
@@ -893,8 +996,9 @@ reduceApp d env (App (App (Name "setField") rec) (StringLit name)) val =
       in Record tag bs'
     r -> App (App (App (Name "setField") r) (StringLit name)) val
 -- Builtin: join delim list
-reduceApp _ _ (App (Name "join") (StringLit delim)) lst
-  | Just strs <- consToStrings lst = StringLit (T.intercalate delim strs)
+reduceApp _ _ (App (Name jn) (StringLit delim)) lst
+  | jn == "join" || jn == "_joinStr"
+  , Just strs <- consToStrings lst = StringLit (T.intercalate delim strs)
   where
     consToStrings (Record "Nil" _) = Just []
     consToStrings (Record "Cons" [hd, tl])
@@ -951,28 +1055,6 @@ tryBuiltin1 n x
   | Just p <- lookupPrim n, primArity p == 1 = foldPrim n [x]
   | otherwise = Nothing
 
--- | Recognise `if` after the prelude's `truthy` is inlined:
---   (truthy c) -> 0 = else; _ = then
--- with truthy's cases [False, Nil, Nothing -> 0; v -> _truthy v], possibly
--- inside a block binding the condition.  Returns (condition, then, else);
--- backends compile it as one truthiness test (mi_truthy / Prim.truthy).
-isIfCase :: Expr -> [Alt] -> Maybe (Expr, Expr, Expr)
-isIfCase scrut [Alt (PLit (IntLit 0)) Nothing elseBr, Alt PWild Nothing thenBr] = case scrut of
-  Case c alts | truthyAlts alts -> Just (c, thenBr, elseBr)
-  With (Case c alts) bs | truthyAlts alts -> Just (With c bs, thenBr, elseBr)
-  _ -> Nothing
-  where
-    truthyAlts [ Alt (PRec "False" []) Nothing (IntLit 0)
-               , Alt (PRec "Nil" []) Nothing (IntLit 0)
-               , Alt (PRec "Nothing" []) Nothing (IntLit 0)
-               , Alt p Nothing (App t arg) ] = isTruthyFn t && boundBy p arg
-    truthyAlts _ = False
-    isTruthyFn (Builtin "_truthy") = True
-    isTruthyFn (Name n) = stripShadowPrefix n == "_truthy"
-    isTruthyFn _ = False
-    boundBy (PVar v) (Name a) = v == a
-    boundBy _ _ = False
-isIfCase _ _ = Nothing
 
 -- | Constant-fold a saturated builtin call whose arguments are known values,
 -- using Core.Prim (the interpreter's definitions, which match the C
@@ -1099,6 +1181,27 @@ reduceFieldAccess (Namespace bs) field =
          then v
          else With v depBs
     []    -> FieldAccess (Namespace bs) field
+-- A field of a record updated at run time (r <- {f = v} becomes
+-- setField r "f" v): f itself is v, another field is read from r. Field
+-- positions (_0, _1, ...) may shift, so those are left alone; and v is used
+-- in place of the whole update only when r is a plain name or a field of
+-- one, so no effect of computing r is dropped.
+reduceFieldAccess (App (App (App sf r) (StringLit f)) v) field
+  | isSetField sf, not (positional field) =
+      if field == f
+        then (if atomic r then v else FieldAccess (App (App (App sf r) (StringLit f)) v) field)
+        else reduceFieldAccess r field
+  where
+    isSetField (Name "setField") = True
+    isSetField (Builtin "setField") = True
+    isSetField _ = False
+    positional t = case T.uncons t of
+      Just ('_', rest) -> not (T.null rest) && T.all isDigit rest
+      _ -> False
+    atomic (Name _) = True
+    atomic (FieldAccess x _) = atomic x
+    atomic (App (App (App sf' x) (StringLit _)) y) = isSetField sf' && atomic x && atomic y
+    atomic x = isConcrete x
 reduceFieldAccess e field = FieldAccess e field
 
 -- | Compute transitive closure of namespace binding dependencies.
@@ -1273,13 +1376,14 @@ ffiApply descriptors (Namespace bindings) =
       let structDescs = concatMap extractStructDesc items
           outDescs = concatMap extractOutDesc items
           opaqueDescs = concatMap extractOpaqueDesc items
+          retDescs = concatMap extractRetDesc items
           ctorBindings = concatMap ffiCtorBindings structDescs
           -- Extract header from existing CFunction bindings for accessor generation
           hdr = case [h | Binding { bindBody = CFunction h _ _ _ _ } <- bindings] of
                   (h:_) -> h
                   []    -> ""
           opaqueBindings = concatMap (ffiOpaqueBindings hdr) opaqueDescs
-          patchedBindings = map (patchCFunBinding structDescs . patchOutParams outDescs) bindings
+          patchedBindings = map (patchRet retDescs . patchCFunBinding structDescs . patchOutParams outDescs) bindings
       in Namespace (patchedBindings ++ ctorBindings ++ opaqueBindings)
     Nothing -> Namespace bindings  -- couldn't parse descriptors, return as-is
 ffiApply _ ns = ns
@@ -1382,7 +1486,7 @@ stripPtrQualifiers t =
 -- Expected: {_ffi = "out"; func = "name"; params = [{index = 1; ctype = "int32"}; ...]}
 extractOutDesc :: Expr -> [(Text, [(Int, CType)])]
 extractOutDesc (Record _ bs) = case fieldLookup "_ffi" bs of
-  Just (StringLit "out") -> case fieldLookup "func" bs of
+  Just (StringLit kind) | kind `elem` ["out", "bytes"] -> case fieldLookup "func" bs of
     Just (StringLit funcName) -> case fieldLookup "params" bs >>= consToList of
       Just paramExprs ->
         let params = concatMap extractOutParam paramExprs
@@ -1418,6 +1522,34 @@ patchOutExpr patches (CFunction hdr fn ret params isStd) =
                                    Nothing -> p) [0..] params
   in CFunction hdr fn ret params' isStd
 patchOutExpr _ e = e
+
+-- | Return-value descriptors: bytes with a length out-parameter
+-- ({_ffi = "bytes"; func; len = i; free = "fn"}) and non-null strings
+-- ({_ffi = "nonnull"; func}).
+extractRetDesc :: Expr -> [(Text, Either (Int, Text) ())]
+extractRetDesc (Record _ bs) = case (fieldLookup "_ffi" bs, fieldLookup "func" bs) of
+  (Just (StringLit "bytes"), Just (StringLit fn))
+    | Just (IntLit i) <- fieldLookup "len" bs ->
+        let fr = case fieldLookup "free" bs of
+              Just (StringLit f) -> f
+              _ -> ""
+        in [(fn, Left (fromIntegral i, fr))]
+  (Just (StringLit "nonnull"), Just (StringLit fn)) -> [(fn, Right ())]
+  _ -> []
+extractRetDesc _ = []
+
+patchRet :: [(Text, Either (Int, Text) ())] -> Binding -> Binding
+patchRet descs b = case (lookup (bindName b) descs, bindBody b) of
+  (Just (Left (i, fr)), CFunction hdr fn _ params isStd)
+    | i >= 0, i < length params ->
+        let lenTy = case params !! i of
+              CPtr t -> stripPtrQualifiers t
+              _ -> "size_t"
+            params' = [ if k == i then CLenOut lenTy else p | (k, p) <- zip [0 ..] params ]
+        in b { bindBody = CFunction hdr fn (CBytes i fr) params' isStd }
+  (Just (Right ()), CFunction hdr fn CString params isStd) ->
+        b { bindBody = CFunction hdr fn CStrNonNull params isStd }
+  _ -> b
 
 -- | Extract opaque type descriptors.
 -- Expected: {_ffi = "opaque"; name = "Name"; accessors = [{field = "x"; ctype = "int32"}; ...]; include = "<header.h>" (optional)}
@@ -1733,6 +1865,15 @@ substPat old new = go
 substExpr :: Text -> Expr -> Expr -> Expr
 substExpr var replacement = go
   where
+    -- Free variables of the replacement: a binder inside the target with
+    -- one of these names would capture it, so such binders are renamed
+    -- first (only where var actually occurs under them).
+    repFVs = exprFreeVars replacement
+    captures n = n `Set.member` repFVs
+    -- A name not used in e, the replacement or var
+    freshFor n e = freshName n (Set.insert var (Set.union repFVs (exprAllVars e)))
+    occursIn e = var `Set.member` exprFreeVars e
+
     go (Name n) | n == var  = replacement
                 | otherwise = Name n
     go (IntLit n)    = IntLit n
@@ -1743,21 +1884,32 @@ substExpr var replacement = go
     go (BinOp op l r) = BinOp op (go l) (go r)
     go (App f x)     = App (go f) (go x)
     go (Lam p b)
-      | p == var || lamParamName p == var = Lam p b  -- shadowed
+      | p == var || pn == var = Lam p b  -- shadowed
+      | captures pn && occursIn b =
+          let f = freshFor pn b
+              p' = if isQuotedParam p then "#" <> f else f
+          in Lam p' (go (substExpr pn (Name f) b))
       | otherwise = Lam p (go b)
+      where pn = lamParamName p
     go (Record t bs)   = Record t (map goBind bs)
     go (FieldAccess e f) = FieldAccess (go e) f
     go (Namespace bs)  = Namespace (map goBind bs)
     go (Case s alts)   = Case (go s) (map goAlt alts)
     go (Thunk e)       = Thunk (go e)
     go (ListLit es)    = ListLit (map go es)
-    go (With e bs)
+    go w@(With e bs)
       -- var is shadowed by a With binding — don't substitute in body.
       -- Binding values may still reference the outer var (e.g. non-recursive
       -- bindings), so substitute there.
       | var `Set.member` letNames = With e (map goBind bs)
+      | not (Set.null clash) && occursIn w =
+          let renames = [ (n, freshFor n w) | n <- Set.toList clash ]
+              ren x = foldl (\acc (old, new) -> substExpr old (Name new) acc) x renames
+              newName n = maybe n id (lookup n renames)
+          in go (With (ren e) [ b { bindName = newName (bindName b), bindBody = ren (bindBody b) } | b <- bs ])
       | otherwise                = With (go e) (map goBind bs)
       where letNames = Set.fromList (map bindName bs)
+            clash = Set.filter captures letNames
     go e@(Import _)    = e
     go (Quote e)       = Quote (go e)
     go (Splice e)      = Splice (go e)
@@ -1765,11 +1917,20 @@ substExpr var replacement = go
     go e@(Builtin _)    = e
     go e@(Error _)     = e
 
-    goBind b = b { bindBody = go (bindBody b) }
+    goBind b
+      | var `elem` bindParams b = b  -- shadowed by the binding's own parameters
+      | otherwise = b { bindBody = go (bindBody b) }
 
-    goAlt (Alt p g body)
-      | var `Set.member` patVars p = Alt p g body  -- shadowed by pattern
+    goAlt alt@(Alt p g body)
+      | var `Set.member` pvs = alt  -- shadowed by pattern
+      | not (Set.null clash) && (occursIn body || maybe False occursIn g) =
+          let renames = [ (n, freshName n (Set.unions [Set.singleton var, repFVs, exprAllVars body, maybe Set.empty exprAllVars g, pvs])) | n <- Set.toList clash ]
+              ren x = foldl (\acc (old, new) -> substExpr old (Name new) acc) x renames
+              p' = foldl (\acc (old, new) -> substPat old new acc) p renames
+          in goAlt (Alt p' (fmap ren g) (ren body))
       | otherwise = Alt p (fmap go g) (go body)
+      where pvs = patVars p
+            clash = Set.filter captures pvs
 
 -- | Generate a fresh name not in the given set
 freshName :: Text -> Set.Set Text -> Text
@@ -3012,7 +3173,31 @@ reduceArg _ env (Name n0)
   where isFunction (Lam _ _) = True
         isFunction (With (Lam _ _) _) = True
         isFunction _ = False
-reduceArg d env e = reduceD d env e
+reduceArg d env e = pruneDeadWith (reduceD d env e)
+
+-- | Drop With bindings the body does not use, when every binding is a
+-- function or a constant (no effects to keep). A module function's value
+-- carries its helpers this way; once applied to known arguments the result
+-- may no longer need them, and the wrapper would hide that it is a known
+-- value.
+pruneDeadWith :: Expr -> Expr
+pruneDeadWith w@(With body bs)
+  | all (inert . bindBody) bs
+  , not (mentionsCode body)
+  , Set.null (Set.intersection (exprFreeVars body) (Set.fromList (map bindName bs)))
+  = pruneDeadWith body
+  | otherwise = w
+  where -- quoted code names variables inside data (Var records), where
+        -- exprFreeVars does not see them
+        mentionsCode e = case e of
+          Quote _ -> True
+          Splice _ -> True
+          Record "Var" _ -> True
+          _ -> any mentionsCode (exprChildren e)
+        inert (Lam _ _) = True
+        inert (With (Lam _ _) _) = True
+        inert x = isConcrete x
+pruneDeadWith e = e
 
 -- | Follow a chain of name aliases (a parameter bound to another name).
 resolveAlias :: Env -> Text -> Text
@@ -3039,3 +3224,156 @@ isNamedFn :: Env -> Expr -> Bool
 isNamedFn env (Name n) = n `Set.member` envLetBound env
 isNamedFn _ (FieldAccess (Name _) _) = True
 isNamedFn _ _ = False
+
+-- ── Compile-time evaluation with the interpreter ──────────────────
+
+-- | A call whose arguments are all known, evaluated by the interpreter
+-- (Core.Eval) instead of by symbolic unrolling, which is far slower for
+-- loops over constant data (parsing a constant string, building a table).
+-- The call is closed over the definitions it uses from env; anything that
+-- depends on the world, C functions or unknown values is left to the
+-- reducer. The result is used only when it is plain data (numbers,
+-- strings, records, lists) of reasonable size.
+evalConstCall :: Env -> Expr -> Maybe Expr
+evalConstCall env call = do
+  let key = case collectApp call of
+        (Name n, _) -> n
+        _ -> ""
+  deps <- closedDeps env call
+  v <- evalBudgeted key (if null deps then call else With call deps)
+  e <- valueToExpr v
+  if sizeExceeds maxEvalResultSize e then Nothing else Just e
+
+-- | Largest literal (in nodes) a compile-time evaluation may produce; a
+-- bigger value stays a computation instead of becoming a constant in the C
+-- output.
+maxEvalResultSize :: Int
+maxEvalResultSize = 20000
+
+-- | Operators used infix that are defined as functions (&&, |>, ...);
+-- exprFreeVars does not include them.
+exprOpNames :: Expr -> Set.Set Text
+exprOpNames ex = case ex of
+  BinOp op l r | op `notElem` binopNames -> Set.insert op (Set.union (exprOpNames l) (exprOpNames r))
+  _ -> Set.unions (map exprOpNames (exprChildren ex))
+
+-- | The env definitions an expression needs, ordered so that each comes
+-- after the ones it uses; Nothing when one is unknown or unsuitable.
+closedDeps :: Env -> Expr -> Maybe [Binding]
+closedDeps env e0
+  | not (evaluable e0) = Nothing
+  | otherwise = go (namesIn e0) Set.empty []
+  where
+    -- free variables, and operators defined as functions (&&, |>, ...)
+    namesIn ex = Set.toList (exprFreeVars ex) ++ Set.toList (exprOpNames ex)
+    go [] _ acc = Just acc
+    go (v : rest) seen acc
+      | v `Set.member` seen = go rest seen acc
+      | Set.size seen > 4000 = Nothing
+      | v == "world" || envIsImpure v env = Nothing
+      | otherwise = case envLookup v env of
+          Nothing
+            | Just _ <- lookupPrim (stripShadowPrefix v) -> go rest (Set.insert v seen) acc
+            | isConstructor v -> go rest (Set.insert v seen) acc
+            | otherwise -> Nothing
+          Just (Name m) | m == v -> Nothing           -- a runtime variable
+          Just (Builtin b)
+            | Just _ <- lookupPrim b -> go rest (Set.insert v seen) (mkBind v (Builtin b) : acc)
+            | otherwise -> Nothing
+          Just val
+            | not (evaluable val) -> Nothing
+            | otherwise -> go (namesIn val ++ rest) (Set.insert v seen)
+                              (acc ++ [mkBind v val])
+    isConstructor n = case T.uncons n of
+      Just (c, _) -> isUpper c
+      Nothing -> False
+    -- What the interpreter runs the same way the compiled program would:
+    -- no C calls, imports, quoting (a quoted expression is data at compile
+    -- time) or splices of anything but a quoted parameter.
+    evaluable ex = case ex of
+      CFunction {} -> False
+      Import _ -> False
+      Quote _ -> False
+      Splice (Name _) -> True
+      Splice _ -> False
+      Thunk _ -> False
+      _ -> all evaluable (exprChildren ex)
+
+-- | Allocation budget (bytes) for one evaluation, and for the whole
+-- compilation; once the total is spent the reducer folds on its own.
+evalCallBudget, evalTotalBudget :: Int64
+evalCallBudget = 400 * 1024 * 1024
+evalTotalBudget = 8 * 1024 * 1024 * 1024
+
+-- MILANG_NO_CONST_EVAL=1 turns compile-time evaluation off (the reducer
+-- then folds on its own), for debugging and comparing results.
+{-# NOINLINE evalBudgetLeft #-}
+evalBudgetLeft :: IORef Int64
+evalBudgetLeft = unsafePerformIO $ do
+  off <- lookupEnv "MILANG_NO_CONST_EVAL"
+  newIORef (if maybe False (`notElem` ["", "0"]) off then 0 else evalTotalBudget)
+
+-- | Functions whose evaluation ran out of budget: the reducer's own
+-- unrolling of such a call reaches the same function with nearly the same
+-- arguments, and trying again each step would only spend the budget.
+{-# NOINLINE evalTooBig #-}
+evalTooBig :: IORef (Set.Set Text)
+evalTooBig = unsafePerformIO (newIORef Set.empty)
+
+-- | Results of earlier evaluations, by the closed expression: the reducer
+-- may reduce the same call more than once.
+{-# NOINLINE evalMemo #-}
+evalMemo :: IORef (Map.Map String (Maybe Value))
+evalMemo = unsafePerformIO (newIORef Map.empty)
+
+{-# NOINLINE evalBudgeted #-}
+evalBudgeted :: Text -> Expr -> Maybe Value
+evalBudgeted key e
+  -- (printing a large expression can cost far more than evaluating it:
+  -- reduced expressions share subtrees, which show expands)
+  | sizeExceeds 2000 e = unsafePerformIO (evalFresh key e)
+  | otherwise = unsafePerformIO $ do
+  let k = show e
+  memo <- readIORef evalMemo
+  case Map.lookup k memo of
+    Just r -> pure r
+    Nothing -> do
+      r <- evalFresh key e
+      atomicModifyIORef' evalMemo (\m -> (Map.insert k r m, ()))
+      pure r
+
+evalFresh :: Text -> Expr -> IO (Maybe Value)
+evalFresh key e = do
+  left <- readIORef evalBudgetLeft
+  tooBig <- readIORef evalTooBig
+  if left <= 0 || key `Set.member` tooBig then pure Nothing else do
+    let budget = min left evalCallBudget
+    (r, used, exhausted) <- evalClosed budget e
+    atomicModifyIORef' evalBudgetLeft (\x -> (x - used, ()))
+    dbg <- lookupEnv "MILANG_DEBUG_CONST_EVAL"
+    case dbg of
+      Just v | v `notElem` ["", "0"] ->
+        hPutStrLn stderr ("const eval " ++ T.unpack key ++ ": " ++ maybe "failed" (const "ok") r
+                          ++ ", " ++ show (used `div` 1024) ++ " KiB of " ++ show (budget `div` 1024))
+      _ -> pure ()
+    case r of
+      Nothing | exhausted, key /= "" ->
+        atomicModifyIORef' evalTooBig (\x -> (Set.insert key x, ()))
+      _ -> pure ()
+    pure r
+
+recordLike :: Expr -> Bool
+recordLike (Record _ _) = True
+recordLike (Namespace _) = True
+recordLike _ = False
+
+-- | The fields of a constructor in scope (Just -> ["val"]), if tag names one.
+ctorFields :: Env -> Text -> Maybe [Text]
+ctorFields env tag
+  | Just (c, _) <- T.uncons tag, isUpper c
+  , Just v <- envLookup tag env
+  , (_, Record tag' fs) <- collectLams (unwrapWith v)
+  , tag' == tag = Just (map bindName fs)
+  | otherwise = Nothing
+  where unwrapWith (With e _) = unwrapWith e
+        unwrapWith e = e

@@ -1,0 +1,8 @@
+4
+[Just {val = 97}, Just {val = 0}, Just {val = 98}, Just {val = 255}]
+0
+12
+[Just {val = 97}, Just {val = 0}, Just {val = 98}, Just {val = 255}, Just {val = 97}, Just {val = 0}, Just {val = 98}, Just {val = 255}, Just {val = 97}, Just {val = 0}, Just {val = 98}, Just {val = 255}]
+one
+[]
+Result {value = 0123, out2 = 40}

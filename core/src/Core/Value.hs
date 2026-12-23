@@ -33,6 +33,9 @@ data Value
   | VStr !BS.ByteString               -- ^ bytes (UTF-8 for text)
   | VRec !Text ![(Text, Value)]       -- ^ tag ("" for anonymous); fields may be thunks
   | VFun !Text (Value -> IO Value)    -- ^ a function (label for debugging)
+  | VQFun !Text (Value -> IO Value)   -- ^ a function whose parameter is
+                                      --   quoted (#x): it receives its
+                                      --   argument unevaluated, as a thunk
   | VBuiltin !Text (Value -> IO Value) -- ^ a builtin (or one partially applied)
   | VCFun !(Ptr ()) (Value -> IO Value) -- ^ a C runtime function (FFI): its
                                       --   handle, and how to call it

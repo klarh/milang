@@ -1,0 +1,20 @@
+-- Calls with known arguments are evaluated at compile time by the
+-- interpreter: deep recursion over constant data, if/&& branches that must
+-- stay unevaluated, an error in a branch that is not taken, and a call too
+-- big for the budget (left to run at run time) all give the same results.
+fib n = if (n < 2) n (fib (n - 1) + fib (n - 2))
+countDown n acc = if (n == 0) acc (countDown (n - 1) (push acc n))
+digits s i acc = if (i >= len s) acc (digits s (i + 1) (acc * 10 + default 0 (toInt (slice s i (i + 1)))))
+safeDiv a b = if (b == 0) (error "division by zero") (a / b)
+loopy n = if (n > 0 && loopy (n - 1) >= 0) (n % 7) 0
+sumTo n acc = if (n == 0) acc (sumTo (n - 1) (acc + n))
+
+main world =
+  world.io.println (fib 20)
+  world.io.println (len (countDown 2000 []))
+  world.io.println (digits "9081726354" 0 0)
+  world.io.println (safeDiv 10 4)
+  world.io.println (loopy 20)
+  world.io.println (sumTo 1000000 0)
+  world.io.println (safeDiv (len world.argv) 1)
+  0

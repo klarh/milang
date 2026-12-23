@@ -62,6 +62,7 @@ Key techniques:
 
 - **Strongly Connected Component (SCC) analysis** — bindings are sorted by dependency so each group can be reduced in order.
 - **Depth-limited recursion** — recursive functions are unrolled a fixed number of times. If the result converges (reaches a base case), it becomes a compile-time constant. Otherwise, the function is left as runtime code.
+- **Constant calls run by the interpreter** — a recursive call whose arguments are all known is first run by the interpreter, within an allocation budget, and replaced by its result when that is plain data.
 - **Environment threading** — the evaluator carries a map of known bindings. When a binding's value is fully determined, it's substituted into all uses.
 
 The partial evaluator **is** the optimizer. There is no separate optimization pass. Any abstraction that is fully known at compile time — constants, configuration, helper functions applied to literals, record construction — is resolved to a value before code generation.
@@ -74,7 +75,7 @@ The code generator takes the reduced AST and emits a single, self-contained C fi
 - **Arena allocation** — init-time values (prelude, AST) are allocated from 1 MB arena blocks. Eval-time environments use a malloc-based pool with automatic garbage collection.
 - **Garbage collection** — a mark-sweep GC runs periodically during evaluation, reclaiming unreachable environment entries and calling finalizers on managed FFI pointers. This keeps memory bounded for long-running programs.
 - **Tagged unions** — every runtime value is a `MiVal` with a `tag` (`MI_INT`, `MI_FLOAT`, `MI_STRING`, `MI_CLOSURE`, `MI_RECORD`, etc.) and a payload.
-- **Tail-call optimization** — `tail` calls are compiled to `goto` jumps, so recursive functions run in constant stack space.
+- **Tail-call optimization** — `tail` calls are compiled to `goto` jumps, so recursive functions run in constant stack space. Tail calls through function values return a pending call to their caller, which makes it in a loop (a trampoline).
 - **Closures** — functions that capture variables are represented as a code pointer plus an environment chain of bindings.
 
 The generated C compiles with `gcc` (or `clang`) and links against the standard C library:

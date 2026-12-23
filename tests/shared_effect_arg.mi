@@ -1,0 +1,11 @@
+-- An argument with an effect, passed to a parameter used more than once,
+-- runs once (calls are strict), however far the call is inlined.
+pair x = [x, x]
+twice x = x + x
+ok val = if (val) ("PASS") ("FAIL: " + toString val)
+
+main world =
+  world.io.println (pair (world.io.println "printed once"))
+  world.io.println (twice (world.io.println "printed once again" + 1))
+  world.io.println (ok (world.io.println "printed once more" == 0))
+  0

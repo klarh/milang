@@ -1,0 +1,25 @@
+-- C functions returning bytes with a length (embedded NULs kept), freeing
+-- them afterwards, and non-null strings.
+ann ffi ns = values =>
+  ffi.bytes "fb_blob" 1
+  ffi.bytes "fb_repeat" 3 |> ffi.free "free"
+  ffi.nonnull "fb_name"
+  ffi.bytes "fb_with_extra" 1 |> ffi.param 2 "int32"
+
+lib = import' "lib/ffi_bytes.h" ({src = "lib/ffi_bytes.c"; annotate = ann})
+
+codes s = map (\i -> byteAt s i) (range 0 (len s))
+
+main world =
+  p = world.io.println
+  b = lib.fb_blob 0
+  p (len b)
+  p (codes b)
+  p (len (lib.fb_blob 1))
+  r = lib.fb_repeat b (len b) 3
+  p (len r)
+  p (codes r)
+  p (lib.fb_name 1)
+  p ("[" + lib.fb_name 2 + "]")
+  p (lib.fb_with_extra 4)
+  0

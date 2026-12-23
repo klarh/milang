@@ -1,0 +1,26 @@
+res = import "std/result"
+
+parseNum s = res.fromMaybe ("not a number: " + s) (toInt s)
+positive n = if (n > 0) (Ok n) (Err ("not positive: " + toString n))
+show r = r -> Ok = "Ok " + toString r.value; Err = "Err " + r.msg
+
+main world =
+  p = world.io.println
+  p (show (res.andThen positive (parseNum "12")))
+  p (show (res.andThen positive (parseNum "-3")))
+  p (show (res.andThen positive (parseNum "x")))
+  p (show (res.map (\n -> n * 2) (Ok 21)))
+  p (show (res.map (\n -> n * 2) (Err "bad")))
+  p (show (res.mapErr (\m -> "wrapped: " + m) (Err "bad")))
+  p (res.withDefault 0 (parseNum "7"))
+  p (res.withDefault 0 (parseNum "seven"))
+  p (show (res.orElse (\m -> Ok 1) (Err "bad")))
+  p (show (res.collect (map parseNum ["1", "2", "3"])))
+  p (show (res.collect (map parseNum ["1", "two", "three"])))
+  p (show (res.collect []))
+  p (res.partition (map parseNum ["1", "two", "3"]))
+  p [res.isOk (Ok 1), res.isErr (Ok 1), res.isOk (Err "e")]
+  p [res.toMaybe (Ok 5), res.toMaybe (Err "e")]
+  -- with a runtime input too
+  p (show (res.collect (map parseNum ["4", toString (len world.argv)])))
+  0

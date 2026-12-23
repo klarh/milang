@@ -91,7 +91,13 @@ cffiLeaf st cname retTy allParamTys inputParams outputParams = do
                "  memset(_out_" ++ show i ++ ", 0, sizeof(" ++ tn ++ "));\n"
           COut ct ->
             "  " ++ cOutDeclType ct ++ " _out_" ++ show i ++ " = 0;\n"
+          CLenOut tn ->
+            "  " ++ T.unpack tn ++ " _out_" ++ show i ++ " = 0;\n"
           _ -> "") outputParams
+      -- outputs in the result record (a length goes with the returned bytes)
+      recordOuts = [o | o@(_, t) <- outputParams, not (isLenOut t)]
+      isLenOut (CLenOut _) = True
+      isLenOut _ = False
 
   -- Generate trampolines for callback parameters
   cbTrampolines <- mapM (\(cbIdx, cbRet', cbPs') -> do
@@ -100,9 +106,12 @@ cffiLeaf st cname retTy allParamTys inputParams outputParams = do
         closureGlobal = "static MiVal *" ++ trampolineName ++ "_closure = NULL;\n"
         trampolineCode = genTrampoline trampolineName cbRet' cbPs'
         -- Code to set the closure global before the call
-        setupCode = "  " ++ trampolineName ++ "_closure = mi_alloc(sizeof(MiVal));\n" ++
-                    "  *" ++ trampolineName ++ "_closure = " ++ inputArgExpr inputIdx ++ ";\n" ++
-                    "  mi_gc_pin(" ++ trampolineName ++ "_closure);\n"
+        -- (one malloc'd slot, pinned once: it must not live in the arena,
+        -- which a collection frees)
+        setupCode = "  if (!" ++ trampolineName ++ "_closure) { " ++
+                      trampolineName ++ "_closure = mi_safe_malloc(sizeof(MiVal)); " ++
+                      "mi_gc_pin(" ++ trampolineName ++ "_closure); }\n" ++
+                    "  *" ++ trampolineName ++ "_closure = " ++ inputArgExpr inputIdx ++ ";\n"
     pure (cbIdx, inputIdx, trampolineName, closureGlobal ++ trampolineCode, setupCode)
     ) cbParams
 
@@ -123,6 +132,13 @@ cffiLeaf st cname retTy allParamTys inputParams outputParams = do
         ) (zip [0..] allParamTys)
       callExpr = cname ++ "(" ++ cArgList ++ ")"
       returnExpr
+        | CBytes li fr <- retTy =
+            -- copy the bytes (exactly the length C reported), then free them
+            "({ const void *_ret = " ++ callExpr ++ ";\n" ++
+            "  MiVal _bytes = _ret ? mi_stringn((const char *)_ret, (int)_out_" ++ show li ++ ") : mi_stringn(\"\", 0);\n" ++
+            (if T.null fr then "" else "  if (_ret) " ++ T.unpack fr ++ "((void *)_ret);\n") ++
+            (if null recordOuts then "  _bytes; })"
+             else "  " ++ buildOutRecordWithValue "_bytes" recordOuts ++ " })")
         | not hasOuts = cRetToMi retTy callExpr
         | retTy == CVoid =
             "(" ++ callExpr ++ ",\n" ++ buildOutRecord outputParams ++ ")"
@@ -232,9 +248,13 @@ buildOutRecord outs =
      " _r.as.rec.nfields = " ++ show n ++ "; _r;\n  })"
 
 buildOutRecordWithRet :: CType -> [(Int, CType)] -> String
-buildOutRecordWithRet retTy outs =
+buildOutRecordWithRet retTy outs = buildOutRecordWithValue (cRetToMi retTy "_ret") outs
+
+-- | {value = v; out1 = ...; ...} for a result value given as a C expression
+buildOutRecordWithValue :: String -> [(Int, CType)] -> String
+buildOutRecordWithValue retVal outs =
   let n = 1 + length outs
-      retField = "    _fields[0] = " ++ cRetToMi retTy "_ret" ++ ";\n"
+      retField = "    _fields[0] = " ++ retVal ++ ";\n"
       outFields = concatMap (\(idx, (i, t)) ->
         let val = outToMi t ("_out_" ++ show (i :: Int))
         in "    _fields[" ++ show ((idx :: Int) + 1) ++ "] = " ++ val ++ ";\n")
@@ -265,6 +285,9 @@ cRetTypeName (COut ct) = cOutDeclType ct
 cRetTypeName (CStruct name _) = T.unpack name
 cRetTypeName (CStructPtr name _) = T.unpack name ++ " *"
 cRetTypeName (CCallback _ _) = "void*"  -- function pointers as opaque
+cRetTypeName (CBytes _ _) = "const void *"
+cRetTypeName (CLenOut t) = T.unpack t
+cRetTypeName CStrNonNull = "char *"
 
 cffiCurried :: CGState -> String -> CType -> [CType]
             -> [(Int, CType)] -> [(Int, CType)] -> IO String
@@ -317,6 +340,9 @@ cRetToMi CULong expr     = "mi_sized_int((int64_t)(" ++ expr ++ "), 64, 0)"
 cRetToMi CFloat expr     = "mi_float((double)(" ++ expr ++ "))"
 cRetToMi CFloat32 expr   = "mi_float32((float)(" ++ expr ++ "))"
 cRetToMi CString expr    = "mi_nullable_str(" ++ expr ++ ")"
+cRetToMi CStrNonNull expr = "({ const char *_sn = " ++ expr ++ "; _sn ? mi_string(_sn) : mi_stringn(\"\", 0); })"
+cRetToMi (CBytes _ _) _  = "mi_stringn(\"\", 0)"  -- (handled where the length is known)
+cRetToMi (CLenOut _) _   = "mi_int(0)"
 cRetToMi CVoid expr      = "(" ++ expr ++ ", mi_int(0))"
 cRetToMi (CPtr _) expr   = "mi_nullable_ptr((void*)(" ++ expr ++ "))"
 cRetToMi (COut _) _      = "mi_int(0)"
@@ -363,9 +389,13 @@ miToCArg (CStructPtr sname fields) name =
   " }) : " ++
   "(" ++ T.unpack sname ++ " *)mi_maybe_ptr(" ++ name ++ "))"
 miToCArg (CCallback _ _) _ = "/* callback handled by trampoline */"
+miToCArg (CLenOut _) name = "&_out_" ++ name
+miToCArg CStrNonNull name = "mi_maybe_str(" ++ name ++ ")"
+miToCArg (CBytes _ _) name = "mi_maybe_str(" ++ name ++ ")"
 
 isOutputParam :: CType -> Bool
 isOutputParam (COut _)  = True
+isOutputParam (CLenOut _) = True
 isOutputParam _         = False
 
 emitPreamble :: Handle -> IO ()

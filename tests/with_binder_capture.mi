@@ -1,0 +1,54 @@
+-- Balanced-tree inserts folded at compile time must agree with the same
+-- inserts at run time. Inlining nests With bindings that reuse a name (r0)
+-- while env maps a parameter to the outer one; the inner binder must be
+-- renamed or it captures it (r0 = Node {right = r0}) and the fold
+-- produces a broken tree.
+Tree = {Leaf; Node key val left right height}
+
+-- The empty map
+empty = Leaf
+
+height t = t ->
+  Leaf = 0
+  Node = t.height
+
+_mk k v l r = _mkh k v l r (height l) (height r)
+_mkh k v l r hl hr = Node k v l r (1 + (if (hl > hr) hl hr))
+
+_rotr t = _rotr2 t t.left
+_rotr2 t lt = _mk lt.key lt.val lt.left (_mk t.key t.val lt.right t.right)
+_rotl t = _rotl2 t t.right
+_rotl2 t rt = _mk rt.key rt.val (_mk t.key t.val t.left rt.left) rt.right
+
+_balance k v l r = _balh k v l r (height l) (height r)
+_balh k v l r hl hr = \
+  if (hl > hr + 1) (_fixLeft k v l r) \
+  (if (hr > hl + 1) (_fixRight k v l r) (_mkh k v l r hl hr))
+_fixLeft k v l r = \
+  if (height l.left >= height l.right) (_rotr (_mk k v l r)) \
+  (_rotr (_mk k v (_rotl l) r))
+_fixRight k v l r = \
+  if (height r.right >= height r.left) (_rotl (_mk k v l r)) \
+  (_rotl (_mk k v l (_rotr r)))
+
+singleton k v = _mk k v Leaf Leaf
+size t = t ->
+  Leaf = 0
+  Node = 1 + size t.left + size t.right
+insert k v t = t ->
+  Leaf = singleton k v
+  Node = if (k < t.key) (_balance t.key t.val (insert k v t.left) t.right) \
+         (if (t.key < k) (_balance t.key t.val t.left (insert k v t.right)) \
+         (Node k v t.left t.right t.height))
+keys t = t ->
+  Leaf = []
+  Node = concat (keys t.left) (concat [t.key] (keys t.right))
+
+build n = fold (\acc i -> insert (i * 37 % n) 0 acc) Leaf (range 0 n)
+
+main world =
+  k = len world.argv - 1
+  world.io.println (map (\n -> size (build n)) (range 1 13))
+  world.io.println (map (\n -> size (build (n + k))) (range 1 13))
+  world.io.println (keys (build 8) == range 0 8)
+  0

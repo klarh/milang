@@ -31,6 +31,18 @@ b = classify 1
 c = classify 42
 ```
 
+Inside parentheses a match can go anywhere an expression can, for example as
+an argument. Its alternatives may be on one line or on separate lines:
+
+```milang,run
+describe m = "value: " + (m -> Just = toString m.val; Nothing = "none")
+area s = 2 * (s ->
+  Ok = s.value
+  Err = 0)
+a = describe (Just 3)
+b = area (Ok 5)
+```
+
 ## Literal Patterns
 
 Integers and strings match by exact value:

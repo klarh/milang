@@ -19,6 +19,7 @@ runtimeBuiltins =
   , ("slice",       "mi_builtin_slice")
   , ("indexOf",     "mi_builtin_indexOf")
   , ("split",       "mi_builtin_split")
+  , ("_joinStr",    "mi_builtin_joinStr")
   , ("trim",        "mi_builtin_trim")
   , ("toUpper",     "mi_builtin_toUpper")
   , ("toLower",     "mi_builtin_toLower")

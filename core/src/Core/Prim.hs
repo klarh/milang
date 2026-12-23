@@ -226,7 +226,7 @@ typeName v = case v of
   VFloat _ -> "Float"; VFloat32 _ -> "Float"
   VStr _ -> "String"
   VRec tag _ -> if T.null tag then "record" else tag
-  VFun _ _ -> "function"; VBuiltin _ _ -> "function"; VCFun _ _ -> "function"; VThunk _ -> "function"
+  VFun _ _ -> "function"; VQFun _ _ -> "function"; VBuiltin _ _ -> "function"; VCFun _ _ -> "function"; VThunk _ -> "function"
   VPtr _ -> "pointer"; VExt {} -> "pointer"
 
 -- ── Operators ───────────────────────────────────────────────────────
@@ -372,6 +372,7 @@ formatB v0 = do
               let open = if T.null tag then "{" else B.byteString (TE.encodeUtf8 tag) <> " {"
               pure (open <> mconcat (sepBy ", " parts) <> "}")
     VFun _ _ -> pure "<closure>"
+    VQFun _ _ -> pure "<closure>"
     VBuiltin _ _ -> pure "<closure>"
     VCFun _ _ -> pure "<closure>"
     VThunk _ -> pure "<closure>"
@@ -529,6 +530,10 @@ prims =
       d <- expectString "split" d0
       pure $ listToValue $ map VStr $
         if BS.null d then map BS.singleton (BS.unpack s) else splitOnBytes d s
+  , Prim "_joinStr" 2 $ \[s0, l0] -> do
+      s <- expectString "join" s0
+      parts <- joinParts l0
+      pure (VStr (BS.intercalate s parts))
   , Prim "trim" 1 $ \[s0] -> do
       s <- expectString "trim" s0
       pure (VStr (BS.dropWhileEnd isTrimSpace (BS.dropWhile isTrimSpace s)))
@@ -682,6 +687,16 @@ dropList n v0 = do
   case v of
     VRec "Cons" (_ : (_, t) : _) | n > 0 -> dropList (n - 1) t
     _ -> pure v
+
+-- | The strings of a list (for join).
+joinParts :: PrimM m => Value -> m [BS.ByteString]
+joinParts v0 = do
+  v <- forceV v0
+  case v of
+    VRec "Cons" ((_, h) : (_, t) : _) -> do
+      s <- expectString "join" h
+      (s :) <$> joinParts t
+    _ -> pure []
 
 -- | Up to n list elements (forcing tails).
 takeList :: PrimM m => Int64 -> Value -> m [Value]

@@ -96,7 +96,10 @@ b = inc_then_double 5
 
 Functions can reference themselves by name. Milang detects self-calls (and
 mutual calls) in `tail` position and compiles them with goto-based trampolining,
-so they run in constant stack space.
+so they run in constant stack space. A call in tail position through a
+function value, whose target is only known at run time (a function taken
+from a list or record, or a continuation), also runs in constant stack: the
+call is made by the caller waiting for the result instead of nesting.
 
 ```milang,run
 factorial n = if (n == 0) 1 (n * factorial (n - 1))

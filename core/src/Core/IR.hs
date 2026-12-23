@@ -139,3 +139,6 @@ ctypeToJSON (COut ct)  = object [ "tag" .= ("out" :: T.Text), "type" .= ctypeToJ
 ctypeToJSON (CStruct name fields) = object [ "tag" .= ("struct" :: T.Text), "name" .= name, "fields" .= [object ["name" .= fn, "type" .= ctypeToJSON ft] | (fn, ft) <- fields] ]
 ctypeToJSON (CStructPtr name fields) = object [ "tag" .= ("struct_ptr" :: T.Text), "name" .= name, "fields" .= [object ["name" .= fn, "type" .= ctypeToJSON ft] | (fn, ft) <- fields] ]
 ctypeToJSON (CCallback ret params) = object [ "tag" .= ("callback" :: T.Text), "return" .= ctypeToJSON ret, "params" .= map ctypeToJSON params ]
+ctypeToJSON (CBytes i fr) = object [ "tag" .= ("bytes" :: T.Text), "len_param" .= i, "free" .= fr ]
+ctypeToJSON (CLenOut t) = object [ "tag" .= ("len_out" :: T.Text), "type" .= t ]
+ctypeToJSON CStrNonNull = String "string_nonnull"

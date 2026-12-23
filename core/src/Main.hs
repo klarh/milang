@@ -958,6 +958,7 @@ ctypeToTypeExpr ret params =
   in foldr (\p r -> BinOp ":" p r) retExpr paramExprs
   where
     isOut (COut _) = True
+    isOut (CLenOut _) = True
     isOut _        = False
     ctypeToExpr :: CType -> Expr
     ctypeToExpr (CInt 64)   = Name "Int"
@@ -976,6 +977,9 @@ ctypeToTypeExpr ret params =
     ctypeToExpr (CStruct name _) = Name name
     ctypeToExpr (CStructPtr name _) = Name name
     ctypeToExpr (CCallback _ _)  = Name "fn"  -- callback (type variable)
+    ctypeToExpr (CBytes _ _) = Name "Str"
+    ctypeToExpr (CLenOut _)  = Name "Int"
+    ctypeToExpr CStrNonNull  = Name "Str"
 
 -- | Auto-detect link flags for a C header
 autoLinkInfo :: FilePath -> IO LinkInfo

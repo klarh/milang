@@ -1,0 +1,38 @@
+-- C calls are effects: each one in the program runs exactly once, in
+-- statement order, even where the compiler would otherwise drop or copy the
+-- expression (unused results, an ignored argument, one field of a record,
+-- the length of a list, a value used twice). ctr_next returns 1, 2, 3, ...
+c = import' "lib/ffi_counter.h" ({src = "lib/ffi_counter.c"})
+
+-- too big (recursive) to inline
+nextN k = if (k <= 1) (c.ctr_next 0) (nextN (k - 1) * 0 + c.ctr_next 0)
+pair x = [x, x]
+konst u = 1
+readTwo u =
+  first = c.ctr_next u
+  second = c.ctr_next u
+  [second, first]
+bump u =
+  _t = c.ctr_next u
+  0
+pick b = if b "big" "small"
+
+main world =
+  p = world.io.println
+  g u = " get=" + toString (c.ctr_get u)
+  p ("pair via wrapper: " + toString (pair (nextN 1)) + g 0)
+  p ("unused statement: " + toString (bump 0) + g 0)
+  p ("statements in order: " + toString (readTwo 0))
+  p ("sum of two calls: " + toString (c.ctr_next 0 + c.ctr_next 0) + g 0)
+  p ("map in order: " + toString (map (\i -> c.ctr_next i) [0, 0, 0]))
+  p ("condition once: " + pick (c.ctr_next 0 > 1000) + g 0)
+  x = nextN 2
+  p ("bound once, used twice: " + toString [x, x] + g 0)
+  p ("times zero: " + toString (c.ctr_next 0 * 0) + g 0)
+  p ("len of list: " + toString (len [c.ctr_next 0, c.ctr_next 0]) + g 0)
+  p ("one field of a record: " + toString ({a = c.ctr_next 0; b = 5}.b) + g 0)
+  p ("ignored argument: " + toString ((\u -> 7) (c.ctr_next 0)) + g 0)
+  p ("constant function: " + toString (konst (c.ctr_next 0)) + g 0)
+  p ("known constructor: " + toString ((Just (c.ctr_next 0)) -> Just = 1; Nothing = 0) + g 0)
+  p ("world effect in a record: " + toString ({a = world.io.println "  (printed)"; b = 5}.b))
+  0

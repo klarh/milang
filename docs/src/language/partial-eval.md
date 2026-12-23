@@ -39,6 +39,27 @@ reduction is capped at a fixed depth (128 steps). This prevents the compiler
 from looping on unbounded recursion while still collapsing finite recursive
 computations at compile time.
 
+### Evaluating constant calls
+
+A call to a recursive function whose arguments are all concrete (parsing a
+constant JSON string, building a lookup table, `fib 20`) is first run by the
+interpreter (the same one as `milang run --interpret`), which is much faster
+than unrolling it symbolically. Its result replaces the call when it is plain
+data: numbers, strings, records and lists. The call is left to run at run
+time, as written, when:
+
+- it depends on the world or on C functions;
+- it fails (the reducer then handles the call as it would without this
+  step, so errors are reported exactly as before);
+- it needs more than a fixed amount of work: about 400 MB of allocation per
+  call and 8 GB per compilation. A function that runs out is not tried
+  again. The limit counts allocation rather than time, so a program always
+  compiles the same way;
+- the result is too large to be worth writing into the program.
+
+Set `MILANG_NO_CONST_EVAL=1` to turn this off, and
+`MILANG_DEBUG_CONST_EVAL=1` to print each evaluation and what it cost.
+
 ## Zero-cost abstractions
 
 Because the reducer runs before code generation, any abstraction that is fully

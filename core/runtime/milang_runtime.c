@@ -74,7 +74,7 @@ static void mi_arena_reset(MiArenaMark m) {
 typedef struct MiVal MiVal;
 
 // ── MiVal: runtime values ──
-typedef enum { MI_INT, MI_FLOAT, MI_FLOAT32, MI_STRING, MI_RECORD, MI_THUNK, MI_NATIVE, MI_POINTER, MI_MANAGED, MI_SIZED_INT } MiType;
+typedef enum { MI_INT, MI_FLOAT, MI_FLOAT32, MI_STRING, MI_RECORD, MI_THUNK, MI_NATIVE, MI_POINTER, MI_MANAGED, MI_SIZED_INT, MI_TAILCALL } MiType;
 
 struct MiVal {
   MiType type;
@@ -947,21 +947,54 @@ static int mi_is_cons_list(MiVal v) {
 static void mi_println_val(MiVal v) { mi_print_val(v); printf("\n"); }
 
 // ── Application ──
+// Tail calls through function values (whose target is only known at run
+// time) don't grow the C stack: in tail position the generated code returns
+// an MI_TAILCALL marker with the call left pending in mi_tc_fn/mi_tc_arg,
+// and the caller waiting for the result (mi_apply, or mi_resolve after a
+// direct call) makes the call in a loop. A marker is only ever returned
+// straight up to such a caller, never stored.
+static MiVal mi_tc_fn, mi_tc_arg;
+static int mi_tc_registered = 0;
+static MiVal mi_tailcall(MiVal f, MiVal arg) {
+  if (!mi_tc_registered) {
+    mi_tc_registered = 1;
+    mi_gc_register_global(&mi_tc_fn);
+    mi_gc_register_global(&mi_tc_arg);
+  }
+  mi_tc_fn = f; mi_tc_arg = arg;
+  MiVal m; m.type = MI_TAILCALL; m.as.i = 0;
+  return m;
+}
 static MiVal mi_apply(MiVal f, MiVal arg) {
-  f = mi_force(f, NULL);
-  if (f.type == MI_NATIVE) return f.as.native.fn(arg, f.as.native.env);
-  mi_error(NULL, "apply on non-function");
+  for (;;) {
+    f = mi_force(f, NULL);
+    if (f.type != MI_NATIVE) mi_error(NULL, "apply on non-function");
+    MiVal r = f.as.native.fn(arg, f.as.native.env);
+    if (r.type != MI_TAILCALL) return r;
+    f = mi_tc_fn; arg = mi_tc_arg;
+    mi_tc_fn = mi_int(0); mi_tc_arg = mi_int(0);
+  }
+}
+// The result of a direct call: makes the call it left pending, if any
+static inline MiVal mi_resolve(MiVal v) {
+  if (v.type != MI_TAILCALL) return v;
+  MiVal f = mi_tc_fn, a = mi_tc_arg;
+  mi_tc_fn = mi_int(0); mi_tc_arg = mi_int(0);
+  return mi_apply(f, a);
 }
 
 // ── Force thunk ──
-static inline MiVal mi_whnf(MiVal v) { return v.type == MI_THUNK ? mi_force(v, NULL) : v; }
+static inline MiVal mi_whnf(MiVal v) { return (v.type == MI_THUNK || v.type == MI_TAILCALL) ? mi_force(v, NULL) : v; }
 
 static MiVal mi_force(MiVal v, void *unused) {
   (void)unused;
   // A thunk may evaluate to another thunk (e.g. `~acc` where acc is itself
   // lazy), so keep forcing until we reach a value.
-  while (v.type == MI_THUNK) v = v.as.native.fn(mi_int(0), v.as.native.env);
-  return v;
+  for (;;) {
+    if (v.type == MI_THUNK) v = v.as.native.fn(mi_int(0), v.as.native.env);
+    else if (v.type == MI_TAILCALL) v = mi_resolve(v);
+    else return v;
+  }
 }
 
 // ── Structural equality ──
@@ -1211,13 +1244,13 @@ static MiVal mi_builtin_if3(MiVal else_val, void *env) {
 struct mi_if_env1 { MiVal cond; };
 static MiVal mi_builtin_if2(MiVal then_val, void *env) {
   struct mi_if_env1 *e = (struct mi_if_env1 *)env;
-  struct mi_if_env2 *e2 = mi_alloc(sizeof(struct mi_if_env2));
+  struct mi_if_env2 *e2 = mi_nenv_alloc(sizeof(struct mi_if_env2));
   e2->cond = e->cond; e2->then_val = then_val;
-  return mi_native_env(mi_builtin_if3, e2);
+  return mi_native_env_n(mi_builtin_if3, e2, (int)(sizeof(*e2) / sizeof(MiVal)));
 }
 static MiVal mi_builtin_if(MiVal cond, void *env) {
-  (void)env; struct mi_if_env1 *e = mi_alloc(sizeof(struct mi_if_env1));
-  e->cond = cond; return mi_native_env(mi_builtin_if2, e);
+  (void)env; struct mi_if_env1 *e = mi_nenv_alloc(sizeof(struct mi_if_env1));
+  e->cond = cond; return mi_native_env_n(mi_builtin_if2, e, (int)(sizeof(*e) / sizeof(MiVal)));
 }
 
 // ── Byte strings ──
@@ -1282,8 +1315,8 @@ static MiVal mi_builtin_charAt2(MiVal idx, void *env) {
   return mi_just(mi_stringn(e->str.as.str.data + i, 1));
 }
 static MiVal mi_builtin_charAt(MiVal str, void *env) {
-  (void)env; struct mi_charAt_env *e = mi_alloc(sizeof(struct mi_charAt_env));
-  e->str = mi_expect_string(str, "charAt"); return mi_native_env(mi_builtin_charAt2, e);
+  (void)env; struct mi_charAt_env *e = mi_nenv_alloc(sizeof(struct mi_charAt_env));
+  e->str = mi_expect_string(str, "charAt"); return mi_native_env_n(mi_builtin_charAt2, e, (int)(sizeof(*e) / sizeof(MiVal)));
 }
 
 // slice s start end: bytes (or list elements) in [start, end), clamped
@@ -1316,16 +1349,16 @@ static MiVal mi_builtin_slice3(MiVal end_val, void *env) {
 }
 static MiVal mi_builtin_slice2(MiVal start, void *env) {
   struct mi_slice_env1 *e1 = (struct mi_slice_env1 *)env;
-  struct mi_slice_env2 *e2 = mi_alloc(sizeof(struct mi_slice_env2));
+  struct mi_slice_env2 *e2 = mi_nenv_alloc(sizeof(struct mi_slice_env2));
   e2->val = e1->val; e2->start = mi_expect_index(start, "slice");
-  return mi_native_env(mi_builtin_slice3, e2);
+  return mi_native_env_n(mi_builtin_slice3, e2, (int)(sizeof(*e2) / sizeof(MiVal)));
 }
 static MiVal mi_builtin_slice(MiVal val, void *env) {
-  (void)env; struct mi_slice_env1 *e = mi_alloc(sizeof(struct mi_slice_env1));
+  (void)env; struct mi_slice_env1 *e = mi_nenv_alloc(sizeof(struct mi_slice_env1));
   val = mi_force(val, NULL);
   if (val.type != MI_STRING && !mi_is_tag(val, "Nil") && !mi_is_tag(val, "Cons"))
     mi_errorf(NULL, "type error: slice expects a String or List, got %s", mi_type_name(val));
-  e->val = val; return mi_native_env(mi_builtin_slice2, e);
+  e->val = val; return mi_native_env_n(mi_builtin_slice2, e, (int)(sizeof(*e) / sizeof(MiVal)));
 }
 
 // indexOf haystack needle: byte offset of the first match, -1 if none
@@ -1337,8 +1370,8 @@ static MiVal mi_builtin_indexOf2(MiVal needle, void *env) {
   return mi_int(p ? (int64_t)(p - e->haystack.as.str.data) : -1);
 }
 static MiVal mi_builtin_indexOf(MiVal haystack, void *env) {
-  (void)env; struct mi_indexOf_env *e = mi_alloc(sizeof(struct mi_indexOf_env));
-  e->haystack = mi_expect_string(haystack, "indexOf"); return mi_native_env(mi_builtin_indexOf2, e);
+  (void)env; struct mi_indexOf_env *e = mi_nenv_alloc(sizeof(struct mi_indexOf_env));
+  e->haystack = mi_expect_string(haystack, "indexOf"); return mi_native_env_n(mi_builtin_indexOf2, e, (int)(sizeof(*e) / sizeof(MiVal)));
 }
 
 // split str delim (an empty delimiter splits into single bytes)
@@ -1370,9 +1403,42 @@ static MiVal mi_builtin_split2(MiVal delim, void *env) {
   free(items);
   return lst;
 }
+// _joinStr sep list: the strings of list with sep between them, in one
+// pass (linear, unlike folding with +). The bytes are gathered in a malloc'd
+// buffer, out of reach of a collection run while forcing a lazy element.
+struct mi_joinStr_env { MiVal sep; };
+static MiVal mi_builtin_joinStr2(MiVal lst, void *env) {
+  struct mi_joinStr_env *e = (struct mi_joinStr_env *)env;
+  int slen = e->sep.as.str.len;
+  char *sep = (char*)mi_safe_malloc(slen + 1);
+  memcpy(sep, e->sep.as.str.data, slen);
+  size_t cap = 64, n = 0;
+  char *buf = (char*)mi_safe_malloc(cap);
+  MiVal cur = lst;
+  int rc = mi_gc_root_count; mi_gc_root_push(&cur);
+  cur = mi_force(cur, NULL);
+  int first = 1;
+  while (mi_is_tag(cur, "Cons")) {
+    MiVal h = mi_expect_string(cur.as.rec.fields[0], "join");
+    size_t need = n + (first ? 0 : slen) + h.as.str.len;
+    if (need > cap) { while (cap < need) cap *= 2; buf = (char*)mi_safe_realloc(buf, cap); }
+    if (!first) { memcpy(buf + n, sep, slen); n += slen; }
+    memcpy(buf + n, h.as.str.data, h.as.str.len); n += h.as.str.len;
+    first = 0;
+    cur = mi_force(cur.as.rec.fields[1], NULL);
+  }
+  mi_gc_root_count = rc;
+  MiVal r = mi_stringn(buf, (int)n);
+  free(buf); free(sep);
+  return r;
+}
+static MiVal mi_builtin_joinStr(MiVal sep, void *env) {
+  (void)env; struct mi_joinStr_env *e = mi_nenv_alloc(sizeof(struct mi_joinStr_env));
+  e->sep = mi_expect_string(sep, "join"); return mi_native_env_n(mi_builtin_joinStr2, e, (int)(sizeof(*e) / sizeof(MiVal)));
+}
 static MiVal mi_builtin_split(MiVal str, void *env) {
-  (void)env; struct mi_split_env *e = mi_alloc(sizeof(struct mi_split_env));
-  e->str = mi_expect_string(str, "split"); return mi_native_env(mi_builtin_split2, e);
+  (void)env; struct mi_split_env *e = mi_nenv_alloc(sizeof(struct mi_split_env));
+  e->str = mi_expect_string(str, "split"); return mi_native_env_n(mi_builtin_split2, e, (int)(sizeof(*e) / sizeof(MiVal)));
 }
 
 // trim: strip ASCII space, tab, CR and LF from both ends
@@ -1426,13 +1492,13 @@ static MiVal mi_builtin_replace3(MiVal new_str, void *env) {
 }
 static MiVal mi_builtin_replace2(MiVal old, void *env) {
   struct mi_replace_env1 *e1 = (struct mi_replace_env1 *)env;
-  struct mi_replace_env2 *e2 = mi_alloc(sizeof(struct mi_replace_env2));
+  struct mi_replace_env2 *e2 = mi_nenv_alloc(sizeof(struct mi_replace_env2));
   e2->str = e1->str; e2->old = mi_expect_string(old, "replace");
-  return mi_native_env(mi_builtin_replace3, e2);
+  return mi_native_env_n(mi_builtin_replace3, e2, (int)(sizeof(*e2) / sizeof(MiVal)));
 }
 static MiVal mi_builtin_replace(MiVal str, void *env) {
-  (void)env; struct mi_replace_env1 *e = mi_alloc(sizeof(struct mi_replace_env1));
-  e->str = mi_expect_string(str, "replace"); return mi_native_env(mi_builtin_replace2, e);
+  (void)env; struct mi_replace_env1 *e = mi_nenv_alloc(sizeof(struct mi_replace_env1));
+  e->str = mi_expect_string(str, "replace"); return mi_native_env_n(mi_builtin_replace2, e, (int)(sizeof(*e) / sizeof(MiVal)));
 }
 
 // toString
@@ -1598,12 +1664,12 @@ static MiVal mi_builtin_byteAt2(MiVal idx, void *env) {
   return mi_just(mi_int((unsigned char)e->str.as.str.data[i]));
 }
 static MiVal mi_builtin_byteAt(MiVal str, void *env) {
-  (void)env; struct mi_byteAt_env *e = mi_alloc(sizeof(struct mi_byteAt_env));
-  e->str = mi_expect_string(str, "byteAt"); return mi_native_env(mi_builtin_byteAt2, e);
+  (void)env; struct mi_byteAt_env *e = mi_nenv_alloc(sizeof(struct mi_byteAt_env));
+  e->str = mi_expect_string(str, "byteAt"); return mi_native_env_n(mi_builtin_byteAt2, e, (int)(sizeof(*e) / sizeof(MiVal)));
 }
 
 // _fmath1 op x / _fmath2 op x y: the libm functions of std/math
-struct mi_fmath_env { int op; double x; };
+struct mi_fmath_env { MiVal op; MiVal x; };  // mi_int op, mi_float x
 static double mi_expect_double(MiVal v, const char *fn) {
   v = mi_force(v, NULL);
   if (!mi_is_numeric(v)) mi_errorf(NULL, "type error: %s expects a number, got %s", fn, mi_type_name(v));
@@ -1612,30 +1678,30 @@ static double mi_expect_double(MiVal v, const char *fn) {
 static MiVal mi_builtin_fmath1b(MiVal x, void *env) {
   struct mi_fmath_env *e = (struct mi_fmath_env *)env;
   double r;
-  if (milang_sys_fmath1(e->op, mi_expect_double(x, "std/math"), &r) != 0)
-    mi_errorf(NULL, "_fmath1: unknown operation %d", e->op);
+  if (milang_sys_fmath1(((int)e->op.as.i), mi_expect_double(x, "std/math"), &r) != 0)
+    mi_errorf(NULL, "_fmath1: unknown operation %d", ((int)e->op.as.i));
   return mi_float(r);
 }
 static MiVal mi_builtin_fmath1(MiVal op, void *env) {
-  (void)env; struct mi_fmath_env *e = mi_alloc(sizeof(struct mi_fmath_env));
-  e->op = (int)mi_expect_index(op, "_fmath1"); return mi_native_env(mi_builtin_fmath1b, e);
+  (void)env; struct mi_fmath_env *e = mi_nenv_alloc(sizeof(struct mi_fmath_env));
+  e->op = mi_int(mi_expect_index(op, "_fmath1")); return mi_native_env_n(mi_builtin_fmath1b, e, (int)(sizeof(*e) / sizeof(MiVal)));
 }
 static MiVal mi_builtin_fmath2c(MiVal y, void *env) {
   struct mi_fmath_env *e = (struct mi_fmath_env *)env;
   double r;
-  if (milang_sys_fmath2(e->op, e->x, mi_expect_double(y, "std/math"), &r) != 0)
-    mi_errorf(NULL, "_fmath2: unknown operation %d", e->op);
+  if (milang_sys_fmath2(((int)e->op.as.i), e->x.as.f, mi_expect_double(y, "std/math"), &r) != 0)
+    mi_errorf(NULL, "_fmath2: unknown operation %d", ((int)e->op.as.i));
   return mi_float(r);
 }
 static MiVal mi_builtin_fmath2b(MiVal x, void *env) {
   struct mi_fmath_env *e0 = (struct mi_fmath_env *)env;
-  struct mi_fmath_env *e = mi_alloc(sizeof(struct mi_fmath_env));
-  e->op = e0->op; e->x = mi_expect_double(x, "std/math");
-  return mi_native_env(mi_builtin_fmath2c, e);
+  struct mi_fmath_env *e = mi_nenv_alloc(sizeof(struct mi_fmath_env));
+  e->op = e0->op; e->x = mi_float(mi_expect_double(x, "std/math"));
+  return mi_native_env_n(mi_builtin_fmath2c, e, (int)(sizeof(*e) / sizeof(MiVal)));
 }
 static MiVal mi_builtin_fmath2(MiVal op, void *env) {
-  (void)env; struct mi_fmath_env *e = mi_alloc(sizeof(struct mi_fmath_env));
-  e->op = (int)mi_expect_index(op, "_fmath2"); return mi_native_env(mi_builtin_fmath2b, e);
+  (void)env; struct mi_fmath_env *e = mi_nenv_alloc(sizeof(struct mi_fmath_env));
+  e->op = mi_int(mi_expect_index(op, "_fmath2")); return mi_native_env_n(mi_builtin_fmath2b, e, (int)(sizeof(*e) / sizeof(MiVal)));
 }
 
 // fromByte n: a one-byte string (n must be 0-255)
@@ -1715,13 +1781,13 @@ static MiVal mi_bitop(char op, const char *fn, MiVal a, MiVal b) {
 #define MI_BITOP_BUILTIN(name, opch) \
   static MiVal mi_builtin_##name##2(MiVal b, void *env) { return mi_bitop(opch, #name, *(MiVal *)env, b); } \
   static MiVal mi_builtin_##name(MiVal a, void *env) { \
-    (void)env; MiVal *e = mi_alloc(sizeof(MiVal)); *e = a; return mi_native_env(mi_builtin_##name##2, e); }
+    (void)env; MiVal *e = mi_nenv_alloc(sizeof(MiVal)); *e = a; return mi_native_env_n(mi_builtin_##name##2, e, 1); }
 MI_BITOP_BUILTIN(bitAnd, '&')
 MI_BITOP_BUILTIN(bitOr, '|')
 MI_BITOP_BUILTIN(bitXor, '^')
 
 // ── Sized integer runtime builtins ──
-struct mi_sized_env { int width; };
+struct mi_sized_env { MiVal width; };
 static MiVal mi_sized_convert(MiVal val, int w, int s) {
   val = mi_force(val, NULL);
   if (val.type == MI_INT) return mi_sized_int(val.as.i, w, s);
@@ -1734,18 +1800,18 @@ static MiVal mi_sized_convert(MiVal val, int w, int s) {
   return mi_sized_int(val.as.sized.i, w, s);
 }
 static MiVal mi_builtin_sized_int2(MiVal val, void *env) {
-  return mi_sized_convert(val, ((struct mi_sized_env *)env)->width, 1);
+  return mi_sized_convert(val, (int)((struct mi_sized_env *)env)->width.as.i, 1);
 }
 static MiVal mi_builtin_sized_int(MiVal width, void *env) {
-  (void)env; struct mi_sized_env *e = mi_alloc(sizeof(struct mi_sized_env));
-  e->width = (int)width.as.i; return mi_native_env(mi_builtin_sized_int2, e);
+  (void)env; struct mi_sized_env *e = mi_nenv_alloc(sizeof(struct mi_sized_env));
+  e->width = mi_int(width.as.i); return mi_native_env_n(mi_builtin_sized_int2, e, (int)(sizeof(*e) / sizeof(MiVal)));
 }
 static MiVal mi_builtin_sized_uint2(MiVal val, void *env) {
-  return mi_sized_convert(val, ((struct mi_sized_env *)env)->width, 0);
+  return mi_sized_convert(val, (int)((struct mi_sized_env *)env)->width.as.i, 0);
 }
 static MiVal mi_builtin_sized_uint(MiVal width, void *env) {
-  (void)env; struct mi_sized_env *e = mi_alloc(sizeof(struct mi_sized_env));
-  e->width = (int)width.as.i; return mi_native_env(mi_builtin_sized_uint2, e);
+  (void)env; struct mi_sized_env *e = mi_nenv_alloc(sizeof(struct mi_sized_env));
+  e->width = mi_int(width.as.i); return mi_native_env_n(mi_builtin_sized_uint2, e, (int)(sizeof(*e) / sizeof(MiVal)));
 }
 
 // ── Record introspection ──
@@ -1796,45 +1862,45 @@ static MiVal mi_builtin_getField2_notfound(MiVal name, void *env) {
 static MiVal mi_builtin_getField(MiVal rec, void *env) {
   (void)env; rec = mi_force(rec, NULL);
   if (rec.type != MI_RECORD) return mi_native_env(mi_builtin_getField2_notfound, NULL);
-  struct mi_getField_env *e = mi_alloc(sizeof(struct mi_getField_env));
-  e->rec = rec; return mi_native_env(mi_builtin_getField2, e);
+  struct mi_getField_env *e = mi_nenv_alloc(sizeof(struct mi_getField_env));
+  e->rec = rec; return mi_native_env_n(mi_builtin_getField2, e, (int)(sizeof(*e) / sizeof(MiVal)));
 }
 struct mi_setField_env { MiVal rec; };
-struct mi_setField_env2 { MiVal rec; const char *name; };
+struct mi_setField_env2 { MiVal rec; MiVal name; };
 static MiVal mi_builtin_setField3(MiVal val, void *env) {
   struct mi_setField_env2 *e = (struct mi_setField_env2 *)env;
   MiVal r; r.type = MI_RECORD; r.as.rec.tag = e->rec.as.rec.tag;
   int n = e->rec.as.rec.nfields;
   int found = 0;
-  for (int i = 0; i < n; i++) if (strcmp(e->rec.as.rec.names[i], e->name) == 0) found = 1;
+  for (int i = 0; i < n; i++) if (strcmp(e->rec.as.rec.names[i], e->name.as.str.data) == 0) found = 1;
   int nn = found ? n : n + 1;
   r.as.rec.nfields = nn;
   r.as.rec.names = mi_alloc(sizeof(const char*) * nn);
   r.as.rec.fields = mi_alloc(sizeof(MiVal) * nn);
   for (int i = 0; i < n; i++) {
     r.as.rec.names[i] = e->rec.as.rec.names[i];
-    r.as.rec.fields[i] = (strcmp(e->rec.as.rec.names[i], e->name) == 0) ? val : e->rec.as.rec.fields[i];
+    r.as.rec.fields[i] = (strcmp(e->rec.as.rec.names[i], e->name.as.str.data) == 0) ? val : e->rec.as.rec.fields[i];
   }
-  if (!found) { r.as.rec.names[n] = e->name; r.as.rec.fields[n] = val; }
+  if (!found) { r.as.rec.names[n] = e->name.as.str.data; r.as.rec.fields[n] = val; }
   return r;
 }
 static MiVal mi_builtin_setField_ignore(MiVal val, void *env) { (void)val; return *(MiVal *)env; }
 static MiVal mi_builtin_setField_ignore2(MiVal name, void *env) {
-  (void)name; return mi_native_env(mi_builtin_setField_ignore, env);
+  (void)name; return mi_native_env_n(mi_builtin_setField_ignore, env, 1);
 }
 static MiVal mi_builtin_setField2(MiVal name, void *env) {
   struct mi_setField_env *e = (struct mi_setField_env *)env;
   name = mi_force(name, NULL);
-  if (name.type != MI_STRING) { MiVal *r = mi_alloc(sizeof(MiVal)); *r = e->rec; return mi_native_env(mi_builtin_setField_ignore, r); }
-  struct mi_setField_env2 *e2 = mi_alloc(sizeof(struct mi_setField_env2));
-  e2->rec = e->rec; e2->name = name.as.str.data;
-  return mi_native_env(mi_builtin_setField3, e2);
+  if (name.type != MI_STRING) { MiVal *r = mi_nenv_alloc(sizeof(MiVal)); *r = e->rec; return mi_native_env_n(mi_builtin_setField_ignore, r, 1); }
+  struct mi_setField_env2 *e2 = mi_nenv_alloc(sizeof(struct mi_setField_env2));
+  e2->rec = e->rec; e2->name = name;
+  return mi_native_env_n(mi_builtin_setField3, e2, (int)(sizeof(*e2) / sizeof(MiVal)));
 }
 static MiVal mi_builtin_setField(MiVal rec, void *env) {
   (void)env; rec = mi_force(rec, NULL);
-  if (rec.type != MI_RECORD) { MiVal *r = mi_alloc(sizeof(MiVal)); *r = rec; return mi_native_env(mi_builtin_setField_ignore2, r); }
-  struct mi_setField_env *e = mi_alloc(sizeof(struct mi_setField_env));
-  e->rec = rec; return mi_native_env(mi_builtin_setField2, e);
+  if (rec.type != MI_RECORD) { MiVal *r = mi_nenv_alloc(sizeof(MiVal)); *r = rec; return mi_native_env_n(mi_builtin_setField_ignore2, r, 1); }
+  struct mi_setField_env *e = mi_nenv_alloc(sizeof(struct mi_setField_env));
+  e->rec = rec; return mi_native_env_n(mi_builtin_setField2, e, (int)(sizeof(*e) / sizeof(MiVal)));
 }
 
 // ── gc_manage builtin: wraps pointer + native free → MI_MANAGED ──
@@ -1846,8 +1912,8 @@ static MiVal mi_builtin_gc_manage2(MiVal free_fn, void *env) {
   MiVal r; r.type = MI_MANAGED; r.as.ptr = m; return r;
 }
 static MiVal mi_builtin_gc_manage(MiVal ptr, void *env) {
-  (void)env; MiVal *stored = mi_alloc(sizeof(MiVal)); *stored = ptr;
-  return mi_native_env(mi_builtin_gc_manage2, stored);
+  (void)env; MiVal *stored = mi_nenv_alloc(sizeof(MiVal)); *stored = ptr;
+  return mi_native_env_n(mi_builtin_gc_manage2, stored, 1);
 }
 
 // ── World / IO ──
@@ -1906,15 +1972,15 @@ static MiVal mi_world_writeFile2(MiVal contents, void *env) {
   return mi_write_file(((struct mi_wf_env *)env)->path, contents, "wb", "fs.write.file", "write");
 }
 static MiVal mi_world_writeFile(MiVal path, void *env) {
-  (void)env; struct mi_wf_env *e = mi_alloc(sizeof(struct mi_wf_env));
-  e->path = mi_expect_string(path, "fs.write.file"); return mi_native_env(mi_world_writeFile2, e);
+  (void)env; struct mi_wf_env *e = mi_nenv_alloc(sizeof(struct mi_wf_env));
+  e->path = mi_expect_string(path, "fs.write.file"); return mi_native_env_n(mi_world_writeFile2, e, (int)(sizeof(*e) / sizeof(MiVal)));
 }
 static MiVal mi_world_appendFile2(MiVal contents, void *env) {
   return mi_write_file(((struct mi_wf_env *)env)->path, contents, "ab", "fs.write.append", "append to");
 }
 static MiVal mi_world_appendFile(MiVal path, void *env) {
-  (void)env; struct mi_wf_env *e = mi_alloc(sizeof(struct mi_wf_env));
-  e->path = mi_expect_string(path, "fs.write.append"); return mi_native_env(mi_world_appendFile2, e);
+  (void)env; struct mi_wf_env *e = mi_nenv_alloc(sizeof(struct mi_wf_env));
+  e->path = mi_expect_string(path, "fs.write.append"); return mi_native_env_n(mi_world_appendFile2, e, (int)(sizeof(*e) / sizeof(MiVal)));
 }
 
 static MiVal mi_world_exists(MiVal path, void *env) {
@@ -2023,8 +2089,8 @@ static MiVal mi_world_exec2(MiVal args, void *env) {
   return r;
 }
 static MiVal mi_world_exec(MiVal cmd, void *env) {
-  (void)env; struct mi_exec_env *e = mi_alloc(sizeof(struct mi_exec_env));
-  e->cmd = mi_expect_string(cmd, "process.exec"); return mi_native_env(mi_world_exec2, e);
+  (void)env; struct mi_exec_env *e = mi_nenv_alloc(sizeof(struct mi_exec_env));
+  e->cmd = mi_expect_string(cmd, "process.exec"); return mi_native_env_n(mi_world_exec2, e, (int)(sizeof(*e) / sizeof(MiVal)));
 }
 
 static MiVal mi_world_exit(MiVal code, void *env) {

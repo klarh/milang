@@ -17,7 +17,7 @@ Milang can call C functions directly by importing a `.h` header file. The compil
 | `uint8_t`, `unsigned char` | `Byte` | `uint8_t` |
 | `double` | `Float` | `double` |
 | `float` | `Float' 32` | `float` |
-| `char*` | `Str` (a returned `char*` is `Maybe Str`: `Nothing` for NULL) | `char*` |
+| `char*` | `Str` (a returned `char*` is `Maybe Str`: `Nothing` for NULL; see [Returning Bytes](#returning-bytes)) | `char*` |
 | `void*`, opaque pointers | Opaque handle | `void*` |
 | `Nothing` (milang value) | NULL pointer | `NULL` |
 | `void` return | `Int` (0) | — |
@@ -150,6 +150,35 @@ Without `cc_flags`, the implementation section stays hidden from milang's parser
 6. During C code generation the header is `#include`d and calls are emitted as direct C function calls. Duplicate `#include` directives are automatically deduplicated.
 7. Any associated source files are compiled and linked automatically.
 
+## C Calls Are Effects
+
+The compiler treats every C call as an effect, like a call through `world`:
+each call written in the program runs exactly once, and statements in a
+function body run in the order they are written. Optimisations never drop a
+call whose result is unused, run it twice because its value is used twice,
+or skip it when only part of a value is needed (`len [c.next 0, c.next 0]`
+still makes both calls). Functions that call C are effectful in the same
+way, as are the functions calling those.
+
+The arguments of a single call, or the operands of an operator, are
+evaluated in no fixed order; write separate statements to order two calls:
+
+```milang
+readTwo st =
+  first = lib.step st      -- runs first
+  second = lib.step st
+  [first, second]
+```
+
+When a C function has no side effects, annotate the milang function that
+wraps it with `:~ [pure]`. The compiler may then compute its result once
+for several uses, or not at all when it is unused:
+
+```milang
+add :~ [pure]
+add a b = lib.add_ints a b
+```
+
 ## Structs by Value
 
 C structs defined with `typedef struct` or `struct Name` are automatically mapped to milang records. Fields are accessible by name:
@@ -260,6 +289,39 @@ ann ffi ns = values =>
 ```
 
 This allocates `sizeof(SDL_Event)` on the heap, passes the pointer directly (not `&`), and returns it as an opaque handle. You can then use `ffi.opaque` with `ffi.accessor` to read fields from the returned pointer.
+
+### Returning Bytes
+
+milang strings are sized byte arrays: they may hold any bytes, including NUL.
+A returned `char*` is read only up to its first NUL, so a C function that
+returns binary data should report its length through an out-parameter, and
+be annotated with `ffi.bytes`, giving that parameter's index:
+
+```c
+// returns a buffer of *outlen bytes (malloc'd; the caller frees it)
+unsigned char *compress_data(const char *src, int srclen, size_t *outlen);
+```
+
+```milang
+ann ffi ns = values =>
+  ffi.bytes "compress_data" 2 |> ffi.free "free"
+```
+
+`lib.compress_data s (len s)` then returns a `Str` of exactly `*outlen`
+bytes (`""` when the pointer is NULL). The length parameter is no longer an
+argument. `ffi.free "fname"` calls a C function (here `free`) on the pointer
+once the bytes are copied; leave it out when the memory belongs to the C
+library. Other out-parameters can be added with `ffi.param`, as for
+`ffi.out`; the result is then `{value = bytes; out3 = ...}`.
+
+A returned `char*` is normally `Maybe Str` (`Nothing` for NULL). For a
+function that never returns NULL, `ffi.nonnull` makes the result a plain
+`Str` (and NULL, if it does happen, becomes `""`):
+
+```milang
+ann ffi ns = values =>
+  ffi.nonnull "lib_version"
+```
 
 ### Nullable Pointers (Nothing → NULL)
 

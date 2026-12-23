@@ -1,0 +1,15 @@
+-- A builtin applied to its first argument keeps it in a closure; computing
+-- the next argument may run a collection, which must keep that closure's
+-- data alive (it used to be freed: a crash or garbage).
+work n = len (join "" (map toString (range 0 n)))
+
+main world =
+  n = len world.argv * 300000
+  p = world.io.println
+  p (join ", " ["a", toString (work n), "b"])
+  p (charAt "hello" (work n % 5))
+  p (slice "abcdefgh" 1 (work n % 7))
+  p (indexOf "abcabc" (slice "xc" (work n % 2) 2))
+  p (replace "a-b-c" "-" (toString (work n % 10)))
+  p (len (split (join "," (map toString (range 0 n))) ","))
+  0

@@ -40,6 +40,8 @@ data NCGState = NCGState
   , ncgDeopt :: Maybe String           -- inside an unboxed int loop: label to jump to on overflow
   , ncgForceCaptures :: Maybe [Text]   -- next Lam: use exactly these captures (a flat fn's env)
   , ncgFlatGroup :: Map.Map Text [Text] -- bindings being emitted that have flat fns -> captures
+  , ncgTail :: Bool                    -- compiling a function body's tail position:
+                                       -- a call there may be left pending (mi_tailcall)
   }
 
 newNCGState :: IO NCGState
@@ -67,6 +69,7 @@ newNCGState = do
     , ncgDeopt = Nothing
     , ncgForceCaptures = Nothing
     , ncgFlatGroup = Map.empty
+    , ncgTail = False
     }
 
 freshId :: NCGState -> IO Int
@@ -203,29 +206,45 @@ cStringLit s = "\"" ++ concatMap esc (BS.unpack (TE.encodeUtf8 (T.pack s))) ++ "
 -- ── Native Expression Code Generation ──────────────────────────────
 
 -- | Generate a C expression that directly computes a MiVal (no expr trees).
+-- | Compile an expression. In a function body's tail position (ncgTail)
+-- only conditionals, let-blocks and calls keep the flag, for their own tail
+-- parts; everything else (arguments, scrutinees, bindings, ...) is compiled
+-- as a non-tail expression.
 nExprToC :: NCGState -> Expr -> IO String
-nExprToC _ (IntLit n)
+nExprToC st e
+  | not (ncgTail st) = nExprToC0 st e
+  | otherwise = case e of
+      App _ _ -> nExprToC0 st e
+      Case _ _ -> nExprToC0 st e
+      With _ _ | Nothing <- matchNativeTailLoop e -> nExprToC0 st e
+      _ -> nExprToC0 (noTail st) e
+
+noTail :: NCGState -> NCGState
+noTail st = st { ncgTail = False }
+
+nExprToC0 :: NCGState -> Expr -> IO String
+nExprToC0 _ (IntLit n)
   | n > 9223372036854775807 || n < (-9223372036854775808) =
     pure $ "mi_sized_big(mi_bn_from_str(" ++ cStringLit (show n) ++ "), 1)"
   | otherwise = pure $ "mi_int(" ++ cIntLit n ++ ")"
 
-nExprToC _ (FloatLit d) = pure $ "mi_float(" ++ cDoubleLit d ++ ")"
+nExprToC0 _ (FloatLit d) = pure $ "mi_float(" ++ cDoubleLit d ++ ")"
 
-nExprToC _ (SizedInt n w s)
+nExprToC0 _ (SizedInt n w s)
   | w == 0 && (n > 9223372036854775807 || n < (-9223372036854775808)) =
     pure $ "mi_sized_big(mi_bn_from_str(" ++ cStringLit (show n) ++ "), " ++ showBool s ++ ")"
   | otherwise = pure $ "mi_sized_int(" ++ cSizedBits n ++ ", " ++ show w ++ ", " ++ showBool s ++ ")"
   where showBool True = "1"; showBool False = "0"
 
-nExprToC _ (SizedFloat d w)
+nExprToC0 _ (SizedFloat d w)
   | w == 32 = pure $ "(MiVal){.type = MI_FLOAT32, .as.f32 = (float)" ++ cDoubleLit d ++ "}"
   | otherwise = pure $ "mi_float(" ++ cDoubleLit d ++ ")"
 
 -- (with its length, since a string may contain NUL bytes)
-nExprToC _ (StringLit s) =
+nExprToC0 _ (StringLit s) =
   pure $ "mi_stringn(" ++ cStringLit (T.unpack s) ++ ", " ++ show (BS.length (TE.encodeUtf8 s)) ++ ")"
 
-nExprToC st (Name n) =
+nExprToC0 st (Name n) =
   case Map.lookup n (ncgScope st) of
     Just cname
       -- Unboxed TCO variable: wrap back to MiVal
@@ -246,12 +265,12 @@ nExprToC st (Name n) =
 
 -- Builtin: emit a direct reference to the C builtin function,
 -- bypassing scope lookup so module-level shadows don't intercept.
-nExprToC st (Builtin n) =
+nExprToC0 st (Builtin n) =
   case Map.lookup n nativeBuiltinCExprs of
     Just cexpr -> pure cexpr
     Nothing    -> nExprToC st (Name n)  -- fallback for non-native builtins
 
-nExprToC st (BinOp op l r)
+nExprToC0 st (BinOp op l r)
   | isBuiltinOp op = do
     let lt = inferType st l
         rt = inferType st r
@@ -315,10 +334,10 @@ nExprToC st (BinOp op l r)
         pure $ "mi_apply(mi_apply(" ++ fc ++ ", " ++ lc ++ "), " ++ rc ++ ")"
 
 -- Closure inlining: App (Lam param body) arg → let-bind instead of mi_apply
-nExprToC st (App (Lam param body) x) = do
+nExprToC0 st (App (Lam param body) x) = do
   let realName = lamParamName param
       cvar = cVarName realName
-  xc <- nExprToC st x
+  xc <- nExprToC (noTail st) x
   let xType = inferType st x
       st' = withScope st (Map.singleton realName cvar)
       st'' = if xType /= NUnknown then withKnownType st' realName xType else st'
@@ -337,7 +356,7 @@ nExprToC st (App (Lam param body) x) = do
     else
       pure $ "({ MiVal " ++ cvar ++ " = " ++ xc ++ "; " ++ bodyC ++ "; })"
 
-nExprToC st (App f x) = do
+nExprToC0 st (App f x) = do
   -- Check for saturated call to a flat function
   let fullExpr = App f x
   flatFns <- readIORef (ncgFlatFns st)
@@ -345,7 +364,10 @@ nExprToC st (App f x) = do
     Just (name, args)
       | Just (flatFnName, arity) <- Map.lookup name flatFns
       , length args == arity -> do
-        argCs <- mapM (nExprToC st) args
+        argCs <- mapM (nExprToC (noTail st)) args
+        -- (a flat function may leave a tail call pending: made here unless
+        -- this call is itself in tail position)
+        let resolve c = if ncgTail st then c else "mi_resolve(" ++ c ++ ")"
         let envExpr = if ncgCurrentFlatFn st == Just name
               then "_env_raw"  -- self-call inside flat function
               else case Map.lookup name (ncgScope st) of
@@ -353,7 +375,7 @@ nExprToC st (App f x) = do
                 Nothing -> "NULL"
         if length argCs <= 1
           then -- Single arg: no evaluation order issue
-            pure $ flatFnName ++ "(" ++ intercalate ", " (argCs ++ [envExpr]) ++ ")"
+            pure $ resolve (flatFnName ++ "(" ++ intercalate ", " (argCs ++ [envExpr]) ++ ")")
           else do
             -- Multiple args: sequentialize evaluation with GC root registration
             -- to prevent use-after-free when arg evaluation triggers GC
@@ -366,11 +388,12 @@ nExprToC st (App f x) = do
                   | (tv, ac) <- zip tmpVars argCs ]
                 -- Restore root count before calling (callee will root its own params)
                 call = "mi_gc_root_count -= " ++ show (length tmpVars) ++ "; " ++
-                       flatFnName ++ "(" ++ intercalate ", " (tmpVars ++ [envExpr]) ++ ")"
+                       resolve (flatFnName ++ "(" ++ intercalate ", " (tmpVars ++ [envExpr]) ++ ")")
             pure $ "({ " ++ stmts ++ call ++ "; })"
     _ -> do
-      fc <- nExprToC st f
-      xc <- nExprToC st x
+      fc <- nExprToC (noTail st) f
+      xc <- nExprToC (noTail st) x
+      let applyFn = if ncgTail st then "mi_tailcall" else "mi_apply"
       -- Sequentialize mi_apply when either arg might trigger GC,
       -- to prevent C's unspecified evaluation order from leaving
       -- arena-allocated intermediate results unrooted during GC
@@ -384,11 +407,11 @@ nExprToC st (App f x) = do
                  "mi_gc_root_push(&" ++ fv ++ "); " ++
                  "MiVal " ++ xv ++ " = " ++ xc ++ "; " ++
                  "mi_gc_root_count--; " ++
-                 "mi_apply(" ++ fv ++ ", " ++ xv ++ "); })"
+                 applyFn ++ "(" ++ fv ++ ", " ++ xv ++ "); })"
         else
-          pure $ "mi_apply(" ++ fc ++ ", " ++ xc ++ ")"
+          pure $ applyFn ++ "(" ++ fc ++ ", " ++ xc ++ ")"
 
-nExprToC st (Lam param body) = do
+nExprToC0 st (Lam param body) = do
   cid <- freshId st
   let realName = lamParamName param
       fvs = Set.toList $ Set.delete realName $ Set.delete param (exprFreeVars body)
@@ -419,7 +442,7 @@ nExprToC st (Lam param body) = do
           -- Clear self-names and forward-decls so inner lambdas capture normally
           bodyScope = (withScope st innerScope)
             { ncgSelfNames = Set.difference (ncgSelfNames st) (Set.fromList selfFvs)
-            , ncgForwardDecls = Set.empty, ncgForceCaptures = Nothing }
+            , ncgForwardDecls = Set.empty, ncgForceCaptures = Nothing, ncgTail = True }
       bodyC <- nExprToC bodyScope body
       addTopDef st $ unlines
         [ "static MiVal " ++ fnName ++ "(MiVal _arg, void *_env_raw) {"
@@ -453,7 +476,7 @@ nExprToC st (Lam param body) = do
           -- Clear self-names and forward-decls so inner lambdas capture normally
           bodyScope = (withScope st innerScope)
             { ncgSelfNames = Set.difference (ncgSelfNames st) (Set.fromList selfFvs)
-            , ncgForwardDecls = Set.empty, ncgForceCaptures = Nothing }
+            , ncgForwardDecls = Set.empty, ncgForceCaptures = Nothing, ncgTail = True }
       bodyC <- nExprToC bodyScope body
       addTopDef st $ unlines
         [ "static MiVal " ++ fnName ++ "(MiVal _arg, void *_env_raw) {"
@@ -494,7 +517,7 @@ nExprToC st (Lam param body) = do
           modifyIORef (ncgEnvPatches st) (patches ++)
           pure envAlloc
 
-nExprToC st (Record tag bindings) = do
+nExprToC0 st (Record tag bindings) = do
   let runtimeBs = filter (not . skipBinding) bindings
   tagVar <- internTag st (T.unpack tag)
   if null runtimeBs
@@ -527,11 +550,11 @@ nExprToC st (Record tag bindings) = do
           pure $ "mi_make_rec(" ++ tagVar ++ ", " ++ show n ++
                  ", " ++ namesArr ++ ", " ++ fieldsArr ++ ")"
 
-nExprToC st (FieldAccess e field) = do
+nExprToC0 st (FieldAccess e field) = do
   ec <- nExprToC st e
   pure $ "mi_struct_field(" ++ ec ++ ", " ++ cStringLit (T.unpack field) ++ ")"
 
-nExprToC st (With body bindings)
+nExprToC0 st (With body bindings)
   -- Tail-recursive loop: generated by Optimize.hs wrapTailRecBindings.
   -- Pattern: With (App...(Name "_f_loop") args...) [Binding "_f_loop" (Lam ...)]
   | Just (loopName, params, initArgs, loopBody) <- matchNativeTailLoop (With body bindings) = do
@@ -625,14 +648,14 @@ nExprToC st (With body bindings)
              glabel ++ ": " ++ gcCheck ++ gResultVar ++ " = " ++ bodyC ++ "; " ++
              rootPop ++ gResultVar ++ "; })"
 
-nExprToC st (With body bindings) = do
+nExprToC0 st (With body bindings) = do
   let runtimeBs = filter (not . skipBinding) bindings
   if null runtimeBs
     then nExprToC st body
     else do
       -- Use GCC statement expression: ({ MiVal v1 = ...; ...; body; })
-      (bindDecls, newScope, typedSt) <- emitBindings st runtimeBs
-      let bodyScope = withScope typedSt newScope
+      (bindDecls, newScope, typedSt) <- emitBindings (noTail st) runtimeBs
+      let bodyScope = (withScope typedSt newScope) { ncgTail = ncgTail st }
       bodyC <- nExprToC bodyScope body
       -- Save/restore root count so With binding roots don't accumulate in loops
       let nBindings = length runtimeBs
@@ -646,22 +669,22 @@ nExprToC st (With body bindings) = do
         else
           pure $ "({ " ++ concat bindDecls ++ bodyC ++ "; })"
 
-nExprToC st (Case (Name n) alts)
+nExprToC0 st (Case (Name n) alts)
   | not (Map.member n (ncgScope st))
   , not (Set.member n (ncgGlobals st))
   , not (T.null n), let c = T.head n, c >= 'a' && c <= 'z' =
     -- Case with free scrutinee variable acts as a lambda
     nExprToC st (Lam n (Case (Name n) alts))
-nExprToC st (Case scrut alts) = do
+nExprToC0 st (Case scrut alts) = do
   -- Detect the truthiness check pattern and emit efficient code
   case matchTruthiness scrut alts of
     Just (cond, thenBr, elseBr) -> do
-      condC <- emitCondCheck st cond
+      condC <- emitCondCheck (noTail st) cond
       thenC <- nExprToC st thenBr
       elseC <- nExprToC st elseBr
       pure $ "(" ++ condC ++ " ? " ++ thenC ++ " : " ++ elseC ++ ")"
     Nothing -> do
-      sc <- nExprToC st scrut
+      sc <- nExprToC (noTail st) scrut
       cid <- freshId st
       let scrutVar = "_cs_" ++ show cid
       altCodes <- mapM (nAltToC st scrutVar) alts
@@ -676,7 +699,7 @@ nExprToC st (Case scrut alts) = do
         else pure $ "({ MiVal " ++ scrutVar ++ " = mi_whnf(" ++ sc ++ "); " ++
              buildTernaryChain altCodes ++ "; })"
 
-nExprToC st (Thunk body) = do
+nExprToC0 st (Thunk body) = do
   -- A thunk is an MI_THUNK: a native function (and its captured
   -- variables) that mi_force calls to compute the value.
   cid <- freshId st
@@ -723,23 +746,23 @@ nExprToC st (Thunk body) = do
                maybe (cVarName fv) id (Map.lookup fv (ncgScope st)) ++ "; ") capturedFvs ++
              "(MiVal){.type = MI_THUNK, .as.native = {" ++ fnName ++ ", _te, " ++ show nCaptures ++ "}}; })"
 
-nExprToC st (ListLit es) = nExprToC st (listLitToCons es)
+nExprToC0 st (ListLit es) = nExprToC st (listLitToCons es)
   where
     listLitToCons [] = Record "Nil" []
     listLitToCons (x:xs) = Record "Cons" [mkBind "head" x, mkBind "tail" (listLitToCons xs)]
     mkBind n e = Binding { bindName = n, bindDomain = Value, bindParams = []
                          , bindBody = e, bindPos = Nothing }
 
-nExprToC _ (Error msg) =
+nExprToC0 _ (Error msg) =
   pure $ "(mi_error(NULL, " ++ cStringLit (T.unpack msg) ++ "), mi_int(0))"
 
-nExprToC _ (Import path) =
+nExprToC0 _ (Import path) =
   pure $ "mi_int(0) /* unresolved import: " ++ T.unpack path ++ " */"
 
-nExprToC st (Quote e) = nExprToC st e
-nExprToC st (Splice e) = nExprToC st e
+nExprToC0 st (Quote e) = nExprToC st e
+nExprToC0 st (Splice e) = nExprToC st e
 
-nExprToC st (CFunction hdr cname retTy paramTys stdImport) = do
+nExprToC0 st (CFunction hdr cname retTy paramTys stdImport) = do
   -- Reuse the standard codegen's FFI machinery (cfunctionToC).
   -- It generates mi_native(fn) closures with curried wrappers — exactly what we need.
   let hdrStr = T.unpack hdr
@@ -766,7 +789,7 @@ nExprToC st (CFunction hdr cname retTy paramTys stdImport) = do
   let cgSt = CGState (ncgNextId st) (ncgTopDefs st) (ncgIncludes st)
   cfunctionToC cgSt actualCName retTy paramTys
 
-nExprToC st (Namespace bindings) = do
+nExprToC0 st (Namespace bindings) = do
   -- Nested namespace: like With but without a distinct body
   let runtimeBs = filter (not . skipBinding) bindings
       -- The "body" is the last binding's name, or a record of all bindings
@@ -784,7 +807,7 @@ nExprToC st (Namespace bindings) = do
 -- | Generate a condition + body pair for one case alternative
 nAltToC :: NCGState -> String -> Alt -> IO (String, String)
 nAltToC st scrutVar (Alt pat guard body) = do
-  (cond, bindings) <- patternToC st scrutVar pat
+  (cond, bindings) <- patternToC (noTail st) scrutVar pat
   let newScope = Map.fromList [(T.pack k, v) | (k, v) <- bindings]
       bodyScope = withScope st newScope
   bodyC <- nExprToC bodyScope body
@@ -792,7 +815,7 @@ nAltToC st scrutVar (Alt pat guard body) = do
   case guard of
     Nothing -> pure (cond, bodyC)
     Just g -> do
-      guardC <- nExprToC bodyScope g
+      guardC <- nExprToC (noTail bodyScope) g
       pure ("(" ++ cond ++ " && mi_truthy(" ++ guardC ++ "))", bodyC)
 
 -- | Generate a tag match condition. Uses pointer comparison first (fast path
@@ -1032,7 +1055,7 @@ emitFlatFn st name allParams innerBody = do
   -- Compile body with tail call support if self-recursive
   bodyC <- if isSelfRec
     then nTailBodyToC bodyScope name (length allParams) paramCVars label innerBody
-    else nExprToC bodyScope innerBody
+    else nExprToC bodyScope { ncgTail = True } innerBody
 
   -- Emit flat function
   let envSetup = if null capturedNames

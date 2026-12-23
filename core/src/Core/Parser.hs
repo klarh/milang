@@ -7,7 +7,7 @@ import Data.Char (isUpper, isDigit)
 import Data.Void (Void)
 import Data.Maybe (fromMaybe)
 import qualified Data.Map.Strict as Map
-import Control.Monad.Reader (runReader, asks)
+import Control.Monad.Reader (runReader, asks, local)
 import Text.Megaparsec
 import Text.Megaparsec.Char
 import qualified Text.Megaparsec.Char.Lexer as L
@@ -202,9 +202,29 @@ pValueBinding ref = do
             Nothing -> body'
             Just bs
               | Nothing <- body', all isNamedBind bs -> Just (Record "" bs)
+              | Just f <- body', recordArgument f bs -> Just (App f (Record "" bs))
               | otherwise -> Just (With (fromMaybe (IntLit 0) body') bs)
       body''' <- pIndentedChildren ref body''
       pure $ Binding dom name params body''' (Just pos)
+
+-- | `x = f {a = 1}`: braces after a call are local bindings for it, unless
+-- the call uses none of them, in which case they would be pointless and
+-- are taken as a record argument. Names starting with _ are kept as local
+-- bindings (they are run for their effects).
+recordArgument :: Expr -> [Binding] -> Bool
+recordArgument f bs =
+  callLike f && not (null bs) && all isNamedBind bs
+  && not (any (\b -> "_" `T.isPrefixOf` bindName b) bs)
+  && not (any (\b -> mentions (bindName b) f) bs)
+  where
+    callLike e = case e of
+      Name _ -> True
+      FieldAccess x _ -> callLike x
+      App g _ -> callLike g
+      _ -> False
+    mentions n e = case e of
+      Name m -> m == n
+      _ -> any (mentions n) (exprChildren e)
 
 pBindOp :: Parser Domain
 pBindOp = (Value <$ try (string "=" <* notFollowedBy (oneOf ("+-*/^<>=!&|@%?:" :: String)) <* sc))
@@ -269,7 +289,13 @@ pBareExpr = do
   off <- getOffset
   ref <- L.indentLevel
   -- lines indented further than the statement continue it
-  e <- withFold ref pExpr
+  e0 <- withFold ref pExpr
+  -- a statement has no `{bindings}` clause, so a trailing record literal is
+  -- an argument: log.info lg {user = "ann"}
+  recArgs <- case e0 of
+    BinOp {} -> pure []
+    _ -> many (try pRecordArg)
+  let e = foldl App e0 recArgs
   mBlock <- optional (try (symbol "=>"))
   let name = T.pack ("_stmt_" ++ show off)
   case mBlock of
@@ -432,8 +458,18 @@ pApp ml = do
 
 pAppArg :: Bool -> Parser Expr
 pAppArg ml
-  | ml = (scn *> pAtomDotArg ml) <|> pAtomDotArg ml
-  | otherwise = pAtomDotArg ml
+  | ml = (scn *> pArg) <|> pArg
+  | otherwise = pAtomDotArg ml <|> try (pRecordArg <* lookAhead (pAtomDotArg ml <|> pRecordArg))
+  where
+    -- Inside ( ) or [ ] a record literal is an argument like any other.
+    -- Elsewhere `expr {bindings}` at the end of a binding gives expr local
+    -- bindings, so there a record argument needs another argument after it
+    -- (f {a = 1} x), or parentheses.
+    pArg = pAtomDotArg ml <|> pRecordArg
+
+-- | A record literal as a function argument: f {a = 1}
+pRecordArg :: Parser Expr
+pRecordArg = pAnonRecord >>= pDotChain
 
 pAtomDot :: Bool -> Parser Expr
 pAtomDot ml = do
@@ -477,11 +513,29 @@ pParens = do
   mop <- optional (try (pOperator <* scn <* symbol ")"))
   case mop of
     Just op -> pure $ Name op
-    Nothing -> do
+    Nothing -> noFold $ do
       e <- pExprML
       scn
+      -- (e -> Pat = body; Pat = body): a match inside an expression; the
+      -- alternatives may also go on separate lines
+      mAlts <- optional (try pParenAlts)
+      scn
       _ <- symbol ")"
-      pure e
+      pure (maybe e (Case e) mAlts)
+
+-- | Inside ( ) line breaks are handled explicitly, so a statement's line
+-- folding (continuation lines) is off: it would join an alternative's body
+-- with the next alternative.
+noFold :: Parser a -> Parser a
+noFold = local (\e -> e { peFold = Nothing })
+
+pParenAlts :: Parser [Alt]
+pParenAlts = do
+  _ <- symbol "->"
+  scn
+  first <- pMatchAlt
+  rest <- many (try (scn *> optional (symbol ";") *> scn *> pMatchAlt))
+  pure (first : rest)
 
 pThunk :: Parser Expr
 pThunk = symbol "~" *> (Thunk <$> pAtomDot False)

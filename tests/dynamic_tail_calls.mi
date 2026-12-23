@@ -1,0 +1,25 @@
+-- Tail calls through function values chosen at run time (a dispatch
+-- table, continuations) run in constant stack, natively as in the
+-- interpreter; and a recursive function stored in a list keeps if's
+-- branches lazy.
+stepA n = if (n == 0) 65 (dispatch (n % 3) (n - 1))
+stepB n = if (n == 0) 66 (dispatch (n % 2) (n - 1))
+table = [stepA, stepB]
+dispatch i n = (default stepA (head (drop i table))) n
+
+-- continuation-passing: every call is a tail call to a closure
+countCps n k = if (n == 0) (k 0) (countCps (n - 1) (\r -> k (r + 1)))
+
+-- a state machine whose states are records holding the next function
+machine = {
+  even = \n acc -> if (n == 0) acc (machine.odd (n - 1) (acc + 1))
+  odd = \n acc -> if (n == 0) acc (machine.even (n - 1) (acc + 2))
+}
+
+main world =
+  k = len world.argv * 1000000
+  world.io.println (stepA 5)
+  world.io.println (stepA k)
+  world.io.println (countCps 10 (\r -> r))
+  world.io.println (machine.even k 0)
+  0
