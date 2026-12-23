@@ -69,7 +69,7 @@ scanParseDecls src =
       case T.breakOn (key <> " = ") txt of
         (_, rest) | not (T.null rest) ->
           let afterEq = T.drop (T.length key + 3) rest
-          in Just . T.strip $ T.takeWhile (\c -> c /= ';' && c /= '}' && c /= '\n') afterEq
+          in Just . T.strip $ T.takeWhile (\c -> c /= ';' && c /= '}' && c /= ')' && c /= '\n') afterEq
         _ -> Nothing
 
     readInt t = case reads (T.unpack t) of { [(n,_)] -> Just n; _ -> Nothing }
@@ -125,6 +125,7 @@ pBindingsAt ref = try (pure <$> pDomainBinding ref Type "::")
              <|> try (pure <$> pDomainBinding ref Doc ":?")
              <|> try (pParseDomainBinding ref)
              <|> try (pDestructBinding ref)
+             <|> try pTupleDestruct
              <|> (pure <$> pValueBinding ref)
 
 -- | Parse an annotation-domain binding: name :: expr, name :~ expr, name :? expr
@@ -165,6 +166,22 @@ pDestructBinding _ref = do
         ) fields
   pure (tmpBind : fieldBinds)
 
+-- | Parse a tuple destructuring binding: (a, b) = expr
+pTupleDestruct :: Parser [Binding]
+pTupleDestruct = do
+  pos <- grabPos
+  off <- getOffset
+  _ <- symbol "("
+  names <- (scn *> (pIdentifier <|> symbol "_")) `sepEndBy1` (symbol "," <* scn)
+  scn
+  _ <- symbol ")"
+  _ <- symbol "="
+  body <- pExpr
+  let tmpName = T.pack ("_destruct_" ++ show off)
+  pure (Binding Value tmpName [] body (Just pos)
+        : [ Binding Value n [] (FieldAccess (Name tmpName) (T.pack ('_' : show i))) (Just pos)
+          | (i, n) <- zip [0 :: Int ..] names, n /= "_" ])
+
 pDestructField :: Parser (Text, Text)
 pDestructField = do
   skipBraceWhitespace
@@ -197,41 +214,8 @@ pValueBinding ref = do
       let body' = case mMatch of
             Just alts -> Just (Case (fromMaybe (IntLit 0) mBody) alts)
             Nothing   -> mBody
-      mWith <- optional (try pBraceWith)
-      let body'' = case mWith of
-            Nothing -> body'
-            Just bs
-              | Nothing <- body', all isNamedBind bs -> Just (Record "" bs)
-              | Just f <- body', recordArgument f bs -> Just (App f (Record "" bs))
-              | otherwise -> Just (With (fromMaybe (IntLit 0) body') bs)
-      body''' <- pIndentedChildren ref body''
-      pure $ Binding dom name params body''' (Just pos)
-
--- | `x = f {a = 1}`: braces after a call are local bindings for it, unless
--- the call uses none of them, in which case they would be pointless and
--- are taken as a record argument. Names starting with _ are kept as local
--- bindings (they are run for their effects).
-recordArgument :: Expr -> [Binding] -> Bool
-recordArgument f bs =
-  callLike f && not (null bs) && all isNamedBind bs
-  && not (any (\b -> "_" `T.isPrefixOf` bindName b) bs)
-  && not (any (\b -> mentions (bindName b) f) bs)
-  where
-    callLike e = case e of
-      Name _ -> True
-      FieldAccess x _ -> callLike x
-      App g _ -> callLike g
-      _ -> False
-    mentions n e = case e of
-      Name m -> m == n
-      _ -> any (mentions n) (exprChildren e)
-
--- | Braces after an expression: a record argument (see recordArgument),
--- otherwise local bindings
-withOrRecordArg :: Expr -> [Binding] -> Expr
-withOrRecordArg f bs
-  | recordArgument f bs = App f (Record "" bs)
-  | otherwise = With f bs
+      body'' <- pIndentedChildren ref body'
+      pure $ Binding dom name params body'' (Just pos)
 
 pBindOp :: Parser Domain
 pBindOp = (Value <$ try (string "=" <* notFollowedBy (oneOf ("+-*/^<>=!&|@%?:" :: String)) <* sc))
@@ -296,13 +280,7 @@ pBareExpr = do
   off <- getOffset
   ref <- L.indentLevel
   -- lines indented further than the statement continue it
-  e0 <- withFold ref pExpr
-  -- a statement has no `{bindings}` clause, so a trailing record literal is
-  -- an argument: log.info lg {user = "ann"}
-  recArgs <- case e0 of
-    BinOp {} -> pure []
-    _ -> many (try pRecordArg)
-  let e = foldl App e0 recArgs
+  e <- withFold ref pExpr
   mBlock <- optional (try (symbol "=>"))
   let name = T.pack ("_stmt_" ++ show off)
   case mBlock of
@@ -316,17 +294,82 @@ pBareExpr = do
 -- body, a trailing bare expression is the block's value; otherwise the named
 -- bindings form an implicit record (or 0 if there are none).
 buildScope :: [Binding] -> Maybe Expr -> Expr
-buildScope children mBody = case mBody of
-  Just body -> With body children
-  Nothing
-    | not (null children), not (isNamedBind (last children)) ->
-      With (Name (bindName (last children))) children
-    | otherwise ->
-      let named = filter isNamedBind children
-          -- Reference names from scope instead of duplicating expressions
-          refs = map (\b -> b { bindBody = Name (bindName b) }) named
-          result = if null named then IntLit 0 else Record "" refs
-      in With result children
+buildScope children mBody =
+  let body = case mBody of
+        Just e -> e
+        Nothing
+          | not (null children), not (isNamedBind (last children)) ->
+            Name (bindName (last children))
+          | otherwise ->
+            let named = filter isNamedBind children
+                -- Reference names from scope instead of duplicating expressions
+                refs = map (\b -> b { bindBody = Name (bindName b) }) named
+            in if null named then IntLit 0 else Record "" refs
+      (children', body') = rebindOuter children (Just body)
+  in With (fromMaybe body body') children'
+
+-- | In a block, a binding without parameters that uses its own name outside
+-- a lambda (x = x + 1, or {x = x} with a parameter x) means the outer
+-- binding of that name. Such a binding gets a fresh name for the rest of
+-- the block, so its own body sees the outer one. (A record built from the
+-- block keeps the field name x.)
+rebindOuter :: [Binding] -> Maybe Expr -> ([Binding], Maybe Expr)
+rebindOuter children mBody = foldl step (children, mBody) (zip [0 :: Int ..] children)
+  where
+    step (bs, body) (i, b)
+      | bindDomain b `elem` [Value, Lazy], null (bindParams b), isNamedBind b
+      , let n = bindName b, refersDirectly n (bindBody b) =
+          let fresh = "__outer" <> T.pack (show i) <> "_" <> n
+              ren x = renameName n fresh x
+              bs' = [ if j == i then c { bindName = fresh }
+                      else if n `elem` bindParams c then c
+                      else c { bindBody = ren (bindBody c) }
+                    | (j, c) <- zip [0 :: Int ..] bs ]
+          in (bs', fmap ren body)
+      | otherwise = (bs, body)
+
+-- | Whether an expression uses a name outside any lambda
+refersDirectly :: Text -> Expr -> Bool
+refersDirectly n e = case e of
+  Name m -> m == n
+  Lam _ _ -> False
+  Thunk _ -> False
+  With _ bs | any ((== n) . bindName) bs -> False
+  Namespace bs | any ((== n) . bindName) bs -> False
+  Quote _ -> False
+  _ -> any (refersDirectly n) (exprChildren e)
+
+-- | Rename the free uses of a name
+renameName :: Text -> Text -> Expr -> Expr
+renameName old new = go
+  where
+    go e = case e of
+      Name m | m == old -> Name new
+      BinOp o l r -> BinOp o (go l) (go r)
+      App f x -> App (go f) (go x)
+      Lam p b | p == old || lamParamName p == old -> e
+              | otherwise -> Lam p (go b)
+      Record t bs -> Record t (map field bs)
+      FieldAccess x f -> FieldAccess (go x) f
+      Namespace bs | binds bs -> e
+                   | otherwise -> Namespace (map field bs)
+      With b bs | binds bs -> e
+                | otherwise -> With (go b) (map field bs)
+      Case sc alts -> Case (go sc) [ if old `elem` patNames pat then a else Alt pat (fmap go g) (go body)
+                                   | a@(Alt pat g body) <- alts ]
+      Thunk x -> Thunk (go x)
+      ListLit xs -> ListLit (map go xs)
+      Quote x -> Quote x
+      Splice x -> Splice (go x)
+      _ -> e
+    binds bs = any ((== old) . bindName) bs
+    field b | old `elem` bindParams b = b
+            | otherwise = b { bindBody = go (bindBody b) }
+    patNames p = case p of
+      PVar v -> [v]
+      PRec _ fs -> concatMap (patNames . snd) fs
+      PList ps r -> concatMap patNames ps ++ maybe [] pure r
+      _ -> []
 
 -- ── Match alternatives ────────────────────────────────────────────
 
@@ -344,10 +387,8 @@ pGuardAlt = do
   cond <- pExpr
   _ <- symbol "="
   body <- pExpr
-  mWith <- optional (try pBraceWith)
-  let body' = maybe body (withOrRecordArg body) mWith
-      guard' = case cond of { Name "_" -> Nothing; _ -> Just cond }
-  pure $ Alt PWild guard' body'
+  let guard' = case cond of { Name "_" -> Nothing; _ -> Just cond }
+  pure $ Alt PWild guard' body
 
 pPatternAlt :: Parser Alt
 pPatternAlt = do
@@ -355,16 +396,7 @@ pPatternAlt = do
   mGuard <- optional (try (symbol "|" *> pExpr))
   _ <- symbol "="
   body <- pExpr
-  mWith <- optional (try pBraceWith)
-  let body' = maybe body (withOrRecordArg body) mWith
-  pure $ Alt pat mGuard body'
-
-pBraceWith :: Parser [Binding]
-pBraceWith = do
-  _ <- symbol "{"
-  bs <- pBraceBindings
-  _ <- symbol "}"
-  pure bs
+  pure $ Alt pat mGuard body
 
 -- ── Expressions ───────────────────────────────────────────────────
 
@@ -465,27 +497,12 @@ pApp ml = do
 
 pAppArg :: Bool -> Parser Expr
 pAppArg ml
-  | ml = (scn *> pArg) <|> pArg
-  | otherwise = pAtomDotArg ml <|> try (pRecordArg <* lookAhead (pAtomDotArg ml <|> pRecordArg))
-  where
-    -- Inside ( ) or [ ] a record literal is an argument like any other.
-    -- Elsewhere `expr {bindings}` at the end of a binding gives expr local
-    -- bindings, so there a record argument needs another argument after it
-    -- (f {a = 1} x), or parentheses.
-    pArg = pAtomDotArg ml <|> pRecordArg
-
--- | A record literal as a function argument: f {a = 1}
-pRecordArg :: Parser Expr
-pRecordArg = pAnonRecord >>= pDotChain
+  | ml = (scn *> pAtomDot ml) <|> pAtomDot ml
+  | otherwise = pAtomDot ml
 
 pAtomDot :: Bool -> Parser Expr
 pAtomDot ml = do
   e <- pAtomML ml
-  pDotChain e
-
-pAtomDotArg :: Bool -> Parser Expr
-pAtomDotArg ml = do
-  e <- pAtomNoRecordML ml
   pDotChain e
 
 pDotChain :: Expr -> Parser Expr
@@ -503,16 +520,13 @@ pAtomML :: Bool -> Parser Expr
 pAtomML ml = choice
   [ pParens, pListLit, pThunk, pQuote, pSplice, pImport
   , try pStringLit, try pFloatLit, pIntLit
-  , pLambdaML ml, try pUnionDecl, try pAnonRecord, pNameOrRecord
+  , pLambdaML ml, try pUnionDecl, pScope, pNameOrRecord
   ]
 
-pAtomNoRecordML :: Bool -> Parser Expr
-pAtomNoRecordML ml = choice
-  [ pParens, pListLit, pThunk, pQuote, pSplice, pImport
-  , try pStringLit, try pFloatLit, pIntLit
-  , pLambdaML ml, try pUnionDecl, pNameOrRecord
-  ]
-
+-- | Parentheses hold data: () is the empty record, (a = 1; b = 2) a record
+-- (its fields are computed in the enclosing scope, so they don't see each
+-- other), (a, b) and (a,) tuples (records with fields _0, _1, ...), (+) an
+-- operator, and (e) is e.
 pParens :: Parser Expr
 pParens = do
   _ <- symbol "("
@@ -521,14 +535,48 @@ pParens = do
   case mop of
     Just op -> pure $ Name op
     Nothing -> noFold $ do
-      e <- pExprML
-      scn
-      -- (e -> Pat = body; Pat = body): a match inside an expression; the
-      -- alternatives may also go on separate lines
-      mAlts <- optional (try pParenAlts)
-      scn
-      _ <- symbol ")"
-      pure (maybe e (Case e) mAlts)
+      emptyRec <- optional (symbol ")")
+      case emptyRec of
+        Just _ -> pure (Record "" [])
+        Nothing -> do
+          isRec <- startsField
+          if isRec then Record "" <$> pRecordBody else do
+            e <- pExprML
+            scn
+            mComma <- optional (symbol ",")
+            case mComma of
+              Just _ -> do
+                scn
+                rest <- pExprML `sepEndBy` (symbol "," *> scn)
+                scn
+                _ <- symbol ")"
+                pure (tupleRecord (e : rest))
+              Nothing -> do
+                -- (e -> Pat = body; Pat = body): a match inside an
+                -- expression; the alternatives may also go on separate lines
+                mAlts <- optional (try pParenAlts)
+                scn
+                _ <- symbol ")"
+                pure (maybe e (Case e) mAlts)
+
+-- | Whether a record's first field comes next: `name params =` or `name :=`
+startsField :: Parser Bool
+startsField = fmap (maybe False (const True)) $ optional $ try $ lookAhead $ do
+  _ <- pIdentifier
+  _ <- many (try pIdentifier)
+  void pBindOp
+
+-- | The fields of a record after its opening parenthesis, and the `)`
+pRecordBody :: Parser [Binding]
+pRecordBody = do
+  bs <- (skipBraceWhitespace *> pBraceBinding) `sepEndBy` pSep
+  skipBraceWhitespace
+  _ <- symbol ")"
+  pure bs
+
+-- | A tuple's record: fields _0, _1, ...
+tupleRecord :: [Expr] -> Expr
+tupleRecord es = Record "" [Binding Value (T.pack ('_' : show i)) [] e Nothing | (i, e) <- zip [0 :: Int ..] es]
 
 -- | Inside ( ) line breaks are handled explicitly, so a statement's line
 -- folding (continuation lines) is off: it would join an alternative's body
@@ -570,12 +618,29 @@ pListLit = do
   _ <- symbol "]"
   pure $ ListLit es
 
-pAnonRecord :: Parser Expr
-pAnonRecord = do
+-- | Braces are a scope, the one-line form of an indented block: bindings
+-- that see each other, bare expressions run in order, and the last bare
+-- expression is the value; with none, the value is the record of the
+-- bindings. {} is the empty record.
+pScope :: Parser Expr
+pScope = do
   _ <- symbol "{"
   bs <- pBraceBindings
   _ <- symbol "}"
-  pure $ Record "" bs
+  pure $ if null bs then Record "" []
+         else if independent bs then Record "" bs
+         else buildScope bs Nothing
+
+-- | Bindings none of which uses another: as a scope without a final
+-- expression they mean the same as a record of them, and are built as one
+independent :: [Binding] -> Bool
+independent bs =
+  all (\b -> isNamedBind b && bindDomain b == Value) bs
+  && not (any (\b -> any (\o -> bindName o /= bindName b && mentions (bindName o) (bindBody b)) bs) bs)
+  where
+    mentions n e = case e of
+      Name m -> m == n
+      _ -> any (mentions n) (exprChildren e)
 
 pUnionDecl :: Parser Expr
 pUnionDecl = do
@@ -618,7 +683,7 @@ pBraceBindings = do
   pure bs
 
 pBraceBindingOrDestruct :: Parser [Binding]
-pBraceBindingOrDestruct = try pBraceDestruct <|> try (pure <$> pBraceBinding) <|> try pBraceBareExpr
+pBraceBindingOrDestruct = try pBraceDestruct <|> try (skipBraceWhitespace *> pTupleDestruct) <|> try (pure <$> pBraceBinding) <|> try pBraceBareExpr
 
 pBraceBareExpr :: Parser [Binding]
 pBraceBareExpr = do
@@ -661,11 +726,9 @@ pBraceBinding = do
   dom <- pBindOp
   body <- pExpr
   mMatch <- optional (try pMatchArrow)
-  let body' = case mMatch of
+  let body'' = case mMatch of
         Just alts -> Case body alts
         Nothing   -> body
-  mWith <- optional (try pBraceWith)
-  let body'' = maybe body' (withOrRecordArg body') mWith
   body''' <- case body'' of
     Case scrut existingAlts -> do
       alts <- many $ try $ do
@@ -729,23 +792,21 @@ pLambdaML ml = do
   body <- if ml then pExprML else pExpr
   pure $ foldr Lam body params
 
+-- | A name; an uppercase name followed by a parenthesised record is a
+-- tagged record: Point (x = 1; y = 2), Empty ()
 pNameOrRecord :: Parser Expr
 pNameOrRecord = do
   n <- pAnyIdentifier
   if not (T.null n) && isUpper (T.head n)
     then do
-      mbs <- optional (try pBraceRecord)
+      mbs <- optional $ try $ do
+        _ <- symbol "("
+        scn
+        ([] <$ symbol ")") <|> (startsField >>= \ok -> if ok then pRecordBody else empty)
       case mbs of
         Just bs -> pure $ Record n bs
         Nothing -> pure $ Name n
     else pure $ Name n
-
-pBraceRecord :: Parser [Binding]
-pBraceRecord = do
-  _ <- symbol "{"
-  bs <- pBraceBindings
-  _ <- symbol "}"
-  pure bs
 
 -- ── Identifiers ───────────────────────────────────────────────────
 
@@ -796,6 +857,7 @@ pRegularBindingName = try $ do
   if not (T.null n) && isUpper (T.head n)
     then do
       _ <- lookAhead (try (symbol "=" *> symbol "{")
+                  <|> try (symbol "=" *> symbol "(" *> pure "(")
                   <|> try (symbol "=" *> pAnyIdentifier *> symbol "{" *> pure "{")
                   <|> try (symbol "=" *> pAnyIdentifier *> pure "")
                   <|> try (symbol "::" *> pure "")
@@ -808,13 +870,13 @@ pRegularBindingName = try $ do
 
 pPattern :: Parser Pat
 pPattern = choice
-  [ pPatRecord, pPatConstructor, pPatList
+  [ pPatTuple, pPatRecord, pPatConstructor, pPatList
   , pPatLitInt, pPatLitStr, pPatWild, pPatVar
   ]
 
 pPatAtom :: Parser Pat
 pPatAtom = choice
-  [ pPatRecord, pPatList, pPatLitInt, pPatLitStr, pPatWild
+  [ pPatTuple, pPatRecord, pPatList, pPatLitInt, pPatLitStr, pPatWild
   , try (between (symbol "(") (symbol ")") pPattern)
   , pPatVar
   ]
@@ -829,6 +891,16 @@ pPatRecord = try $ do
       _ <- symbol "}"
       pure $ PRec tag fields
     else fail "expected uppercase tag"
+
+-- | A tuple pattern: (p, q), (p,)
+pPatTuple :: Parser Pat
+pPatTuple = try $ do
+  _ <- symbol "("
+  first <- pPattern
+  _ <- symbol ","
+  rest <- pPattern `sepEndBy` symbol ","
+  _ <- symbol ")"
+  pure $ PRec "" (zip [T.pack ('_' : show i) | i <- [0 :: Int ..]] (first : rest))
 
 pPatList :: Parser Pat
 pPatList = try $ do

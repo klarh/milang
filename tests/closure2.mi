@@ -5,7 +5,7 @@
 apply f x = f x
 
 -- higher-order: return a closure
-make_adder n = adder { adder x = n + x }
+make_adder n = { adder x = n + x; adder }
 add3 = make_adder 3
 
 -- use it

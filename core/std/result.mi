@@ -25,12 +25,12 @@ _collect rs acc = rs ->
 _collectOne r rest acc = r -> Ok = _collect rest (Cons r.value acc); Err = r
 
 -- The values of the Ok results and the messages of the Err results:
--- {oks; errs}, each in order
-partition rs = _partition (reverse rs) ({oks = []; errs = []})
+-- (oks = …; errs = …), each in order
+partition rs = _partition (reverse rs) (oks = []; errs = [])
 _partition rs acc = rs ->
   Nil = acc
   Cons = _partition rs.tail (_partitionOne rs.head acc)
-_partitionOne r acc = r -> Ok = acc <- {oks = Cons r.value acc.oks}; Err = acc <- {errs = Cons r.msg acc.errs}
+_partitionOne r acc = r -> Ok = acc <- (oks = Cons r.value acc.oks); Err = acc <- (errs = Cons r.msg acc.errs)
 
 -- 1 for Ok, 0 for Err
 isOk r = r -> Ok = 1; Err = 0

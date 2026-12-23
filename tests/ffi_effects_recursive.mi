@@ -1,0 +1,19 @@
+-- C calls inside recursive functions are effects too: a call whose result
+-- is never used still runs, once
+c = import' "lib/ffi_counter.h" (src = "lib/ffi_counter.c")
+filled a done = a
+fill xs = xs ->
+  Nil = 0
+  Cons = fillNext xs.tail (c.ctr_next 0)
+fillNext rest done = fill rest
+-- mutual recursion
+ping n = if (n <= 0) 0 (pong (n - 1) (c.ctr_next 0))
+pong n done = ping n
+main world =
+  k = len world.argv
+  r = filled 7 (fill [1, 2, 3])
+  s = filled 8 (fill (slice [1, 2, 3] 0 (2 + k)))
+  world.io.println [r, s, c.ctr_get 0]
+  t = filled 9 (ping 4)
+  world.io.println [t, c.ctr_get 0]
+  0

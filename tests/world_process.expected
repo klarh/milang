@@ -1,7 +1,7 @@
 1
 Nothing
-Ok {value = hello from exec
-}
-Ok {value = it's; $HOME `x` *
-}
-Err {msg = Command exited with status 1}
+Ok (value = hello from exec
+)
+Ok (value = it's; $HOME `x` *
+)
+Err (msg = Command exited with status 1)

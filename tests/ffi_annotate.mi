@@ -1,8 +1,8 @@
 -- Test FFI annotation system: ffi object, ffi.struct, annotate option
-lib = import' "lib/ffi_annotate_test.h" ({
+lib = import' "lib/ffi_annotate_test.h" ((
   src = "lib/ffi_annotate_test.c"
   annotate = ann
-})
+))
 
 ann ffi ns = values =>
   ffi.struct "Point" |> ffi.field "x" "int32" |> ffi.field "y" "int32"

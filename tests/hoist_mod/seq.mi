@@ -1,0 +1,32 @@
+-- A module with private helpers, its own constructors, a nested import
+-- and parameters named like the importer's name for it (m)
+_in = import "inner.mi"
+
+Shape = {Circle r; Square side}
+
+area s = s ->
+  Circle = 3 * s.r * s.r
+  Square = s.side * s.side
+
+-- uses the module's constructors from inside the module
+unit k = if (k == 0) (Circle 1) (Square 1)
+grow m s = s ->
+  Circle = Circle (s.r + m)
+  Square = Square (s.side + m)
+
+-- recursive (with a helper), parameter named m
+next m = m.step 0
+from n = (step = \_ -> Just {val = n; rest = from (n + 1)})
+take n m = (step = \_ -> if (n <= 0) Nothing (_take n (next m)))
+_take n r = r ->
+  Nothing = Nothing
+  Just = Just {val = r.val.val; rest = take (n - 1) r.val.rest}
+toList m = _toList (next m)
+_toList r = r ->
+  Nothing = []
+  Just = Cons r.val.val (toList r.val.rest)
+
+doubled x = _in.double x
+
+hello :~ [console]
+hello world = world.io.println "hello from the module"

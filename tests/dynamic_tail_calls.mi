@@ -11,10 +11,10 @@ dispatch i n = (default stepA (head (drop i table))) n
 countCps n k = if (n == 0) (k 0) (countCps (n - 1) (\r -> k (r + 1)))
 
 -- a state machine whose states are records holding the next function
-machine = {
+machine = (
   even = \n acc -> if (n == 0) acc (machine.odd (n - 1) (acc + 1))
   odd = \n acc -> if (n == 0) acc (machine.even (n - 1) (acc + 2))
-}
+)
 
 main world =
   k = len world.argv * 1000000

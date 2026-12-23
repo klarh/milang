@@ -1,5 +1,5 @@
 -- Test that FFI functions returning pointers produce Maybe values
-lib = import' "lib/nullable_return.h" ({src = "lib/nullable_return.c"})
+lib = import' "lib/nullable_return.h" (src = "lib/nullable_return.c")
 
 unwrap x = x -> Just {_0} = _0
 

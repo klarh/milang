@@ -66,6 +66,7 @@ BR_EXPORT const char *br_rec_name(MiVal *v, int i) { return v->as.rec.names[i]; 
 BR_EXPORT MiVal *br_rec_field(MiVal *v, int i) { return br_box(v->as.rec.fields[i]); }
 BR_EXPORT void *br_get_ptr(MiVal *v) { return v->as.ptr; }
 BR_EXPORT void *br_raw_ptr(MiVal *v) { return mi_raw_ptr(*v); }
+BR_EXPORT const char *br_ptr_ctype(MiVal *v) { const char *t = mi_ptr_ctype(*v); return t ? t : ""; }
 BR_EXPORT int br_sized_width(MiVal *v) { return v->as.sized.width; }
 BR_EXPORT int br_sized_signed(MiVal *v) { return v->as.sized.is_signed; }
 BR_EXPORT int br_sized_isbig(MiVal *v) { return v->as.sized.is_big; }

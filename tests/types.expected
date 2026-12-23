@@ -5,7 +5,7 @@ mkPoint = <closure>
 classify = <closure>
 compute = <closure>
 triple = <closure>
-Shape = _module_ {Circle = <closure>, Rect = <closure>}
+Shape = _module_ (Circle = <closure>; Rect = <closure>)
 Circle = <closure>
 Rect = <closure>
 area = <closure>

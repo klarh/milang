@@ -1,10 +1,10 @@
 7
 10
-Just {val = Hello from custom lib!}
-lib = _module_ {add_ints = <closure>, greeting = <closure>, multiply = <closure>}
+Just (val = Hello from custom lib!)
+lib = _module_ (add_ints = <closure>; greeting = <closure>; multiply = <closure>)
 a = 7
 main1 = 0
 b = 10
 main2 = 0
-c = Just {val = Hello from custom lib!}
+c = Just (val = Hello from custom lib!)
 main3 = 0

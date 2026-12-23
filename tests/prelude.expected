@@ -12,10 +12,10 @@ has_9 = 0
 range_test = [1, 2, 3, 4, 5]
 range_empty = []
 zip_test = [[1, 10], [2, 20], [3, 30]]
-head_test = Just {val = 10}
-tail_test = Just {val = [20, 30]}
-last_test = Just {val = 30}
-init_test = Just {val = [10, 20]}
+head_test = Just (val = 10)
+tail_test = Just (val = [20, 30])
+last_test = Just (val = 30)
+init_test = Just (val = [10, 20])
 rev_test = [3, 2, 1]
 take_test = [1, 2]
 drop_test = [3, 4, 5]

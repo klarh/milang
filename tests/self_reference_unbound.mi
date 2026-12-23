@@ -1,0 +1,3 @@
+-- z = z + 1 means the outer z, and there is none
+h = {z = z + 1; z}
+main world = world.io.println h

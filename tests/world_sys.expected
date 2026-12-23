@@ -2,8 +2,8 @@
 1
 8
 1
-Ok {value = 0}
-Ok {value = [a.txt, b.txt, sub]}
+Ok (value = 0)
+Ok (value = [a.txt, b.txt, sub])
 size 5 file 1 dir 0
 file 0 dir 1
 error

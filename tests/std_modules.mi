@@ -12,7 +12,7 @@ main world =
   world.io.println (words "a b c")
   world.io.println (startsWith "hello" "he")
   world.io.println (curry (\p -> p.fst + p.snd) 3 4)
-  world.io.println (f.uncurry (\a b -> a * b) ({fst = 3; snd = 4}))
+  world.io.println (f.uncurry (\a b -> a * b) (fst = 3; snd = 4))
   world.io.println ((on (\a b -> a + b) len) "ab" "cde")
   world.io.println (take 3 (iterate (\x -> x * 2) k))
   r = maybe =>
@@ -20,4 +20,4 @@ main world =
     b = Just 4
     a + b
   world.io.println r
-  world.io.println (unfold (\n -> if (n > 3) Nothing (Just ({fst = n; snd = n + 1}))) k)
+  world.io.println (unfold (\n -> if (n > 3) Nothing (Just {fst = n; snd = n + 1})) k)

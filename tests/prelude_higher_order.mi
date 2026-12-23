@@ -15,10 +15,10 @@ main world =
 
   -- curry / uncurry
   assert "curry" 7 (curried_add 3 4)
-  assert "uncurry" 7 (uncurry (\a b -> a + b) ({fst = 3; snd = 4}))
+  assert "uncurry" 7 (uncurry (\a b -> a + b) (fst = 3; snd = 4))
 
   -- fst / snd
-  pair = {fst = 10; snd = 20}
+  pair = (fst = 10; snd = 20)
   assert "fst" 10 (fst pair)
   assert "snd" 20 (snd pair)
 

@@ -210,8 +210,11 @@ valsEqual a0 b0 = do
       | t1 /= t2 || length f1 /= length f2 -> pure False
       | otherwise -> allM (zip f1 f2)
     (VPtr p, VPtr q) -> pure (p == q)
+    (VExt k1 _ p, VExt k2 _ q) | not (isUninit k1), kind k1 == kind k2 -> pure (p == q)
     _ -> pure False
   where
+    isUninit k = k == "uninitialized"
+    kind = T.takeWhile (/= ':')
     allM [] = pure True
     allM (((n1, v1), (n2, v2)) : rest)
       | n1 /= n2 = pure False
@@ -366,18 +369,23 @@ formatB v0 = do
         Nothing
           | not (T.null tag) && null fs -> pure (B.byteString (TE.encodeUtf8 tag))
           | otherwise -> do
+              -- (x = 1; y = 2), a tuple (1, 2) or (1,), Tag (...), ()
+              let tuple = and [n == T.pack ('_' : show i) | (i, (n, _)) <- zip [0 :: Int ..] fs]
               parts <- mapM (\(n, fv) -> do
                          b <- formatB fv
-                         pure (B.byteString (TE.encodeUtf8 n) <> " = " <> b)) fs
-              let open = if T.null tag then "{" else B.byteString (TE.encodeUtf8 tag) <> " {"
-              pure (open <> mconcat (sepBy ", " parts) <> "}")
+                         pure (if tuple then b else B.byteString (TE.encodeUtf8 n) <> " = " <> b)) fs
+              let open = if T.null tag then "(" else B.byteString (TE.encodeUtf8 tag) <> " ("
+                  close = if tuple && length fs == 1 then ",)" else ")"
+              pure (open <> mconcat (sepBy (if tuple then ", " else "; ") parts) <> close)
     VFun _ _ -> pure "<closure>"
     VQFun _ _ -> pure "<closure>"
     VBuiltin _ _ -> pure "<closure>"
     VCFun _ _ -> pure "<closure>"
     VThunk _ -> pure "<closure>"
     VPtr p -> pure ("<ptr:" <> B.byteString (fmtPtr p) <> ">")
-    VExt _ _ raw -> pure ("<managed:" <> B.byteString (fmtPtr raw) <> ">")
+    VExt k _ raw
+      | "ptr:" `T.isPrefixOf` k -> pure ("<ptr:" <> B.byteString (fmtPtr raw) <> ">")
+      | otherwise -> pure ("<managed:" <> B.byteString (fmtPtr raw) <> ">")
   where
     sepBy _ [] = []
     sepBy s (x:xs) = x : concatMap (\y -> [s, y]) xs
@@ -587,6 +595,15 @@ prims =
       pure $ case v of
         VRec t _ -> VStr (TE.encodeUtf8 t)
         _ -> VStr ""
+  , Prim "pointerType" 1 $ \[v0] -> do
+      v <- forceV v0
+      -- (a nullable pointer from C arrives as Just p, as C accepts it)
+      inner <- case v of
+        VRec "Just" ((_, p) : _) -> forceV p
+        _ -> pure v
+      pure $ VStr $ case inner of
+        VExt k _ _ -> TE.encodeUtf8 (T.drop 1 (T.dropWhile (/= ':') k))
+        _ -> ""
   , Prim "typeOf" 1 $ \[v0] -> do
       v <- forceV v0
       pure $ VStr $ case v of

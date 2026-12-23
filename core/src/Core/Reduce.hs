@@ -1,8 +1,8 @@
 {-# LANGUAGE OverloadedStrings #-}
 module Core.Reduce
-  ( reduce, reduceWithEnv, Env, emptyEnv, builtinEnv
+  ( reduce, reduceProgram, reduceWithEnv, Env, emptyEnv, builtinEnv
   , Warning(..), warnings
-  , exprFreeVars, exprSize, isIfCase
+  , exprFreeVars, patVars, exprSize, isIfCase
   , envInsert, envMap, envLookup
   , substExpr
   , nativeBuiltinNames
@@ -77,6 +77,16 @@ envInsert n v env = env { envMap = Map.insert n v (envMap env)
 
 envDelete :: Text -> Env -> Env
 envDelete n env = env { envMap = Map.delete n (envMap env) }
+
+-- | Whether a name means the builtin of that name: not a definition, a
+-- parameter or a local binding that shadows it (a prelude copy, _S<n>_name,
+-- is the prelude's own use of the builtin)
+isBuiltinRef :: Env -> Text -> Bool
+isBuiltinRef env n
+  | stripShadowPrefix n /= n = True
+  | otherwise = case envLookup n env of
+      Just (Builtin _) -> True
+      _ -> False
 
 envIsRec :: Text -> Env -> Bool
 envIsRec n = Set.member n . envRec
@@ -283,9 +293,18 @@ isOperatorName t = not (T.null t) && T.all (`elem` ("+-*/^<>=!&|@%?:" :: String)
 -- | Top-level reduce: returns (reduced expr, warnings).
 -- Type/trait checking is integrated into the unified reduction pass.
 reduce :: Env -> Expr -> (Expr, [Warning])
-reduce env e = case e of
+reduce = reduceWith id
+
+-- | Reduce a whole program: like reduce, with its imported modules'
+-- functions hoisted to the top level (hoistModules). Not for a module
+-- being loaded, whose exports are taken from its own bindings.
+reduceProgram :: Env -> Expr -> (Expr, [Warning])
+reduceProgram = reduceWith hoistModules
+
+reduceWith :: ([Binding] -> [Binding]) -> Env -> Expr -> (Expr, [Warning])
+reduceWith prep env e = case e of
   Namespace _ ->
-    let allBs = expandSpreads (nsBindings e)
+    let allBs = prep (expandSpreads (nsBindings e))
         letNames = Set.fromList [bindName b | b <- allBs]
         envWithLet = env { envLetBound = Set.union letNames (envLetBound env) }
         env' = evalBindings maxDepth envWithLet allBs
@@ -407,10 +426,8 @@ reduceD d env (App f x) =
   -- make both calls)
   let pureArg = not (hasEffect env xr) in
   case f of
-    Name n    | pureArg, Just r <- tryBuiltin1 (stripShadowPrefix n) xr -> r
+    Name n    | pureArg, isBuiltinRef env n, Just r <- tryBuiltin1 (stripShadowPrefix n) xr -> r
     Builtin n | pureArg, Just r <- tryBuiltin1 n xr -> r
-    -- FieldAccess on builtins (e.g. p.len "hello" via import "prelude")
-    FieldAccess _ n | pureArg, Just r <- tryBuiltin1 n xr -> r
     _ -> case collectApp (App f x) of
       (Name n0, args) | n <- resolveAlias env n0, envIsRec n env ->
         let args' = map (reduceArg d env) (init args) ++ [xr]
@@ -464,9 +481,10 @@ reduceD d env (App f x) =
                         result = if nApply < length args'
                            then let base = reduceD d' env' body'
                                 in foldl (reduceApp d' env) base (drop nApply args')
-                           else let base = reduceD d' env' body'
-                                    remaining = drop nApply params
-                                in foldr Lam base remaining
+                           -- (the parameters still to come are bound by
+                           -- lambdas, reduced as such: a name in env equal
+                           -- to one of them must not reach the body)
+                           else reduceD d' env' (foldr Lam body' (drop nApply params))
                     -- Unrolling is speculative: keep it only when the call
                     -- finished at compile time. A recursion stopped by the
                     -- unroll limit (fold over a long list, sq 30, ...) would
@@ -526,6 +544,7 @@ reduceD d env (App f x) =
                      in reduceApp d env f' x'
           _       -> reduceApp d env f' xr
 
+
 reduceD d env (Lam p b)
   -- Quoted params: alpha-rename the real param name to prevent env capture.
   -- The body may contain $param (splice) which references the real name.
@@ -578,23 +597,13 @@ reduceD d env (With body bindings) =
       result = if null residualBs then body' else pruneDeadWith (With body' residualBs)
       in result
 
--- `Just {a = 1}` is Just applied to a record, not a Just with a field a:
--- when the tag is a constructor whose fields share no name with the braces,
--- the braces are its argument. (Point {x = 1; y = 2} still names Point's
--- fields; so does {_0 = ...}.)
+-- Point (y = 2; x = 1) for a declared constructor: its fields in the
+-- declared order, as Point 1 2 has them
 reduceD d env (Record tag bindings)
-  | bracesAreArgument env tag bindings
-  = case ctorFields env tag of
-      -- built directly (applying the constructor's lambda could capture:
-      -- its parameter names are the field names, e.g. Cons's tail)
-      -- (for more fields, a function taking the rest under fresh names)
-      Just (p : ps) ->
-        let rest = [(q, "_ctorArg" <> T.pack (show i)) | (q, i) <- zip ps [1 :: Int ..]]
-        in foldr (\(_, v) e -> Lam v e)
-                 (Record tag (mkBind p (reduceD d env (Record "" bindings))
-                              : [mkBind q (Name v) | (q, v) <- rest]))
-                 rest
-      _ -> reduceD d env (App (Name tag) (Record "" bindings))
+  | not (T.null tag), Just declared <- ctorFields env tag
+  , let given = map bindName bindings
+  , given /= declared, length given == length declared, all (`elem` given) declared
+  = Record tag [ reduceBind d env b | n <- declared, b <- bindings, bindName b == n ]
 reduceD d env (Record tag bindings) =
   Record tag (map (reduceBind d env) bindings)
 
@@ -825,10 +834,20 @@ evalSCC d env (AcyclicSCC b) =
 evalSCC _ env (CyclicSCC bs) =
   let recNames = Set.fromList (map bindName bs)
       env1 = env { envRec = Set.union recNames (envRec env) }
-  in foldl (\e b ->
-       let body = wrapLambda (bindParams b) (bindBody b)
-       in envInsert (bindName b) body e
-     ) env1 bs
+      env2 = foldl (\e b ->
+               let body = wrapLambda (bindParams b) (bindBody b)
+               in envInsert (bindName b) body e
+             ) env1 bs
+      -- A member that runs an effect (a C call, world, or a call of an
+      -- effectful function, including another member) is effectful; found
+      -- by fixpoint, since members call each other
+      markEffects e =
+        let new = [ bindName b | b <- bs, not (envIsImpure (bindName b) e)
+                  , not (isPureTrait (bindName b) e)
+                  , let body = wrapLambda (bindParams b) (bindBody b)
+                  , isWorldTainted e body || mayCallEffect e body ]
+        in if null new then e else markEffects (foldr envMarkImpure e new)
+  in markEffects env2
 
 -- ── Reduce a binding's body ──────────────────────────────────────
 
@@ -963,12 +982,6 @@ reduceApp _ _ (Record "Float'" [b]) val
   | Just w <- intVal (bindBody b), Just d <- floatVal val = SizedFloat d (fromInteger w)
   | Just w <- intVal (bindBody b), Just n <- intVal val   = SizedFloat (fromInteger n) (fromInteger w)
   | Just _ <- intVal (bindBody b) = val  -- Float coercion is a no-op at runtime
--- `Cons {a = 1} acc` reaching here unreduced: the braces are Cons's first
--- argument, as reduceD's Record case would have made them
-reduceApp d env (Record tag fields) arg
-  | bracesAreArgument env tag fields = case ctorFields env tag of
-      Just [p0, p1] -> Record tag [mkBind p0 (reduceD d env (Record "" fields)), mkBind p1 arg]
-      _ -> reduceD d env (App (App (Name tag) (Record "" fields)) arg)
 reduceApp _ _ (Record tag fields) arg =
   -- Auto-constructor application: extend record with positional field
   let idx = length fields
@@ -978,8 +991,8 @@ reduceApp _ _ (Record tag fields) arg =
   in Record tag (fields ++ [newField])
 -- A saturated builtin call on known values: computed with Core.Prim, the
 -- interpreter's own definitions.
-reduceApp _ _ f x
-  | (Name n, args) <- collectApp (App f x), Just r <- foldPrim (stripShadowPrefix n) args = r
+reduceApp _ env f x
+  | (Name n, args) <- collectApp (App f x), isBuiltinRef env n, Just r <- foldPrim (stripShadowPrefix n) args = r
 -- Builtin: tag extracts the tag name from a record
 reduceApp _ _ (Name "tag") (Record t _) = StringLit t
 -- Builtin: fields returns list of field values
@@ -1662,6 +1675,135 @@ expandSpreads bs = concatMap expand bs
     nsHash ns = abs $ foldl' (\h b -> h `xor` textHash (bindName b)) 0 ns
     textHash t = T.foldl' (\h c -> h * 31 + ord c) 0 t
 
+
+-- ── Hoisting imported modules ────────────────────────────────────
+
+-- | A module imported by name (m = import "...") is a namespace bound at
+-- the top level. Its functions refer to their siblings as free names, so
+-- each place one of them is inlined used to carry its own copy of every
+-- sibling it reaches (a module's private helpers were copied into each
+-- call site). Here each function of such a module becomes a top-level
+-- binding of its own, under a unique hidden name (_S<n>_M_name), and the
+-- module keeps an alias to it: everything inlined
+-- then refers to the one shared definition.
+--
+-- Only functions and values whose module dependencies are hoisted too
+-- move. Moved code uses hidden copies of the module's constructors (their
+-- tags are in their definitions, so the copies build the same records).
+-- Nested modules (imports inside a module) are hoisted in turn.
+--
+-- A module's copies of prelude helpers (_S<n>_fold, ...) are the same as
+-- the program's own, so its functions use those. Bindings named like a
+-- builtin (a module's own trim, which may call the builtin trim) stay in
+-- the module, where that name means what it did.
+hoistModules :: [Binding] -> [Binding]
+hoistModules bs0 = go Set.empty bs0
+  where
+    topNames = Set.fromList (map bindName bs0)
+    -- the prelude's copies, and its constructors (Just, Cons, ...)
+    shared n = n `Set.member` topNames
+      && ("_S" `T.isPrefixOf` n || maybe False (isUpper . fst) (T.uncons n))
+    -- (the reducer recognises builtins by name, also under a _S<n>_ prefix)
+    clashes n = n `Set.member` runtimeBuiltinNames
+    go done bs = case [b | b <- bs, isModule done b] of
+      [] -> bs
+      (m:_) ->
+        let (hoisted, m') = hoistOne m
+            bs' = concatMap (\b -> if bindName b == bindName m && bindDomain b == bindDomain m
+                                    then hoisted ++ [m'] else [b]) bs
+        in go (Set.insert (bindName m) done) bs'
+    isModule done b = bindDomain b == Value && null (bindParams b)
+      && not (bindName b `Set.member` done)
+      && case bindBody b of
+           Namespace ns -> not (any (hasModuleRef . bindBody) ns) && any movable ns
+           _ -> False
+    hasModuleRef e = any ("__mod_" `T.isPrefixOf`) (Set.toList (exprAllVars e))
+    movable d = bindDomain d `elem` [Value, Lazy] && isIdent (bindName d)
+    isIdent n = case T.uncons n of
+      Just (c, _) -> c == '_' || (c >= 'a' && c <= 'z')
+      Nothing -> False
+
+    hoistOne m = case bindBody m of
+      Namespace ns ->
+        let valueNames = Set.fromList [bindName d | d <- ns, bindDomain d `elem` [Value, Lazy], not (shared (bindName d))]
+            -- constructor functions and nullary constructors (not a union's
+            -- own binding, which would declare its constructors again)
+            ctorNames = Set.fromList [bindName d | d <- ns, bindDomain d `elem` [Value, Lazy]
+                                     , bindName d `Set.member` valueNames, isCtorDef d]
+            isCtorDef d = maybe False (isUpper . fst) (T.uncons (bindName d)) && case defOf d of
+              Lam _ _ -> True
+              Record t _ -> t == bindName d
+              _ -> False
+            defOf d = wrapLambda (bindParams d) (bindBody d)
+            deps = Map.fromList [(bindName d, Set.difference (Set.intersection valueNames (exprFreeVars (defOf d))) ctorNames)
+                                | d <- ns, movable d, not (shared (bindName d)), not (clashes (bindName d))]
+            -- the movable bindings all of whose module dependencies move too
+            settle cand =
+              let cand' = Set.filter (\n -> maybe False (`Set.isSubsetOf` cand) (Map.lookup n deps)) cand
+              in if cand' == cand then cand else settle cand'
+            moved = settle (Map.keysSet deps)
+            -- (_S<n>_M_: hidden like the prelude's copies, but not taken
+            -- for the prelude's own definitions, which _S<n>_ names are
+            -- by the optimizer and the builtin folding)
+            prefix = "_S" <> T.pack (show (modHash (bindName m) ns)) <> "_M_"
+            ren n = prefix <> n
+            -- in moved code: siblings by their new names, constructors
+            -- through the module
+            -- constructors are copied (a copy builds the same records: the
+            -- tag is in the definition), and stay in the module as they are
+            ctorBs = [ Binding (bindDomain d) (ren (bindName d)) [] (defOf d) (bindPos d)
+                     | d <- ns, bindDomain d `elem` [Value, Lazy], bindName d `Set.member` ctorNames ]
+            outside n = Name (ren n)
+            hoistedBs = [ Binding (bindDomain d) (ren (bindName d)) []
+                            (renameFree outside (Set.union moved ctorNames) (defOf d)) (bindPos d)
+                        | d <- ns, bindDomain d `elem` [Value, Lazy], bindName d `Set.member` moved ]
+            -- annotations (effects, docs, types) go with the moved binding
+            -- too, and stay on the module's name; a type naming one of the
+            -- module's own types is only checked there
+            annotBs = [ d { bindName = ren (bindName d) }
+                      | d <- ns, bindDomain d `notElem` [Value, Lazy], bindName d `Set.member` moved
+                      , bindDomain d /= Type || Set.null (Set.intersection ctorNames (exprAllVars (bindBody d))) ]
+            inner d
+              | bindDomain d `elem` [Value, Lazy], bindName d `Set.member` moved =
+                  d { bindParams = [], bindBody = Name (ren (bindName d)) }
+              | bindDomain d `elem` [Value, Lazy] =
+                  d { bindBody = renameFree (Name . ren) (Set.difference moved (Set.fromList (bindParams d))) (bindBody d) }
+              | otherwise = d
+        in if Set.null moved then ([], m)
+           else (ctorBs ++ hoistedBs ++ annotBs, m { bindBody = Namespace (map inner ns) })
+      _ -> ([], m)
+
+    modHash name ns = abs $ foldl' (\h b -> h `xor` textHash (bindName b)) (textHash ("module " <> name)) ns
+    textHash t = T.foldl' (\h c -> h * 31 + ord c) (7 :: Int) t
+
+-- | Replace the free occurrences of the given names (respecting every
+-- binder: lambda and binding parameters, With and namespace bindings,
+-- match patterns; record fields do not bind)
+renameFree :: (Text -> Expr) -> Set.Set Text -> Expr -> Expr
+renameFree ren names0 = go names0
+  where
+    go ns e | Set.null ns = e
+    go ns e = case e of
+      Name n | n `Set.member` ns -> ren n
+      App f x -> App (go ns f) (go ns x)
+      BinOp op l r -> BinOp op (go ns l) (go ns r)
+      Lam p b -> Lam p (go (Set.delete (lamParamName p) (Set.delete p ns)) b)
+      Record t bs -> Record t (map (goB ns) bs)
+      Namespace bs -> let ns' = Set.difference ns (Set.fromList (map bindName bs))
+                      in Namespace (map (goB ns') bs)
+      With b bs -> let ns' = Set.difference ns (Set.fromList (map bindName bs))
+                   in With (go ns' b) (map (goB ns') bs)
+      FieldAccess x f -> FieldAccess (go ns x) f
+      Case sc alts -> Case (go ns sc) (map (goAlt ns) alts)
+      Thunk x -> Thunk (go ns x)
+      ListLit xs -> ListLit (map (go ns) xs)
+      Quote x -> Quote (go ns x)
+      Splice x -> Splice (go ns x)
+      _ -> e
+    goB ns b = b { bindBody = go (Set.difference ns (Set.fromList (bindParams b))) (bindBody b) }
+    goAlt ns (Alt p g b) = let ns' = Set.difference ns (patVars p)
+                           in Alt p (fmap (go ns') g) (go ns' b)
+
 -- | Rename namespace-internal Name references in an expression.
 -- Only renames Name nodes where the name is in nsNames.
 -- Respects lambda parameter shadowing.
@@ -2219,6 +2361,7 @@ builtinTypeEnv = Map.fromList
   , ("fieldNames", TFun TAny (TUnion "List" ["Nil", "Cons"]))
   , ("tag",        TFun TAny TStr)
   , ("typeOf",     TFun TAny TStr)
+  , ("pointerType", TFun TAny TStr)
   , ("getField",   TFun TAny (TFun TStr TAny))
   , ("setField",   TFun TAny (TFun TStr (TFun TAny TAny)))
   ]
@@ -2697,7 +2840,12 @@ checkOperands tenv0 pos0 name expr0 = snd (go pos0 tenv0 0 expr0)
             App (App (Name "if") _) thenBr ->
               let thenTy = inferExprE tenv thenBr
                   elseTy = xty
-              in if thenTy /= TAny && elseTy /= TAny && not (differentCtors thenTy elseTy)
+                  -- if picks one of two values: records of different
+                  -- shapes are fine (the caller sees whichever it gets)
+                  records = case (thenTy, elseTy) of
+                    (TRecord _ _, TRecord _ _) -> True
+                    _ -> False
+              in if thenTy /= TAny && elseTy /= TAny && not records && not (differentCtors thenTy elseTy)
                  then snd (checkCompatWith Map.empty pos name thenTy elseTy)
                  else []
             _ -> []
@@ -2804,6 +2952,7 @@ typeCheckBindings env bindings =
       -- Only check value/lazy bindings, not annotation bindings
       valueBinds = filter (\b -> bindDomain b == Value || bindDomain b == Lazy) bindings
       origWarns = concatMap (checkTypeBinding tenv localAnnots) valueBinds
+                  ++ concatMap (ctorLiteralWarns env) valueBinds
       -- Also check reduced bodies for operand errors: after inlining,
       -- composition type mismatches (e.g. 2 * toString(...)) become visible.
       reducedWarns = concatMap (\b ->
@@ -2812,6 +2961,38 @@ typeCheckBindings env bindings =
             checkOperands tenv (bindPos b) (bindName b) val
           _ -> []) valueBinds
   in origWarns ++ reducedWarns
+
+-- | `Tag (fields)` for a declared constructor names exactly its fields:
+-- Rect (width = 3; height = 4) is Rect 3 4; a missing or unknown field is
+-- an error. (A tag that was never declared takes any fields.)
+ctorLiteralWarns :: Env -> Binding -> [Warning]
+ctorLiteralWarns env b =
+  [ TypeWarning (bindPos b) (bindName b) msg
+  | (Record tag bs, local) <- universe Map.empty (bindBody b), not (T.null tag), not (null bs)
+  , Just declared <- [maybe (ctorFields env tag) id (Map.lookup tag local)]
+  , let given = map bindName bs
+        missing = filter (`notElem` given) declared
+        unknown = filter (`notElem` declared) given
+  , msg <- [ tag <> ": missing field " <> T.intercalate ", " missing | not (null missing) ]
+        ++ [ tag <> ": no field " <> T.intercalate ", " unknown
+             <> (if null declared then " (it has no fields)" else " (its fields are " <> T.intercalate ", " declared <> ")")
+           | not (null unknown) ] ]
+  where
+    -- each expression with the constructors declared by enclosing blocks
+    -- (Nothing: a local binding of that name that is not a constructor)
+    universe local e =
+      let local' = case e of
+            With _ bs -> declares local bs
+            Namespace bs -> declares local bs
+            _ -> local
+      in (e, local') : case e of
+           Quote _ -> []
+           _ -> concatMap (universe local') (exprChildren e)
+    declares local bs = foldl (\m d -> Map.insert (bindName d) (ctorOf d) m) local
+      [ d | d <- bs, Just (c, _) <- [T.uncons (bindName d)], isUpper c, bindDomain d == Value ]
+    ctorOf d = case collectLams (bindBody d) of
+      (_, Record t fs) | t == bindName d -> Just (map bindName fs)
+      _ -> Nothing
 
 isPreludePos :: Maybe SrcPos -> Bool
 isPreludePos (Just pos) = "<prelude>" `isPrefixOf` srcFile pos
@@ -3232,6 +3413,7 @@ resolveAlias env = go (16 :: Int)
       _ -> n
 
 -- | Whether exprSize e > n, without walking more of e than needed.
+
 sizeExceeds :: Int -> Expr -> Bool
 sizeExceeds n e = go [e] 0
   where
@@ -3414,19 +3596,6 @@ recordLike _ = False
 preludeCtorFields :: Map.Map Text [Text]
 preludeCtorFields = Map.fromList
   [("Cons", ["head", "tail"]), ("Just", ["val"]), ("Ok", ["value"]), ("Err", ["msg"])]
-
--- | `Tag {..}` where Tag is a constructor none of whose fields the braces
--- name: Tag applied to the record (see reduceD's Record case).
-bracesAreArgument :: Env -> Text -> [Binding] -> Bool
-bracesAreArgument env tag bindings
-  | Just (params@(_:_)) <- ctorFields env tag =
-      not (null bindings)
-      && all (\b -> null (bindParams b) && bindDomain b `elem` [Value, Lazy]) bindings
-      && not (any (\b -> bindName b `elem` params || positional (bindName b)) bindings)
-  | otherwise = False
-  where positional t = case T.uncons t of
-          Just ('_', rest) -> not (T.null rest) && T.all isDigit rest
-          _ -> False
 
 -- | The fields of a constructor in scope (Just -> ["val"]), if tag names one.
 -- The prelude's are known even before their definitions are in scope.

@@ -3,7 +3,7 @@
 -- latest when the program exits.  A value still in use is never finalized.
 -- (The interpreter finalizes at exit; native code also during the loop.)
 
-ffi = import' "lib/gc_count_ffi.h" ({src = "lib/gc_count_ffi.c"})
+ffi = import' "lib/gc_count_ffi.h" (src = "lib/gc_count_ffi.c")
 
 pad = join "" (map (\_ -> "................................") (range 0 128))
 

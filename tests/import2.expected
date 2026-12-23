@@ -1,6 +1,6 @@
 314.159
 12
-geo = _module_ {math = _module_ {pi = 3.14159, tau = 6.28318, circle_area = <closure>}, circle_area = <closure>, rect_area = <closure>}
+geo = _module_ (math = _module_ (pi = 3.14159; tau = 6.28318; circle_area = <closure>); circle_area = <closure>; rect_area = <closure>)
 a1 = 314.159
 main1 = 0
 a2 = 12

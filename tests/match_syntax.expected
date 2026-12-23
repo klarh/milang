@@ -1,4 +1,4 @@
-Shape = _module_ {Circle = <closure>, Rect = <closure>, Point = Point}
+Shape = _module_ (Circle = <closure>; Rect = <closure>; Point = Point)
 Circle = <closure>
 Rect = <closure>
 Point = Point

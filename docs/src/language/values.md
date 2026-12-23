@@ -86,11 +86,12 @@ See the [Lists](lists.md) chapter for the full prelude API.
 
 ## Records
 
-A record is a set of named `fields` enclosed in braces and separated by `;` or
-newlines.
+A record is a set of named `fields` in parentheses, separated by `;` or
+newlines. Comma-separated values in parentheses, `(1, "a")`, are a tuple: a
+record whose fields are named by position.
 
 ```milang,run
-point = {x = 3; y = 4}
+point = (x = 3; y = 4)
 access = point.x + point.y
 ```
 

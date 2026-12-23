@@ -3,10 +3,10 @@
 {unfold} = import "std/list"
 
 -- Count down from 5
-countdown = unfold (\n -> if (n <= 0) Nothing (Just ({fst = n; snd = n - 1}))) 5
+countdown = unfold (\n -> if (n <= 0) Nothing (Just {fst = n; snd = n - 1})) 5
 
 -- Generate range via unfold
-gen_range = unfold (\n -> if (n > 4) Nothing (Just ({fst = n * 10; snd = n + 1}))) 1
+gen_range = unfold (\n -> if (n > 4) Nothing (Just {fst = n * 10; snd = n + 1})) 1
 
 main world =
   io = world.io

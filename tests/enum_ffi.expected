@@ -3,4 +3,4 @@
 2
 0
 20
-Just {val = green}
+Just (val = green)

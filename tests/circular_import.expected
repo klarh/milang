@@ -2,8 +2,8 @@ hello
 goodbye
 hello goodbye
 hello and goodbye
-a = _module_ {b = _module_ {a = <closure>, farewell = goodbye, combined = hello and goodbye}, greeting = hello, combined = hello goodbye}
-b = _module_ {a = <closure>, farewell = goodbye, combined = hello and goodbye}
+a = _module_ (b = _module_ (a = <closure>; farewell = goodbye; combined = hello and goodbye); greeting = hello; combined = hello goodbye)
+b = _module_ (a = <closure>; farewell = goodbye; combined = hello and goodbye)
 main1 = 0
 main2 = 0
 main3 = 0

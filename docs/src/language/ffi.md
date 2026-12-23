@@ -54,7 +54,7 @@ The result is a record whose `fields` are the C functions declared in the header
 If you only need a few functions, or need to attach compilation options, use the `import'` form:
 
 ```milang,run
-m = import' "math.h" ({})
+m = import' "math.h" (())
 result = m.cos 0.0
 ```
 
@@ -63,7 +63,7 @@ result = m.cos 0.0
 For your own C libraries, tell the compiler which source files to compile alongside the generated code:
 
 ```milang
-lib = import' "mylib.h" ({src = "mylib.c"})
+lib = import' "mylib.h" (src = "mylib.c")
 answer = lib.add_ints 3 4
 ```
 
@@ -88,17 +88,17 @@ The options record passed to `import'` supports several `fields`:
 Example with multiple options:
 
 ```milang
-lib = import' "mylib.h" ({
+lib = import' "mylib.h" ((
   sources = ["mylib.c", "helpers.c"]
   flags = "-O2"
   include = "vendor/include"
-})
+))
 ```
 
 Using pkg-config for a system library:
 
 ```milang
-json = import' "json-c/json.h" ({pkg = "json-c"})
+json = import' "json-c/json.h" (pkg = "json-c")
 ```
 
 ## Selective Function Imports
@@ -106,10 +106,10 @@ json = import' "json-c/json.h" ({pkg = "json-c"})
 When importing large system headers (e.g., `<SDL2/SDL.h>`), the compiler generates bindings for every visible function — often thousands from transitive includes. Use `filter` to import only the functions you need:
 
 ```milang
-sdl = import' "<SDL2/SDL.h>" ({
+sdl = import' "<SDL2/SDL.h>" ((
   filter = ["SDL_Init", "SDL_CreateWindow", "SDL_DestroyWindow", "SDL_Quit"]
   flags = "-lSDL2"
-})
+))
 
 sdl.SDL_Init sdl.SDL_INIT_VIDEO
 ```
@@ -133,9 +133,9 @@ int my_func(int x) { return x + 1; }  /* hidden from milang's parser */
 ```
 
 ```milang
-lib = import' "mylib.h" ({
+lib = import' "mylib.h" ((
   cc_flags = "-DMYLIB_IMPL"
-})
+))
 ```
 
 Without `cc_flags`, the implementation section stays hidden from milang's parser (correct), but gcc also doesn't see it, requiring a separate `.c` trigger file. With `cc_flags`, gcc gets `-DMYLIB_IMPL` so it compiles the implementation, while milang only sees the declarations.
@@ -191,11 +191,11 @@ double vec2_dot(Vec2 a, Vec2 b);
 ```
 
 ```milang
-v = import' "vec.h" ({src = "vec.c"})
+v = import' "vec.h" (src = "vec.c")
 
-a = {x = 1.0; y = 2.0}
-b = {x = 3.0; y = 4.0}
-result = v.vec2_add a b    -- {x = 4.0, y = 6.0}
+a = (x = 1.0; y = 2.0)
+b = (x = 3.0; y = 4.0)
+result = v.vec2_add a b    -- (x = 4.0; y = 6.0)
 dot = v.vec2_dot a b       -- 11.0
 ```
 
@@ -212,7 +212,7 @@ int color_value(Color c);
 ```
 
 ```milang
-c = import' "color.h" ({src = "color.c"})
+c = import' "color.h" (src = "color.c")
 
 c.RED                    -- 0
 c.GREEN                  -- 1
@@ -245,10 +245,10 @@ Both decimal and hexadecimal integer constants are supported. Non-integer `#defi
 For C libraries where the compiler needs more information than the header alone provides — struct constructors, out-parameters, or opaque type accessors — use the `annotate` option. The annotation function receives a compiler-provided `ffi` object and the imported namespace:
 
 ```milang
-lib = import' "point.h" ({
+lib = import' "point.h" ((
   src = "point.c"
   annotate = ann
-})
+))
 
 ann ffi ns = values =>
   ffi.struct "Point" |> ffi.field "x" "int32" |> ffi.field "y" "int32"
@@ -279,7 +279,7 @@ ann ffi ns = values =>
   ffi.out "point_components" |> ffi.param 1 "int32" |> ffi.param 2 "int32"
 ```
 
-This transforms `point_components(point, &out1, &out2)` into a function that returns `{out1 = ..., out2 = ...}`. Parameter indices are 0-based positions in the C function signature.
+This transforms `point_components(point, &out1, &out2)` into a function that returns `(out1 = ...; out2 = ...)`. Parameter indices are 0-based positions in the C function signature.
 
 For out-parameters that are opaque pointers (e.g., union types or structs you don't want to map field-by-field), use `"ptr:TypeName"` as the ctype:
 
@@ -312,7 +312,7 @@ bytes (`""` when the pointer is NULL). The length parameter is no longer an
 argument. `ffi.free "fname"` calls a C function (here `free`) on the pointer
 once the bytes are copied; leave it out when the memory belongs to the C
 library. Other out-parameters can be added with `ffi.param`, as for
-`ffi.out`; the result is then `{value = bytes; out3 = ...}`.
+`ffi.out`; the result is then `(value = bytes; out3 = ...)`.
 
 A returned `char*` is normally `Maybe Str` (`Nothing` for NULL). For a
 function that never returns NULL, `ffi.nonnull` makes the result a plain
@@ -334,6 +334,33 @@ lib.SDL_RenderCopy renderer texture Nothing Nothing
 ```
 
 Non-`Nothing` values are passed as normal pointers. This works for all pointer parameters automatically — no annotation is needed.
+
+### Pointer Types
+
+A pointer returned by a C function remembers the type its header gives it:
+`Db *db_open(...)` returns a pointer to `Db` (`const`, `struct` and the like
+do not count, so `const struct Db *` is the same type). A parameter declared
+as a pointer to a named type only accepts a pointer to that type, or one
+whose type is not known; anything else stops the program with an error
+naming the function and both types, instead of handing C the wrong memory:
+
+```
+db_close: expected a pointer to Db, got a pointer to Stmt
+```
+
+Pointers to `void` and to primitive types (`long *`, `uint8_t *`, ...) carry
+no type and are not checked: such pointers are usually buffers that C code
+converts freely. `gc_manage` keeps the type of the pointer it wraps, and
+`pointerType p` gives it (`""` when there is none).
+
+To have your own handles checked, declare them as named, incomplete types
+rather than `void *`:
+
+```c
+typedef struct Db Db;          /* defined only in the .c file */
+Db *db_open(const char *path);
+void db_close(Db *db);
+```
 
 ### Opaque Type Annotations
 
@@ -382,7 +409,7 @@ long apply_twice(IntFn f, long x);
 ```
 
 ```milang
-cb = import' "callback.h" ({src = "callback.c"})
+cb = import' "callback.h" (src = "callback.c")
 
 cb.apply_fn (\x -> x * 2) 21        -- 42
 cb.apply_twice (\x -> x + 1) 0      -- 2
@@ -424,7 +451,7 @@ By default, pointers returned from C functions are **unmanaged** — they become
 Use the `gc_manage` builtin to associate a pointer with a finalizer function. The garbage collector will automatically call the finalizer when the value becomes unreachable:
 
 ```milang
-ffi = import' "mylib.h" ({src = "mylib.c"})
+ffi = import' "mylib.h" (src = "mylib.c")
 
 -- Wrap the pointer with its free function
 obj = gc_manage (ffi.myobj_create 42) ffi.myobj_free

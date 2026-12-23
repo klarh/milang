@@ -631,8 +631,9 @@ wrapMutualGroup :: [Binding] -> [Binding] -> [Binding]
 wrapMutualGroup grpBs allBs =
   let names = map bindName grpBs
       -- (named like the reducer's internal copies, _S<n>_..., so it is not
-      -- listed among a script's results)
-      loopName = "_S0_" <> T.intercalate "_" names <> "_loop"
+      -- listed among a script's results; after the group's first member,
+      -- which is unique in its scope: all the names made long C names)
+      loopName = "_S0_" <> head names <> "_loop" <> T.pack (show (length names))
       tagParam = "_mtag"
 
       -- The loop takes as many params as the largest member. They get fresh

@@ -1,5 +1,5 @@
 a, 1688890, b
-Just {val = h}
+Just (val = h)
 
 -1
 a0b0c

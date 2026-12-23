@@ -20,12 +20,12 @@ Each syntactic form maps to a specific record `tag`:
 
 | Syntax | Quoted form |
 |---|---|
-| `#42` | `Int {val = 42}` |
-| `#"hello"` | `Str {val = "hello"}` |
-| `#x` | `Var {name = "x"}` |
-| `#(f x)` | `App {fn = Var {name = "f"}; arg = Var {name = "x"}}` |
-| `#(a + b)` | `Op {op = "+"; left = ...; right = ...}` |
-| `#(\x -> x)` | `Fn {param = "x"; body = ...}` |
+| `#42` | `Int (val = 42)` |
+| `#"hello"` | `Str (val = "hello")` |
+| `#x` | `Var (name = "x")` |
+| `#(f x)` | `App (fn = Var (name = "f"); arg = Var (name = "x"))` |
+| `#(a + b)` | `Op (op = "+"; left = ...; right = ...)` |
+| `#(\x -> x)` | `Fn (param = "x"; body = ...)` |
 
 Because quoted ASTs are ordinary records you can inspect their `fields`, pass them
 to functions, and build new ASTs by constructing records directly.
@@ -44,7 +44,7 @@ Splicing a quoted literal round-trips back to its value. More usefully, you can
 build AST records by hand and splice them:
 
 ```milang,run
-ast = Op {op = "*"; left = Int {val = 6}; right = Int {val = 7}}
+ast = Op (op = "*"; left = Int (val = 6); right = Int (val = 7))
 answer = $ast
 ```
 
@@ -56,19 +56,19 @@ generation — there is no runtime cost.
 
 ```milang,run
 -- Macro: double an expression (x + x)
-double_ast expr = Op {op = "+"; left = expr; right = expr}
+double_ast expr = Op (op = "+"; left = expr; right = expr)
 r1 = $(double_ast #5)
 
 -- Macro: negate (0 - x)
-negate_ast expr = Op {op = "-"; left = Int {val = 0}; right = expr}
+negate_ast expr = Op (op = "-"; left = Int (val = 0); right = expr)
 r2 = $(negate_ast #42)
 ```
 
 Macros compose — you can pass one macro's output as another's input:
 
 ```milang,run
-double_ast expr = Op {op = "+"; left = expr; right = expr}
-negate_ast expr = Op {op = "-"; left = Int {val = 0}; right = expr}
+double_ast expr = Op (op = "+"; left = expr; right = expr)
+negate_ast expr = Op (op = "-"; left = Int (val = 0); right = expr)
 r = $(double_ast (negate_ast #7))
 ```
 
@@ -80,7 +80,7 @@ transform code structurally:
 ```milang
 -- Swap the arguments of a binary operator
 swap_op ast = ast ->
-  Op {op = op; left = l; right = r} = Op {op = op; left = r; right = l}
+  Op {op = op; left = l; right = r} = Op (op = op; left = r; right = l)
   _ = ast
 ```
 

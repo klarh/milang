@@ -1,8 +1,8 @@
 -- std/function: small combinators.
 --   {on; curry} = import "std/function"
 
--- Turn a function of a {fst; snd} pair into a two-argument function, and back
-curry f a b = f ({fst = a; snd = b})
+-- Turn a function of a (fst = …; snd = …) pair into a two-argument function, and back
+curry f a b = f (fst = a; snd = b)
 uncurry f pair = f pair.fst pair.snd
 
 -- Apply a binary function to the results of g: (compare `on` len) a b

@@ -1,5 +1,5 @@
 -- Positional field access on named records
-pt = Point {x = 10; y = 20}
+pt = Point (x = 10; y = 20)
 px = pt._0
 py = pt._1
 

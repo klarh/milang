@@ -16,16 +16,16 @@ add a b = a + b
 For richer documentation, use a record with `fields` like `summary`, `params`, and `returns`:
 
 ```milang
-distance :? {
+distance :? (
   summary = "Squared distance between two points"
-  params = {
+  params = (
     x1 = "First x coordinate"
     y1 = "First y coordinate"
     x2 = "Second x coordinate"
     y2 = "Second y coordinate"
-  }
+  )
   returns = "The squared distance as a number"
-}
+)
 distance x1 y1 x2 y2 = (x2 - x1)**2 + (y2 - y1)**2
 ```
 
@@ -50,7 +50,7 @@ add :? "Add two numbers"
 add :: Num : Num : Num
 add a b = a + b
 
-distance :? {summary = "Squared distance"; returns = "Num"}
+distance :? (summary = "Squared distance"; returns = "Num")
 distance x1 y1 x2 y2 = (x2 - x1)**2 + (y2 - y1)**2
 
 main world =

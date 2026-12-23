@@ -1,8 +1,8 @@
 -- Test ffi_opaque: opaque types with accessor functions
-lib = import' "lib/ffi_opaque_test.h" ({
+lib = import' "lib/ffi_opaque_test.h" ((
   src = "lib/ffi_opaque_test.c"
   annotate = ann
-})
+))
 
 ann ffi ns = values =>
   ffi.opaque "Event" |> ffi.accessor "type" "int32" |> ffi.accessor "detail.code" "int32" |> ffi.accessor "detail.value" "int32"

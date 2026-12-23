@@ -27,8 +27,8 @@ main world =
   assert msg expected actual = if (expected == actual) 0 (io.println ("FAIL: " + msg + " expected " + (toString expected) + " got " + (toString actual)))
 
   -- Shape matching
-  assert "circle" 75 (process_shape (Circle {r = 5}))
-  assert "rect" 20 (process_shape (Rect {w = 4; h = 5}))
+  assert "circle" 75 (process_shape (Circle (r = 5)))
+  assert "rect" 20 (process_shape (Rect (w = 4; h = 5)))
 
   -- List describe
   assert "empty" "empty" (describe [])

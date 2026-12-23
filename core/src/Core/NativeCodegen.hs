@@ -36,6 +36,7 @@ data NCGState = NCGState
   , ncgEnvPatches :: IORef [(String, String, String)]  -- deferred env patches: (envTypeName, fieldName, valueExpr)
   , ncgTags     :: IORef (Set.Set String) -- interned record tag strings
   , ncgFlatFns  :: IORef (Map.Map Text (String, Int))  -- milang name → (flatFnCName, arity)
+  , ncgCFuns    :: IORef (Map.Map String String)  -- C function signature → its wrapper's closure
   , ncgCurrentFlatFn :: Maybe Text     -- name of function whose flat body we're compiling
   , ncgDeopt :: Maybe String           -- inside an unboxed int loop: label to jump to on overflow
   , ncgForceCaptures :: Maybe [Text]   -- next Lam: use exactly these captures (a flat fn's env)
@@ -52,6 +53,7 @@ newNCGState = do
   patches <- newIORef []
   tags <- newIORef Set.empty
   flatFns <- newIORef Map.empty
+  cfuns <- newIORef Map.empty
   pure NCGState
     { ncgNextId = nid
     , ncgTopDefs = defs
@@ -65,6 +67,7 @@ newNCGState = do
     , ncgEnvPatches = patches
     , ncgTags = tags
     , ncgFlatFns = flatFns
+    , ncgCFuns = cfuns
     , ncgCurrentFlatFn = Nothing
     , ncgDeopt = Nothing
     , ncgForceCaptures = Nothing
@@ -772,22 +775,30 @@ nExprToC0 st (CFunction hdr cname retTy paramTys stdImport) = do
   let usesWchar t = case t of { CPtr name -> name == "wchar_t"; _ -> False }
   when (usesWchar retTy || any usesWchar paramTys) $
     addInclude st "#include <wchar.h>"
-  -- Handle struct accessor pattern: __acc:StructType:field.path
-  actualCName <- case T.stripPrefix "__acc:" cname of
-    Just spec -> do
-      let (structType, rest) = T.breakOn ":" spec
-          fieldPath = T.drop 1 rest
-      cid <- freshId st
-      let fnName = "mi_acc_" ++ show cid
-          accExpr = "((" ++ T.unpack structType ++ "*)_p)->" ++ T.unpack fieldPath
-          fnDef = "static inline " ++ cRetTypeName retTy ++ " " ++ fnName ++
-                  "(void *_p) {\n  return (" ++ cRetTypeName retTy ++ ")(" ++ accExpr ++ ");\n}\n\n"
-      addTopDef st fnDef
-      pure fnName
-    Nothing -> pure (T.unpack cname)
-  -- Create a CGState adapter sharing our IORefs
-  let cgSt = CGState (ncgNextId st) (ncgTopDefs st) (ncgIncludes st)
-  cfunctionToC cgSt actualCName retTy paramTys
+  -- One wrapper per C function and signature, however many places use it
+  -- (a module's C calls are inlined at every use)
+  let key = show (hdr, cname, retTy, paramTys)
+  known <- Map.lookup key <$> readIORef (ncgCFuns st)
+  case known of
+    Just closure -> pure closure
+    Nothing -> do
+      -- Handle struct accessor pattern: __acc:StructType:field.path
+      actualCName <- case T.stripPrefix "__acc:" cname of
+        Just spec -> do
+          let (structType, rest) = T.breakOn ":" spec
+              fieldPath = T.drop 1 rest
+          cid <- freshId st
+          let fnName = "mi_acc_" ++ show cid
+              accExpr = "((" ++ T.unpack structType ++ "*)_p)->" ++ T.unpack fieldPath
+              fnDef = "static inline " ++ cRetTypeName retTy ++ " " ++ fnName ++
+                      "(void *_p) {\n  return (" ++ cRetTypeName retTy ++ ")(" ++ accExpr ++ ");\n}\n\n"
+          addTopDef st fnDef
+          pure fnName
+        Nothing -> pure (T.unpack cname)
+      let cgSt = CGState (ncgNextId st) (ncgTopDefs st) (ncgIncludes st)
+      closure <- cfunctionToC cgSt actualCName retTy paramTys
+      modifyIORef (ncgCFuns st) (Map.insert key closure)
+      pure closure
 
 nExprToC0 st (Namespace bindings) = do
   -- Nested namespace: like With but without a distinct body

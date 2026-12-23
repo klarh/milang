@@ -6,8 +6,8 @@ one arg
 2
 [7]
 10
-Just {val = {a = 1}}
-Just {val = 2}
+Just (val = (a = 1))
+Just (val = 2)
 3
-Rect {w = 2, h = 3}
-Circle {r = {radius = 1}}
+Rect (w = 2; h = 3)
+Circle (r = (radius = 1))

@@ -60,8 +60,8 @@ Operators as functions and functions as operators:
 ## Records
 
 ```text
--- Anonymous record
-point = {x = 3; y = 4}
+-- Anonymous record: parentheses hold data
+point = (x = 3; y = 4)
 
 -- Field access
 point.x                       -- 3
@@ -70,7 +70,7 @@ point.x                       -- 3
 point._0                      -- 3 (first field)
 
 -- Record update
-point2 = point <- {x = 10}      -- {x = 10, y = 4}
+point2 = point <- (x = 10)      -- (x = 10; y = 4)
 
 -- Nested access
 world.io.println              -- chained field access
@@ -79,14 +79,11 @@ world.io.println              -- chained field access
 {x; y} = point               -- binds x=3, y=4
 {myX = x; myY = y} = point   -- binds myX=3, myY=4
 
--- Parsing gotcha
--- When passing a record literal directly as an argument you may need to parenthesize
--- the literal or bind it to a name to avoid parse ambiguity. For example:
---   -- may need parentheses
---   getField ({a = 1}) "a"
---   -- or bind first
---   r = {a = 1}
---   getField r "a"
+-- Tuples: records with positional fields _0, _1, ...
+pair = (1, "a")              -- pair._0 is 1
+single = (5,)                -- one element: trailing comma
+(n, s) = pair                -- tuple destructuring
+()                           -- the empty record
 ```
 
 ## ADTs (Algebraic Data Types)
@@ -97,8 +94,8 @@ Uppercase bindings with braces declare tagged constructors:
 Shape = {Circle radius; Rect width height}
 
 -- Creates constructors:
-c = Circle 5              -- {radius = 5} tagged "Circle"
-r = Rect 3 4              -- {width = 3, height = 4} tagged "Rect"
+c = Circle 5              -- Circle (radius = 5)
+r = Rect 3 4              -- Rect (width = 3; height = 4)
 
 -- Named fields also work:
 Shape = {Circle {radius}; Rect {width; height}}
@@ -154,7 +151,7 @@ makeVec x y =
   dx = x ** 2
   dy = y ** 2
   sumSquares = dx + dy
--- Returns: {dx = 49, dy = 9, sumSquares = 58}
+-- Returns: (dx = 49; dy = 9; sumSquares = 58)
 
 -- Bare expressions in scopes evaluate for effect, not included in record
 main world =
@@ -162,10 +159,11 @@ main world =
   world.io.println "world"       -- effect: prints, result discarded
 ```
 
-Inline scopes use braces:
+Braces are the one-line form of an indented block:
 
 ```milang
-f x = result { doubled = x * 2; result = doubled + 1 }
+f x = {doubled = x * 2; doubled + 1}     -- last bare expression is the value
+v = {a = 1; b = a + 1}                     -- no final expression: (a = 1; b = 2)
 ```
 
 ## IO & the World
@@ -207,22 +205,22 @@ x = math.square 5
 lib = import "https://example.com/lib.mi"
 
 -- URL import with sha256 pinning (required)
-lib = import' "https://example.com/lib.mi" ({sha256 = "a1b2c3..."})
+lib = import' "https://example.com/lib.mi" (sha256 = "a1b2c3...")
 
 -- C header import (auto-parses function signatures)
 m = import "/usr/include/math.h"
 x = m.sin 1.0
 
 -- C header with source file linking
-lib = import' "mylib.h" ({src = "mylib.c"})
+lib = import' "mylib.h" (src = "mylib.c")
 
 -- C header with extended options
-lib = import' "mylib.h" ({
+lib = import' "mylib.h" ((
   sources = ["a.c", "b.c"]
   flags = "-O2"
   include = "include"
   pkg = "libpng"
-})
+))
 ```
 
 Binding names are always lowercase. Uppercase names are reserved for type
@@ -252,14 +250,14 @@ server :~ [console, fs.read, fs.write]
 
 -- Documentation domain (:?) — human-readable docs
 add :? "Add two numbers"
-add :? {summary = "Add two numbers"; params = {a = "First"; b = "Second"}}
+add :? (summary = "Add two numbers"; params = (a = "First"; b = "Second"))
 add :? """
   Add two numbers together.
   Returns their sum.
   """
 
 -- Parse domain (:!) — operator precedence/associativity
-(+) :! {prec = 6; assoc = Left}
+(+) :! (prec = 6; assoc = Left)
 
 -- All domains can coexist on one binding:
 distance :? "Euclidean distance"
@@ -331,7 +329,7 @@ f #param = $param       -- auto-quote param: compiler quotes arg at call site
 - `std/monad` — `monad`, `maybe`
 
 ### Record introspection
-- `fields r` — list of `{name, value}` records
+- `fields r` — list of `(name = …; value = …)` records
 - `fieldNames r` — list of field name strings
 - `tag r` — constructor `tag` string (or "")
 - `getField r name` — dynamic field access; returns `Just value` if present, otherwise `Nothing`.

@@ -35,8 +35,8 @@ r8 = apply add1 10
 r9 = compose double add1 3
 
 /* Polymorphic HOF used at different types */
-map_pair :: (a : b) : a : a : {fst = b; snd = b}
-map_pair f x y = {fst = f x; snd = f y}
+map_pair :: (a : b) : a : a : (fst = b; snd = b)
+map_pair f x y = (fst = f x; snd = f y)
 
 r10 = map_pair double 3 4
 r11 = map_pair (\s -> s + "!") "hi" "bye"

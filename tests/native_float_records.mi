@@ -2,7 +2,7 @@
 -- Tests record creation, field access, pattern matching with floats
 
 -- Record with float fields
-make_point x y = {x = x; y = y}
+make_point x y = (x = x; y = y)
 
 -- Pattern match on record with float fields
 distance_sq p = p.x * p.x + p.y * p.y
@@ -11,18 +11,18 @@ distance_sq p = p.x * p.x + p.y * p.y
 classify_point p = if (distance_sq p > 100.0) "far" (if (distance_sq p > 1.0) "near" "origin")
 
 -- Record update with float
-move_point p dx dy = {x = p.x + dx; y = p.y + dy}
+move_point p dx dy = (x = p.x + dx; y = p.y + dy)
 
 -- List of records with float fields processed by fold
 sum_distances points = fold (\acc p -> acc + distance_sq p) 0.0 points
 
 -- Nested records with floats
-make_line p1 p2 = {start = p1; end_ = p2}
+make_line p1 p2 = (start = p1; end_ = p2)
 line_length_sq l = distance_sq (make_point (l.end_.x - l.start.x) (l.end_.y - l.start.y))
 
 -- Record with mixed int/float fields
-make_particle pos vel mass = {pos = pos; vel = vel; mass = mass; age = 0}
-step_particle p dt = ({pos = new_pos; vel = p.vel; mass = p.mass; age = p.age + 1})
+make_particle pos vel mass = (pos = pos; vel = vel; mass = mass; age = 0)
+step_particle p dt = (pos = new_pos; vel = p.vel; mass = p.mass; age = p.age + 1)
   new_pos = make_point (p.pos.x + p.vel.x * dt) (p.pos.y + p.vel.y * dt)
 
 -- Simulate N steps

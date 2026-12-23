@@ -114,8 +114,8 @@ elements. `[first, ...rest]` matches one or more elements, binding the `tail`:
 ```milang,run
 xs = [10, 20, 30, 40]
 result = xs ->
-  [a, b, ...rest] = {first = a; second = b; rest = rest}
-  [] = {first = 0; second = 0; rest = []}
+  [a, b, ...rest] = (first = a; second = b; rest = rest)
+  [] = (first = 0; second = 0; rest = [])
 ```
 
 An empty-list pattern matches `[]` (`Nil`):

@@ -8,7 +8,7 @@
 -- Actual (native): "native codegen: unbound variable: n0"
 -- Actual (interp): "unbound variable: _f_g_f" or similar
 
-arr_ffi = import' "lib/mini_array.h" ({})
+arr_ffi = import' "lib/mini_array.h" (())
 arr_new cap = arr_ffi.mini_array_new cap
 arr_length a = arr_ffi.mini_array_len a
 

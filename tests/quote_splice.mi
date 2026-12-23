@@ -16,19 +16,19 @@ q4 = #(#5)
 r4 = $($q4)
 
 /* Dynamic AST construction */
-ast1 = Op {op = "+"; left = Int {val = 10}; right = Int {val = 20}}
+ast1 = Op (op = "+"; left = Int (val = 10); right = Int (val = 20))
 r5 = $ast1
 
 /* AST construction function — a simple macro */
-mk_add a b = Op {op = "+"; left = a; right = b}
+mk_add a b = Op (op = "+"; left = a; right = b)
 r6 = $(mk_add #3 #4)
 
 /* Macro: double an expression */
-mk_double expr = Op {op = "*"; left = expr; right = Int {val = 2}}
+mk_double expr = Op (op = "*"; left = expr; right = Int (val = 2))
 r7 = $(mk_double #21)
 
 /* Macro: negate */
-mk_negate expr = Op {op = "-"; left = Int {val = 0}; right = expr}
+mk_negate expr = Op (op = "-"; left = Int (val = 0); right = expr)
 r8 = $(mk_negate #7)
 
 /* Compose macros */
@@ -39,7 +39,7 @@ q_op = #(1 + 2)
 op_name = q_op._0
 
 /* Splice of lambda-constructed AST */
-mk_mul a b = Op {op = "*"; left = a; right = b}
+mk_mul a b = Op (op = "*"; left = a; right = b)
 r10 = $(mk_mul (mk_add #2 #3) #4)
 
 main world =

@@ -1,23 +1,23 @@
 -- Test record operations: creation, field access, nested records, record update
 
-point = {x = 10; y = 20}
+point = (x = 10; y = 20)
 
 -- Nested records
-person = {name = "Alice"; address = {city = "NYC"; zip = 10001}}
+person = (name = "Alice"; address = (city = "NYC"; zip = 10001))
 
 -- Record update with <-
-moved = point <- {x = 30}
+moved = point <- (x = 30)
 
 -- Function returning record
-make_pair a b = {fst = a; snd = b}
+make_pair a b = (fst = a; snd = b)
 
 -- Record with computed fields
-make_stats lst = {
+make_stats lst = (
   total = sum lst
   count = len lst
   first = default 0 (head lst)
   last_val = default 0 (last lst)
-}
+)
 
 main world =
   io = world.io

@@ -4,7 +4,7 @@
 safe_div a b = if (b == 0) ~0 ~(a / b)
 
 -- Lazy field in record
-lazy_record = {eager = 1 + 2; lazy_val = ~(10 * 10)}
+lazy_record = (eager = 1 + 2; lazy_val = ~(10 * 10))
 
 main world =
   io = world.io

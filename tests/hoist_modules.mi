@@ -1,0 +1,18 @@
+-- Imported modules' functions are hoisted to the top level (shared, not
+-- copied into each call site); what they mean must not change: private
+-- helpers, constructors, nested imports, effect annotations and names
+-- that are also the importer's.
+m = import "hoist_mod/seq.mi"
+
+main world =
+  k = len world.argv
+  world.io.println (m.area (m.unit (k - 1)))
+  world.io.println (m.area (m.unit k))
+  world.io.println (m.area (m.grow 2 (m.Circle k)))
+  world.io.println (m.area (m.grow k (m.unit (k - 1))))
+  world.io.println (m.from k |> m.take 4 |> m.toList)
+  world.io.println (m.toList (m.take 3 (m.from 10)))
+  world.io.println (m.doubled (20 + k))
+  world.io.println (toString (m.Square 3))
+  m.hello world
+  0

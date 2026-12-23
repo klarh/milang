@@ -1,5 +1,5 @@
 -- Test enum constant exposure via FFI
-ffi = import' "lib/enum_ffi.h" ({src = "lib/enum_ffi.c"})
+ffi = import' "lib/enum_ffi.h" (src = "lib/enum_ffi.c")
 
 main world =
   -- Enum constants exposed as integer values

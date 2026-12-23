@@ -9,7 +9,7 @@
 -- Requires a runtime-dynamic list (via FFI) to prevent partial eval from
 -- inlining the mutual recursion away.
 
-arr_ffi = import' "lib/mini_array.h" ({})
+arr_ffi = import' "lib/mini_array.h" (())
 
 arr_from_list xs = result
   result = arr_ffi.mini_array_new (len xs)

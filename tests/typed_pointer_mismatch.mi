@@ -1,0 +1,8 @@
+-- Passing a pointer known to point to one C type where the header asks for
+-- another is an error, not undefined behaviour in the C function.
+c = import' "lib/typed_ptr.h" (src = "lib/typed_ptr.c")
+
+main world =
+  lbl = c.label_new "hi"
+  world.io.println (c.counter_next lbl)
+  0

@@ -30,7 +30,7 @@ import Options.Applicative
 import Core.Syntax
 import Core.Parser (parseProgram, parseExpr)
 import Text.Megaparsec (errorBundlePretty)
-import Core.Reduce (reduce, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, substExpr)
+import Core.Reduce (reduce, reduceProgram, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, patVars, substExpr)
 import Core.Eval (runInterpreted)
 import Core.FFIBridge (ffiHooks)
 import Core.Optimize (optimize)
@@ -42,6 +42,7 @@ import Core.Remote (fetchRemote, hashFile, hashBytes, isURL, urlDirName, resolve
 import Core.Version (version)
 import Core.IR (exprToJSON)
 import Core.Doc (renderDoc)
+import Core.TestRunner (TestOpts(..), cmdTest)
 
 -- | Link info accumulated during import resolution
 data LinkInfo = LinkInfo
@@ -84,6 +85,7 @@ data Command
   | CmdReduce ReduceOpts
   | CmdPin PinOpts
   | CmdDoc DocOpts
+  | CmdTest TestOpts
   | CmdRepl
 
 data GlobalOpts = GlobalOpts
@@ -165,9 +167,23 @@ commandParser = hsubparser
        (progDesc "Add sha256 hashes to URL imports"))
   <> command "doc" (info docParser
        (progDesc "Write Markdown reference docs for a module (:? docs, or the -- comments above each binding)"))
+  <> command "test" (info testParser
+       (progDesc "Run a project's tests: test_*.mi files, and NAME.mi with NAME.expected or NAME.mi.errors"))
   <> command "repl" (info (pure CmdRepl <**> helper)
        (progDesc "Interactive REPL"))
   )
+
+testParser :: Parser Command
+testParser = fmap CmdTest $ TestOpts
+  <$> many (argument str (metavar "PATH..." <> help "Test files or directories to search (default: .)"))
+  <*> switch (long "interpret" <> help "Run the tests with the interpreter")
+  <*> option auto (short 'j' <> long "jobs" <> metavar "N" <> value 4 <> showDefault
+        <> help "Tests to run at once")
+  <*> option auto (short 't' <> long "timeout" <> metavar "SECS" <> value 120 <> showDefault
+        <> help "Time allowed for each test")
+  <*> many (strOption (long "exclude" <> metavar "NAME" <> help "Skip directories with this name"))
+  <*> switch (long "verbose" <> help "List every test, not only failures")
+  <*> pure []
 
 runParser :: Parser Command
 runParser = fmap CmdRun $ RunOpts
@@ -259,6 +275,10 @@ main = do
     CmdReduce opts  -> cmdReduce cc nc opts
     CmdPin opts     -> cmdPin cc nc opts
     CmdDoc opts     -> cmdDoc opts
+    CmdTest opts    -> cmdTest opts { testGlobal = concat
+                         [ ["--no-cache" | nc], ["--no-ffi" | optNoFfi gopts]
+                         , ["--no-remote-ffi" | optNoRemoteFfi gopts]
+                         , maybe [] (\c -> ["--cc", c]) (optCC gopts) ] }
     CmdRepl         -> cmdRepl
 
 -- | milang doc: Markdown for one module, from its source alone (no
@@ -367,7 +387,7 @@ loadAndReduce cc noCache file = do
   ast <- loadAndParse file
   (resolved, li) <- resolveImports cc noCache file ast
   let withPrelude = injectPrelude True resolved
-      (reduced, ws) = reduce builtinEnv withPrelude
+      (reduced, ws) = reduceProgram builtinEnv withPrelude
       -- Filter out prelude-origin errors
       userWarns = filter (not . isPreludeWarning) ws
       -- Dedup and format errors
@@ -397,7 +417,7 @@ unboundNameErrors (Namespace bs) = go Set.empty perBinding
       , maybe False (not . ("<prelude>" `isPrefixOf`) . srcFile) (bindPos b)
       , not (hasMeta (bindBody b))
       , let names = filter isCheckable . Set.toList $
-              Set.difference (Set.difference (exprFreeVars (wrapLams (bindParams b) (bindBody b))) topNames) knownNames
+              unboundIn (Set.union topNames knownNames) Set.empty (wrapLams (bindParams b) (bindBody b))
       ]
     -- Report each name once, at its first binding: inlining copies a
     -- function's body (and its bad reference) into its callers.
@@ -424,6 +444,41 @@ unboundNameErrors (Namespace bs) = go Set.empty perBinding
       Splice _ -> True
       _ -> any hasMeta (exprChildren e)
 unboundNameErrors _ = []
+
+-- | The names an expression uses that no enclosing binding provides.  A
+-- binding without parameters that uses its own name outside a lambda means
+-- the outer binding of that name (x = x + 1), so there it is only bound if
+-- an enclosing scope binds it; `pending` holds such names until a lambda,
+-- inside which they mean the binding itself.
+unboundIn :: Set.Set T.Text -> Set.Set T.Text -> Expr -> Set.Set T.Text
+unboundIn bound pending expr = case expr of
+  Name n | Set.member n bound -> Set.empty
+         | otherwise -> Set.singleton n
+  Lam p b -> unboundIn (Set.insert p (Set.insert (lamParamName p) (Set.union bound pending))) Set.empty b
+  Thunk e -> unboundIn (Set.union bound pending) Set.empty e
+  With e bs -> scope e bs
+  Namespace bs -> scope (IntLit 0) bs
+  Record _ bs -> Set.unions [unboundIn (Set.union bound (Set.fromList (bindParams b))) pending (bindBody b) | b <- runtime bs]
+  Case sc alts -> Set.union (unboundIn bound pending sc) $ Set.unions
+    [ Set.unions (unboundIn bound' pending body : maybe [] (pure . unboundIn bound' pending) g)
+    | Alt pat g body <- alts, let bound' = Set.union bound (patVars pat) ]
+  Quote _ -> Set.empty
+  Splice _ -> Set.empty
+  _ -> Set.unions (map (unboundIn bound pending) (exprChildren expr))
+  where
+    runtime bs = [b | b <- bs, bindDomain b `elem` [Value, Lazy]]
+    scope e bs =
+      let defined = Set.fromList (map bindName (runtime bs))
+          inner = Set.union bound defined
+          one b
+            | null (bindParams b) =
+                let n = bindName b
+                    outerHas = Set.member n bound
+                    bound' = if outerHas then inner else Set.delete n inner
+                    pending' = if outerHas then pending else Set.insert n pending
+                in unboundIn bound' pending' (bindBody b)
+            | otherwise = unboundIn (Set.union inner (Set.fromList (bindParams b))) pending (bindBody b)
+      in Set.unions (unboundIn inner pending e : map one (runtime bs))
 
 -- | Check if a warning originates from the prelude
 isPreludeWarning :: Warning -> Bool
@@ -581,7 +636,7 @@ moduleRefName path = "__mod_" <> T.pack (map sanitize path) <> "__"
   where sanitize '/' = '_'; sanitize '.' = '_'; sanitize '-' = '_'; sanitize c = c
 
 resolveExpr :: ResCtx -> String -> Expr -> IO Expr
--- Handle import' "path" ({opts}) — 2-arg import with options
+-- Handle import' "path" (opts) — 2-arg import with options
 resolveExpr ctx dir (App (App (Name "import'") (StringLit path)) (Record _ opts)) = do
   let pathStr = T.unpack path
       sha256  = extractSha256 opts
@@ -1104,8 +1159,8 @@ cmdPin cc noCache opts = do
           unless (null failed && null stuck) exitFailure
 
 -- | Rewrite a source text to add sha256 to an import:
---   import "url"            → import' "url" ({sha256 = "hash"})
---   import' "url" ({opts})  → import' "url" ({sha256 = "hash"; opts})
+--   import "url"            → import' "url" (sha256 = "hash")
+--   import' "url" (opts)    → import' "url" (sha256 = "hash"; opts)
 -- An import' whose record already has a sha256 is left alone.
 pinImport :: T.Text -> String -> String -> T.Text
 pinImport src url hash = addToRecords (T.replace importPat replacement src)
@@ -1114,7 +1169,7 @@ pinImport src url hash = addToRecords (T.replace importPat replacement src)
     shaField = "sha256 = \"" <> T.pack hash <> "\""
     importPat = "import \"" <> urlT <> "\""
     primePat = "import' \"" <> urlT <> "\""
-    replacement = primePat <> " ({" <> shaField <> "})"
+    replacement = primePat <> " (" <> shaField <> ")"
     addToRecords t = case T.breakOn primePat t of
       (before, rest)
         | T.null rest -> t
@@ -1122,18 +1177,16 @@ pinImport src url hash = addToRecords (T.replace importPat replacement src)
             let afterPat = T.drop (T.length primePat) rest
             in before <> primePat <> case openRecord afterPat of
                  Just (opening, body)
-                   | not ("sha256" `T.isInfixOf` T.takeWhile (/= '}') body) ->
+                   | not ("sha256" `T.isInfixOf` T.takeWhile (/= ')') body) ->
                        opening <> fieldFor body <> addToRecords body
                  _ -> addToRecords afterPat
-    -- whitespace, "(", whitespace, "{": returns that text and what follows
+    -- whitespace and "(": returns that text and what follows
     openRecord s = do
       let (ws1, r1) = T.span isSpace s
       r2 <- T.stripPrefix "(" r1
-      let (ws2, r3) = T.span isSpace r2
-      r4 <- T.stripPrefix "{" r3
-      pure (ws1 <> "(" <> ws2 <> "{", r4)
+      pure (ws1 <> "(", r2)
     fieldFor body
-      | "}" `T.isPrefixOf` T.stripStart body = shaField
+      | ")" `T.isPrefixOf` T.stripStart body = shaField
       | "\n" `T.isPrefixOf` T.dropWhile (== ' ') body =
           -- multi-line record: a new first line, indented like the next one
           let nextLine = T.takeWhile (/= '\n') (T.drop 1 (T.dropWhile (/= '\n') body))

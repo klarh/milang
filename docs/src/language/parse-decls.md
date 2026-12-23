@@ -5,7 +5,7 @@ The `:!` annotation domain declares how the parser should handle a user-defined 
 ## Syntax
 
 ```milang
-(op) :! {prec = N; assoc = Left}
+(op) :! (prec = N; assoc = Left)
 ```
 
 - **`prec`** — an integer precedence level. Higher values bind more tightly.
@@ -17,7 +17,7 @@ The `:!` annotation domain declares how the parser should handle a user-defined 
 ## Example
 
 ```milang,run
-(<=>) :! {prec = 30; assoc = Left}
+(<=>) :! (prec = 30; assoc = Left)
 (<=>) a b = if (a == b) 0 (if (a > b) 1 (0 - 1))
 
 cmp1 = 5 <=> 3

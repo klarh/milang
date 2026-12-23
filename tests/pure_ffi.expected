@@ -1,4 +1,4 @@
-lib = _module_ {add_ints = <closure>, greeting = <closure>, multiply = <closure>}
+lib = _module_ (add_ints = <closure>; greeting = <closure>; multiply = <closure>)
 add = <closure>
 double_add = <closure>
 main = 0

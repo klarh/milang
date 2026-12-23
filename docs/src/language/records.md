@@ -5,34 +5,48 @@ structural updates, and form the basis of algebraic data types (ADTs).
 
 ## Record Literals
 
-A record is a set of `field = value` pairs inside braces, separated by `;` or
-newlines:
+A record is a set of `field = value` pairs inside parentheses, separated by
+`;` or newlines. Parentheses hold data; braces are scopes (see
+[Scopes](scopes.md)).
 
 ```milang,run
-point = {x = 3; y = 4}
-person = {name = "Alice"; age = 30}
+point = (x = 3; y = 4)
+person = (name = "Alice"; age = 30)
 ```
 
-A record literal can be passed to a function directly, without parentheses:
+A field's value is computed in the surrounding scope, so fields don't see
+each other: in `(x = x + 1; y = x)` both uses of `x` are the outer `x`.
+`()` is the empty record.
+
+A record literal is passed to a function like any other argument:
 
 ```milang,run
 norm p = p.x * p.x + p.y * p.y
-a = norm {x = 3; y = 4}
-b = [norm {x = 1; y = 2}]
+a = norm (x = 3; y = 4)
+b = [norm (x = 1; y = 2)]
 ```
 
-At the end of a binding or of a match alternative, braces after an
-expression can also give it local bindings (`area = w * h {w = 3; h = 4}`). They are read that way when the
-expression uses at least one of the names, or a name starts with `_` (a
-binding run for its effect); otherwise they are a record argument, as in
-`a` above.
+## Tuples
+
+Values separated by commas inside parentheses make a tuple: a record whose
+fields are named by position, `_0`, `_1`, and so on. A one-element tuple
+needs a trailing comma, since `(x)` is just `x`:
+
+```milang,run
+pair = (1, "one")
+single = (5,)
+first = pair._0
+(n, name) = pair
+swap p = p -> (a, b) = (b, a)
+swapped = swap pair
+```
 
 ## Field Access
 
 Use dot notation to read a field. Dots chain for nested records.
 
 ```milang,run
-point = {x = 3; y = 4}
+point = (x = 3; y = 4)
 a = point.x
 b = point.y
 ```
@@ -42,7 +56,7 @@ b = point.y
 Fields can also be accessed by declaration order using `_0`, `_1`, etc.:
 
 ```milang,run
-pair = {first = "hello"; second = "world"}
+pair = (first = "hello"; second = "world")
 a = pair._0
 b = pair._1
 ```
@@ -53,17 +67,18 @@ The `<-` operator creates a new record with selected `fields` replaced. Fields
 not mentioned are carried over unchanged.
 
 ```milang,run
-base = {x = 1; y = 2; z = 3}
-moved = base <- {x = 10; z = 30}
+base = (x = 1; y = 2; z = 3)
+moved = base <- (x = 10; z = 30)
 ```
 
 ## Destructuring
 
-Bind `fields` from a record directly into the current scope. Use `{field}` for
+Bring `fields` of a record into the current scope as names. The braces list
+the names, as a scope's braces hold its bindings. Use `{field}` for
 same-name bindings, or `{local = field}` to rename:
 
 ```milang,run
-point = {x = 3; y = 4}
+point = (x = 3; y = 4)
 {x; y} = point
 sum = x + y
 ```
@@ -71,7 +86,7 @@ sum = x + y
 Renaming during destructuring:
 
 ```milang,run
-point = {x = 3; y = 4}
+point = (x = 3; y = 4)
 {myX = x; myY = y} = point
 result = myX + myY
 ```
@@ -95,7 +110,8 @@ Bare expressions (not bound to a name) execute for their side effects and are
 ## ADTs (Algebraic Data Types)
 
 An uppercase name bound to braces containing uppercase constructors declares a
-tagged union:
+tagged union. Like a scope's braces, they hold names, here the constructors'
+names:
 
 ```milang,run
 Shape = {Circle radius; Rect width height; Point}
@@ -106,6 +122,9 @@ p = Point
 
 Each constructor becomes a function that produces a tagged record. Zero-field
 constructors (like `Point` above) are plain tagged records with no arguments.
+
+An uppercase name that was never declared is a tag too: `Red` on its own is a
+tagged record with no fields, so enumerations need no declaration.
 
 Constructors are also available namespaced under the type name
 (e.g. `Shape.Circle`).
@@ -119,14 +138,17 @@ other higher-order functions:
 values = map (\x -> Just x) [1, 2, 3]
 ```
 
-`Tag {fields}` builds a tagged record directly. When `Tag` is a constructor
-and none of the names in the braces are its fields, the braces are instead
-its argument: `Just {a = 1}` is `Just` holding the record `{a = 1}`, while
-`Just {val = 1}` is the same as `Just 1`.
+`Tag (fields)` builds a tagged record directly, naming its fields. For a
+declared constructor the fields must be exactly the declared ones, so
+`Rect (width = 3; height = 4)` is `Rect 3 4`, and a missing or unknown field
+is a compile-time error. A tag that was never declared takes any fields.
+
+A record inside a constructor is a field's value like any other:
 
 ```milang,run
-wrapped = Just {a = 1}
+wrapped = Just (val = (a = 1))
 inner = wrapped.val.a
+point = Point (x = 1; y = 2)
 ```
 
 ## Pattern Matching on Tags
@@ -163,7 +185,7 @@ Several built-in functions let you inspect records dynamically:
 
 | Function | Returns |
 |----------|---------|
-| `fields r` | List of `{name, value}` records (`[]` for non-records) |
+| `fields r` | List of `(name = …; value = …)` records (`[]` for non-records) |
 | `fieldNames r` | List of field-name strings |
 | `tag r` | Constructor `tag` string, or `""` for untagged values |
 | `getField r "name"` | `Just value` if present, `Nothing` if missing |

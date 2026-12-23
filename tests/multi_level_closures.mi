@@ -10,7 +10,7 @@ outer a = \b -> a + b
 level1 x = \y -> \z -> x + y + z
 
 -- Closure over record field
-make_point_shifter dx dy = \p -> ({x = p.x + dx; y = p.y + dy})
+make_point_shifter dx dy = \p -> (x = p.x + dx; y = p.y + dy)
 
 -- Closure over closure: adder factory
 make_offset_adder base = \offset -> \x -> base + offset + x
@@ -36,7 +36,7 @@ main world =
 
   -- Record closure
   shift = make_point_shifter 10 20
-  shifted = shift ({x = 5; y = 7})
+  shifted = shift (x = 5; y = 7)
   assert "shift x" 15 shifted.x
   assert "shift y" 27 shifted.y
 

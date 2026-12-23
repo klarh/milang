@@ -11,7 +11,7 @@ neq_list = 1
 eq_list_len = 0
 eq_list_empty = 1
 eq_nested = 1
-Shape = _module_ {Circle = <closure>, Rect = <closure>}
+Shape = _module_ (Circle = <closure>; Rect = <closure>)
 Circle = <closure>
 Rect = <closure>
 eq_rec = 1
@@ -19,6 +19,6 @@ neq_rec = 1
 eq_rec_f = 0
 diff_tag = 0
 eq_list_rec = 1
-Container = _module_ {Wrapper = <closure>}
+Container = _module_ (Wrapper = <closure>)
 Wrapper = <closure>
 eq_rec_list = 1

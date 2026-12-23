@@ -119,16 +119,16 @@ message = greeting "milang"
 Record types describe the shape of a record — field names and their types:
 
 ```milang
-Point :: {x = Num; y = Num}
+Point :: (x = Num; y = Num)
 ```
 
 You can use a named record type in function signatures:
 
 ```milang,run
-Point :: {x = Num; y = Num}
+Point :: (x = Num; y = Num)
 
 mkPoint :: Num : Num : Point
-mkPoint x y = {x = x; y = y}
+mkPoint x y = (x = x; y = y)
 
 p = mkPoint 3 4
 ```

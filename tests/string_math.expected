@@ -1,8 +1,8 @@
 eq = 1
 greeting = hello world
 string_len = 11
-first_char = Just {val = h}
-last_char = Just {val = d}
+first_char = Just (val = h)
+last_char = Just (val = d)
 hello = hello
 world = world
 idx = 6
@@ -16,9 +16,9 @@ lower = hello
 replaced = hello milang
 int_str = 42
 float_str = 3.14
-parsed_int = Just {val = 123}
-parsed_float = Just {val = 3.14}
-float_to_int = Just {val = 3}
+parsed_int = Just (val = 123)
+parsed_float = Just (val = 3.14)
+float_to_int = Just (val = 3)
 abs_pos = 5
 abs_neg = 3
 abs_float = 2.5

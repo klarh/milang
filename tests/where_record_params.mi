@@ -2,13 +2,13 @@
 
 /* Same-file: record from params in where-clause */
 make_pair a b = result
-  pair = {x = a; y = b}
+  pair = (x = a; y = b)
   result = pair.x + pair.y
 
 /* Same-file: multiple record bindings */
 make_rect x y w h = result
-  pos = {x = x; y = y}
-  size = {w = w; h = h}
+  pos = (x = x; y = y)
+  size = (w = w; h = h)
   result = pos.x + pos.y + size.w + size.h
 
 /* Imported module with same patterns */

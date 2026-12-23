@@ -1,5 +1,8 @@
+-- A module's trim adds a case for its buffers and chains to the builtin
+-- trim for strings, for values known when compiling and at run time
 m = import "lib/test_self_ref_module.mi"
 
 main world =
-  result = m.build (m.trim (m.from "  hello  "))
-  world.io.println result
+  world.io.println (m.build (m.trim (m.from "  hello  ")))
+  world.io.println (m.build (m.trim (m.from ("  hi  " + default "" (at world.argv 5)))))
+  world.io.println (m.trim "  plain  ")

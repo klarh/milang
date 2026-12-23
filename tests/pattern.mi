@@ -1,4 +1,4 @@
-shape = Circle {r = 5}
+shape = Circle (r = 5)
 
 area = shape ->
   Circle {r} = 3.14 * r * r

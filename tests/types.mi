@@ -11,11 +11,11 @@ greeting :: Str : Str
 greeting name = "Hello, " + name
 
 /* Record types */
-Point :: {x = Num; y = Num}
+Point :: (x = Num; y = Num)
 
 mkPoint :: Num : Num : Point
-mkPoint x y = Point {x = x; y = y}
-  Point = {x = 0; y = 0}
+mkPoint x y = Point (x = x; y = y)
+  Point = (x = 0; y = 0)
 
 /* Case inference — all alts should return same type */
 classify :: Num : Str

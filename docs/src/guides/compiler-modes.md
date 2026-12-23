@@ -147,7 +147,7 @@ utils = import "https://example.com/utils.mi"
 
 After:
 ```milang
-utils = import' "https://example.com/utils.mi" ({sha256 = "a1b2c3..."})
+utils = import' "https://example.com/utils.mi" (sha256 = "a1b2c3...")
 ```
 
 This ensures that the imported code hasn't changed since you last pinned it. If the content changes, the compiler will report a hash mismatch and refuse to proceed.

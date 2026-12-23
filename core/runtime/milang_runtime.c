@@ -88,6 +88,9 @@ struct MiVal {
     // fn (with any argument) each time it is forced
     struct { MiVal (*fn)(MiVal, void*); void *env; int env_nfields; } native;
     void *ptr;
+    // MI_POINTER: the pointer (the same as ptr) and the C type it points
+    // to when the header named one (NULL: unknown, e.g. void *)
+    struct { void *p; const char *ctype; } cp;
     struct { union { int64_t i; struct MiBignum *big; }; int width; int is_signed; int is_big; } sized;
   } as;
 };
@@ -102,6 +105,7 @@ typedef struct MiGcManaged {
   MiVal native_fn;
   int gc_mark;        // GC epoch in which it was last reached
   int finalized;
+  const char *ctype;  // the pointer's C type, as for MI_POINTER
   struct MiGcManaged *gc_next;
 } MiGcManaged;
 static MiGcManaged *mi_gc_managed_list = NULL;
@@ -408,11 +412,12 @@ static MiVal mi_float(double v) { MiVal r; r.type = MI_FLOAT; r.as.f = v; return
 static MiVal mi_float32(float v) { MiVal r; r.type = MI_FLOAT32; r.as.f32 = v; return r; }
 static MiVal mi_string(const char *s) { MiVal r; r.type = MI_STRING; int n = strlen(s); r.as.str.data = mi_alloc(n+1); memcpy(r.as.str.data, s, n+1); r.as.str.len = n; return r; }
 static MiVal mi_stringn(const char *s, int n) { MiVal r; r.type = MI_STRING; r.as.str.data = mi_alloc(n+1); memcpy(r.as.str.data, s, n); r.as.str.data[n] = '\0'; r.as.str.len = n; return r; }
-static MiVal mi_pointer(void *p) { MiVal r; r.type = MI_POINTER; r.as.ptr = p; return r; }
+static MiVal mi_pointer(void *p) { MiVal r; r.type = MI_POINTER; r.as.cp.p = p; r.as.cp.ctype = NULL; return r; }
+static MiVal mi_pointer_t(void *p, const char *ctype) { MiVal r = mi_pointer(p); r.as.cp.ctype = ctype; return r; }
 static MiVal mi_managed(void *p, void (*fin)(void*)) {
   MiGcManaged *m = (MiGcManaged*)mi_safe_malloc(sizeof(MiGcManaged));
   m->ptr = p; m->c_finalizer = fin; m->native_fn.type = MI_INT; m->native_fn.as.i = 0;
-  m->gc_mark = 0; m->finalized = 0; m->gc_next = mi_gc_managed_list; mi_gc_managed_list = m;
+  m->gc_mark = 0; m->finalized = 0; m->ctype = NULL; m->gc_next = mi_gc_managed_list; mi_gc_managed_list = m;
   MiVal r; r.type = MI_MANAGED; r.as.ptr = m; return r;
 }
 static void *mi_raw_ptr(MiVal v) {
@@ -480,6 +485,7 @@ static MiVal mi_just(MiVal val) {
   return r;
 }
 static MiVal mi_nullable_ptr(void *p) { if (p == NULL) return mi_nothing(); return mi_just(mi_pointer(p)); }
+static MiVal mi_nullable_ptr_t(void *p, const char *ctype) { if (p == NULL) return mi_nothing(); return mi_just(mi_pointer_t(p, ctype)); }
 static MiVal mi_nullable_str(const char *s) { if (s == NULL) return mi_nothing(); return mi_just(mi_string(s)); }
 static MiVal mi_native(MiVal (*fn)(MiVal, void*)) {
   MiVal r; r.type = MI_NATIVE; r.as.native.fn = fn; r.as.native.env = NULL; r.as.native.env_nfields = 0; return r;
@@ -544,6 +550,25 @@ static MI_NORETURN void mi_error(const char *loc, const char *msg) {
   if (loc) fprintf(stderr, "%s: %s\n", loc, msg);
   else fprintf(stderr, "%s\n", msg);
   exit(1);
+}
+// The C type a pointer value points to (NULL: not known, or not a pointer)
+static const char *mi_ptr_ctype(MiVal v) {
+  if (v.type == MI_RECORD && strcmp(v.as.rec.tag, "Just") == 0 && v.as.rec.nfields > 0)
+    v = v.as.rec.fields[0];
+  if (v.type == MI_POINTER) return v.as.cp.ctype;
+  if (v.type == MI_MANAGED) return ((MiGcManaged*)v.as.ptr)->ctype;
+  return NULL;
+}
+// A pointer passed to a C parameter of type want *: one known to point to
+// another type is an error (not undefined behaviour in the C function)
+static void *mi_typed_ptr(MiVal v, const char *want, const char *fn) {
+  const char *have = mi_ptr_ctype(v);
+  if (have && strcmp(have, want) != 0) {
+    char msg[256];
+    snprintf(msg, sizeof(msg), "%s: expected a pointer to %s, got a pointer to %s", fn, want, have);
+    mi_error(NULL, msg);
+  }
+  return mi_maybe_ptr(v);
 }
 static MI_NORETURN void mi_errorf(const char *loc, const char *fmt, ...) {
   if (mi_error_hook) mi_error_hook();
@@ -1027,6 +1052,7 @@ static int mi_vals_equal(MiVal a, MiVal b) {
       }
       return 1;
     case MI_POINTER: return a.as.ptr == b.as.ptr;
+    case MI_MANAGED: return mi_raw_ptr(a) == mi_raw_ptr(b);
     default: return 0;
   }
 }
@@ -1533,14 +1559,23 @@ static void mi_format_val_buf(MiVal v, char **buf, int *len, int *cap) {
       } else if (v.as.rec.tag[0] && v.as.rec.nfields == 0) {
         mi_buf_append(buf,len,cap,v.as.rec.tag);  // e.g. Nothing, True (as the compiler folds it)
       } else {
-        if (v.as.rec.tag[0]) { mi_buf_append(buf,len,cap,v.as.rec.tag); mi_buf_append(buf,len,cap," {"); }
-        else mi_buf_append(buf,len,cap,"{");
+        /* (x = 1; y = 2), a tuple (1, 2) or (1,), Tag (...), () */
+        int tuple = 1;
+        if (v.as.rec.names)
+          for (int i = 0; i < v.as.rec.nfields && tuple; i++) {
+            const char *nm = v.as.rec.names[i];
+            char want[24]; snprintf(want, sizeof(want), "_%d", i);
+            if (strcmp(nm, want) != 0) tuple = 0;
+          }
+        if (v.as.rec.tag[0]) { mi_buf_append(buf,len,cap,v.as.rec.tag); mi_buf_append(buf,len,cap," ("); }
+        else mi_buf_append(buf,len,cap,"(");
         for (int i = 0; i < v.as.rec.nfields; i++) {
-          if (i > 0) mi_buf_append(buf,len,cap,", ");
-          if (v.as.rec.names) { mi_buf_append(buf,len,cap,v.as.rec.names[i]); mi_buf_append(buf,len,cap," = "); }
+          if (i > 0) mi_buf_append(buf,len,cap, tuple ? ", " : "; ");
+          if (!tuple) { mi_buf_append(buf,len,cap,v.as.rec.names[i]); mi_buf_append(buf,len,cap," = "); }
           mi_format_val_buf(v.as.rec.fields[i], buf, len, cap);
         }
-        mi_buf_append(buf,len,cap,"}");
+        if (tuple && v.as.rec.nfields == 1) mi_buf_append(buf,len,cap,",");
+        mi_buf_append(buf,len,cap,")");
       }
       break;
     case MI_THUNK: mi_buf_append(buf,len,cap,"<closure>"); break;
@@ -1834,6 +1869,12 @@ static MiVal mi_builtin_tag(MiVal v, void *env) {
   if (v.type != MI_RECORD) return mi_string("");
   return mi_string(v.as.rec.tag);
 }
+// pointerType p: the C type a pointer points to ("" when not known)
+static MiVal mi_builtin_pointerType(MiVal v, void *env) {
+  (void)env; v = mi_force(v, NULL);
+  const char *t = mi_ptr_ctype(v);
+  return mi_string(t ? t : "");
+}
 // typeOf v: "Int", "Float", "Str", "Record", "Function" or "Pointer"
 static MiVal mi_builtin_typeOf(MiVal v, void *env) {
   (void)env; v = mi_force(v, NULL);
@@ -1908,6 +1949,7 @@ static MiVal mi_builtin_gc_manage2(MiVal free_fn, void *env) {
   MiVal ptr_val = *(MiVal*)env;
   MiGcManaged *m = (MiGcManaged*)mi_safe_malloc(sizeof(MiGcManaged));
   m->ptr = mi_maybe_ptr(ptr_val); m->c_finalizer = NULL; m->native_fn = free_fn;
+  m->ctype = mi_ptr_ctype(ptr_val);
   m->gc_mark = 0; m->finalized = 0; m->gc_next = mi_gc_managed_list; mi_gc_managed_list = m;
   MiVal r; r.type = MI_MANAGED; r.as.ptr = m; return r;
 }

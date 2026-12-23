@@ -26,7 +26,7 @@ main world =
   world.io.println ("maybe fail: " + toString r2)
 
   -- Test custom monad (identity)
-  id_m = monad ({bind = \a f -> f a; return = \v -> v})
+  id_m = monad (bind = \a f -> f a; return = \v -> v)
   r3 = id_m =>
     x = 10
     y = x + 5

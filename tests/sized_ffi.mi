@@ -1,5 +1,5 @@
 -- Test that FFI correctly handles integer widths and signedness
-lib = import' "lib/sized_ffi_test.h" ({src = "lib/sized_ffi_test.c"})
+lib = import' "lib/sized_ffi_test.h" (src = "lib/sized_ffi_test.c")
 
 main world =
   pr = world.io.println

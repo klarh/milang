@@ -1,0 +1,33 @@
+-- Parentheses hold data, braces are scopes
+x = 100
+rec = (x = 1; y = x)                 -- fields are computed outside: y is 100
+blk = {x = 1; y = x}                 -- bindings see each other: y is 1
+f n = {d = n * 2; d + 1}             -- a final bare expression is the value
+mk x y = {x = x; y = y}              -- a binding's own name means the outer one
+step x = {x = x + 1; x * 10}
+pick c = if c (a = 1) (b = 2)        -- if chooses between differently shaped records
+Shape = {Circle r; Rect w h; Dot}
+pair = (1, "one")
+(n, word) = pair
+swap p = p -> (a, b) = (b, a)
+area s = s -> Circle {r} = 3 * r * r; Rect {w; h} = w * h; Dot = 0
+
+main world =
+  k = len world.argv
+  world.io.println [rec.y, blk.y, f 3, step 2, step k]
+  world.io.println [mk 1 2, mk k 3]
+  world.io.println [pick 1, pick 0, pick (k == 1)]
+  world.io.println pair
+  world.io.println (5,)
+  world.io.println (swap pair)
+  world.io.println [(k, k + 1), (2, 3)]
+  world.io.println [n, pair._0, len word]
+  world.io.println [Rect (h = 4; w = 3), Rect 3 4, Circle (r = k), Dot]
+  world.io.println (map area [Circle 1, Rect (w = 2; h = 5), Dot])
+  world.io.println [Just {a = 1}, Just (val = (a = 1))]
+  world.io.println [Raw (any = 1; thing = 2), Red]
+  world.io.println [(), {}]
+  world.io.println ((x = 1; y = 2) <- (y = 7))
+  world.io.println (norm (x = 3; y = 4) + norm {x = 1; y = x})
+  0
+  norm p = p.x * p.x + p.y * p.y

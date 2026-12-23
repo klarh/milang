@@ -1,0 +1,20 @@
+-- A C pointer carries the type the header names (Counter *, struct Label *:
+-- const and struct do not count); pointerType gives it. Pointers to
+-- primitive types (long *) and void * carry none and are not checked.
+c = import' "lib/typed_ptr.h" (src = "lib/typed_ptr.c")
+
+main world =
+  k = len world.argv
+  ctr = gc_manage (c.counter_new (10 + k)) c.counter_free
+  lbl = c.label_new "hi"
+  buf = c.int_buffer 4
+  world.io.println [pointerType ctr, pointerType lbl, pointerType buf, typeOf ctr]
+  first = c.counter_next ctr
+  second = c.counter_next ctr
+  world.io.println [first, second]
+  world.io.println (c.label_text lbl)
+  world.io.println [c.is_null ctr, c.is_null lbl]
+  world.io.println (c.int_buffer_sum buf 4)
+  world.io.println [ctr == ctr, ctr == lbl]
+  world.io.println (pointerType 3)
+  0

@@ -19,6 +19,30 @@ This page collects practical tips for building Milang programs and the documenta
   - `milang --no-ffi run file.mi` / `milang --no-remote-ffi run file.mi` — refuse C FFI imports everywhere / in remote modules
   - `milang repl` — interactive REPL
 
+## Running tests
+
+`milang test` finds a project's tests and runs them, several at a time:
+
+```bash
+milang test                  # everything under the current directory
+milang test lib/ tests/      # under these directories (or these files)
+milang test --interpret -j 8 --timeout 60 --exclude sdl
+```
+
+A test is a file named `test_*.mi`, or any `NAME.mi` with a `NAME.expected`
+or `NAME.mi.errors` next to it. It passes when the program exits 0, prints
+no line starting with `FAIL`, and prints exactly `NAME.expected` when that
+file exists. With `NAME.mi.errors` instead, every line of that file (blank
+lines and `#` comments aside) must appear in what the program writes to
+stderr. Programs read an empty stdin. Hidden directories, `bugs` and
+`dist-newstyle` are skipped.
+
+A common pattern prints one line per check:
+
+```milang
+check label ok world = world.io.println ((if ok "PASS: " "FAIL: ") + label)
+```
+
 ## C toolchain
 
 Milang emits C and requires a working C toolchain (gcc or clang). On Debian/Ubuntu:
@@ -44,8 +68,6 @@ Ensure your mdBook configuration registers the `mdbook-milang.py` preprocessor, 
 
 ## Common issues & debugging
 
-- Parsing ambiguity with inline record literals: when passing a record literal directly as an argument, parenthesize it or bind it to a name, e.g. `getField ({a = 1}) "a"` or `r = {a = 1}
-getField r "a"`.
 - `toInt` / `toFloat` return `Nothing` on parse failure — check results with pattern matching on `Just` / `Nothing`.
 - `charAt` and `getField` return `Nothing` when out-of-bounds or missing.
 - Division/modulo by zero is handled at the runtime/C level (implementation-defined); avoid relying on undefined behaviour in portable code.

@@ -1,10 +1,10 @@
 getX = <closure>
 mkPoint = <closure>
-p3d = Point3D {x = 1, y = 2, z = 3}
+p3d = Point3D (x = 1; y = 2; z = 3)
 test1 = 10
 test2 = 1
 test3 = 99
-defaults = {x = 0, y = 0}
-custom = {x = 42, y = 0}
+defaults = (x = 0; y = 0)
+custom = (x = 42; y = 0)
 test4 = 42
 main = 152

@@ -7,13 +7,13 @@
 --   csvLine fields = sb.toString (fold (\b f -> sb.add (sb.add b f) ",") sb.new fields)
 
 -- An empty builder
-new = {parts = []; size = 0}
+new = (parts = []; size = 0)
 
 -- A builder holding s
 from s = add new s
 
 -- Append a string
-add b s = {parts = Cons s b.parts; size = b.size + len s}
+add b s = (parts = Cons s b.parts; size = b.size + len s)
 
 -- Append each string of a list
 addAll b strs = fold add b strs

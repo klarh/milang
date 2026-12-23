@@ -16,7 +16,7 @@ r5 = rect._0
 r6 = rect._1
 
 -- Named construction also works
-c2 = Circle {r = 10}
+c2 = Circle (r = 10)
 r7 = c2.r
 
 -- Zero-field constructor

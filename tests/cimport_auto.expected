@@ -1,4 +1,4 @@
 30
-lib = _module_ {add_ints = <closure>, greeting = <closure>, multiply = <closure>}
+lib = _module_ (add_ints = <closure>; greeting = <closure>; multiply = <closure>)
 a = 30
 main1 = 0

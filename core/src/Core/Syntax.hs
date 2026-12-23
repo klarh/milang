@@ -147,7 +147,7 @@ prettyExpr i (App f x)       =
 prettyExpr i (Lam p b)       =
   "(\\" ++ T.unpack p ++ " -> " ++ prettyExpr i b ++ ")"
 prettyExpr i (Record tag bs) =
-  T.unpack tag ++ " {" ++ prettyBindings i bs ++ "}"
+  (if T.null tag then "" else T.unpack tag ++ " ") ++ "(" ++ prettyBindings i bs ++ ")"
 prettyExpr i (FieldAccess e f) =
   prettyExpr i e ++ "." ++ T.unpack f
 prettyExpr i (Namespace bs)  =
@@ -158,7 +158,7 @@ prettyExpr i (Case e alts)   =
 prettyExpr i (Thunk e)       = "~(" ++ prettyExpr i e ++ ")"
 prettyExpr i (ListLit es)    = "[" ++ intercalate ", " (map (prettyExpr i) es) ++ "]"
 prettyExpr i (With e bs)     =
-  prettyExpr i e ++ " <- {" ++ prettyBindings i bs ++ "}"
+  "{" ++ prettyBindings i bs ++ replicate i ' ' ++ prettyExpr i e ++ "}"
 prettyExpr _ (Import path)   = "import \"" ++ T.unpack path ++ "\""
 prettyExpr i (Quote e)       = "#(" ++ prettyExpr i e ++ ")"
 prettyExpr i (Splice e)      = "$(" ++ prettyExpr i e ++ ")"

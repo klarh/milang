@@ -128,7 +128,11 @@ cffiLeaf st cname retTy allParamTys inputParams outputParams = do
                     -- via void*: header callback types may carry qualifiers
                     -- (const void *) that CType does not record
                     Just tn -> "(void *)" ++ tn ++ "_trampoline"
-                    Nothing -> miToCArg t (inputArgExpr inputIdx)
+                    Nothing -> case t of
+                      -- a pointer known to point to another type is refused
+                      CPtr base | Just tag <- ptrTypeTag base ->
+                        "mi_typed_ptr(" ++ inputArgExpr inputIdx ++ ", " ++ show tag ++ ", " ++ show cname ++ ")"
+                      _ -> miToCArg t (inputArgExpr inputIdx)
         ) (zip [0..] allParamTys)
       callExpr = cname ++ "(" ++ cArgList ++ ")"
       returnExpr
@@ -332,6 +336,24 @@ cffiCurried st cname retTy allParamTys inputParams outputParams = do
         ) (reverse [0..nInputs-2])
       pure $ "mi_native(" ++ wrapperNames !! 0 ++ ")"
 
+-- | The type name a pointer to base carries (and is checked against): a
+-- named type such as Nd, sqlite3 or FILE, without const / struct.
+-- Pointers to primitive types (void, char, int, uint8_t, ...) are buffers
+-- whose types C code mixes freely: they carry none.
+ptrTypeTag :: T.Text -> Maybe String
+ptrTypeTag base = case filter (`notElem` qualifiers) (T.words base) of
+  [w] | T.all (\c -> c == '_' || c `elem` ['a'..'z'] || c `elem` ['A'..'Z'] || c `elem` ['0'..'9']) w
+      , not (T.null w)
+      , w `notElem` primitives
+      , not (isStdIntT w) -> Just (T.unpack w)
+  _ -> Nothing
+  where
+    qualifiers = ["const", "volatile", "restrict", "struct", "union", "enum"]
+    primitives = ["void", "char", "short", "int", "long", "float", "double", "signed", "unsigned"
+                 , "bool", "_Bool", "wchar_t", "size_t", "ssize_t", "ptrdiff_t", "intptr_t"
+                 , "uintptr_t", "off_t", "time_t"]
+    isStdIntT w = any (`T.isPrefixOf` w) ["int", "uint"] && "_t" `T.isSuffixOf` w
+
 cRetToMi :: CType -> String -> String
 cRetToMi (CInt w) expr  = "mi_sized_int((int64_t)(" ++ expr ++ "), " ++ show w ++ ", 1)"
 cRetToMi (CUInt w) expr = "mi_sized_int((int64_t)(" ++ expr ++ "), " ++ show w ++ ", 0)"
@@ -344,7 +366,9 @@ cRetToMi CStrNonNull expr = "({ const char *_sn = " ++ expr ++ "; _sn ? mi_strin
 cRetToMi (CBytes _ _) _  = "mi_stringn(\"\", 0)"  -- (handled where the length is known)
 cRetToMi (CLenOut _) _   = "mi_int(0)"
 cRetToMi CVoid expr      = "(" ++ expr ++ ", mi_int(0))"
-cRetToMi (CPtr _) expr   = "mi_nullable_ptr((void*)(" ++ expr ++ "))"
+cRetToMi (CPtr base) expr = case ptrTypeTag base of
+  Just tag -> "mi_nullable_ptr_t((void*)(" ++ expr ++ "), " ++ show tag ++ ")"
+  Nothing  -> "mi_nullable_ptr((void*)(" ++ expr ++ "))"
 cRetToMi (COut _) _      = "mi_int(0)"
 cRetToMi (CCallback _ _) expr = "mi_pointer((void*)(" ++ expr ++ "))"
 cRetToMi (CStruct name fields) expr =

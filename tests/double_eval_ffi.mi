@@ -3,7 +3,7 @@
 -- the expression should only be evaluated once (via With binding).
 -- Also tests the prelude `default` function.
 
-lib = import' "lib/nullable_return.h" ({src = "lib/nullable_return.c"})
+lib = import' "lib/nullable_return.h" (src = "lib/nullable_return.c")
 
 -- Pattern that triggers double-eval: mb used as scrutinee AND in body
 fromMaybe d mb = mb ->

@@ -1,0 +1,1 @@
+counter_next: expected a pointer to Counter, got a pointer to Label

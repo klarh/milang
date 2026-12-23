@@ -67,7 +67,7 @@ known at compile time disappears entirely from the output:
 
 ```milang,run
 -- Configuration record — reduced away at compile time
-config = {width = 800; height = 600}
+config = (width = 800; height = 600)
 pixels = config.width * config.height
 ```
 

@@ -2,17 +2,17 @@
 -- Tests .field on if/case results, function returns, nested access
 
 -- Field access on if result
-pick_record cond = if cond ({x = 10; y = 20}) ({x = 30; y = 40})
+pick_record cond = if cond (x = 10; y = 20) (x = 30; y = 40)
 
 -- Field access on function result
-make_pair a b = {fst = a; snd = b}
+make_pair a b = (fst = a; snd = b)
 swap p = make_pair p.snd p.fst
 
 -- Chained field access on computed expression
-outer = {inner = {deep = {val = 42}}}
+outer = (inner = (deep = (val = 42)))
 
 -- Nested field access through function calls
-make_nested x = {data = {value = x * 2; label = "item"}}
+make_nested x = (data = (value = x * 2; label = "item"))
 
 -- Field access in fold (computed record in each iteration)
 sum_fields records = fold (\acc r -> acc + r.value) 0 records
@@ -20,13 +20,13 @@ sum_fields records = fold (\acc r -> acc + r.value) 0 records
 -- Field access on case/pattern result
 Shape = {Circle r; Rect w h}
 get_primary shape = shape ->
-  Circle {r = r} = {value = r; name = "radius"}
-  Rect {w = w; h = h} = {value = w; name = "width"}
+  Circle {r = r} = (value = r; name = "radius")
+  Rect {w = w; h = h} = (value = w; name = "width")
 
 -- Record returned from recursive function
 find_first pred xs = xs ->
-  Nil = {found = 0; value = 0}
-  Cons {head = h; tail = t} = if (pred h) ({found = 1; value = h}) (find_first pred t)
+  Nil = (found = 0; value = 0)
+  Cons {head = h; tail = t} = if (pred h) (found = 1; value = h) (find_first pred t)
 
 main world =
   io = world.io
@@ -48,7 +48,7 @@ main world =
   io.println (toString n.data.value)
   io.println n.data.label
   -- Fold with field access
-  records = map (\i -> {value = i * i}) (range 1 5)
+  records = map (\i -> (value = i * i)) (range 1 5)
   io.println (toString (sum_fields records))
   -- Case result field access
   c = get_primary (Circle 7)

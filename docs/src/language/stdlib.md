@@ -158,6 +158,7 @@ Functions for inspecting and modifying record structure at runtime:
 |----------|-----------|-------------|
 | `tag` | `Record : Str` | Constructor `tag` name (e.g., `tag (Just 1)` -> `"Just"`). |
 | `typeOf` | `a : Str` | The kind of a value: `"Int"`, `"Float"`, `"Str"`, `"Record"` (including lists, `Just`, ... — see `tag`), `"Function"` or `"Pointer"`. |
+| `pointerType` | `a : Str` | The C type a pointer from C points to, as its header names it (`"sqlite3"` for a `sqlite3 *`); `""` for a pointer to `void` or a primitive type, and for anything else. See [C FFI](ffi.md#pointer-types). |
 | `fields` | `Record : List` | List of field values; returns `[]` for non-record values. |
 | `fieldNames` | `Record : List` | List of field names; returns `[]` for non-record values. |
 | `getField` | `Record : Str : Maybe` | Dynamic field access by name; returns `Just value` if present, `Nothing` otherwise. |
@@ -181,13 +182,13 @@ str = import "std/string"
 
 | Module | Functions |
 |--------|-----------|
-| `std/list` | `sort xs`, `sortBy cmp xs` (merge sort; `cmp` returns negative / 0 / positive), `nub xs`, `nubBy eq xs`, `groupBy eq xs`, `partition pred xs` (`{yes; no}`), `flatMap f xs` (also on `Maybe`), `foldRight f z xs`, `scanLeft f acc xs`, `unfold f seed` (`f` returns `Nothing` or `Just ({fst = elem; snd = nextSeed})`), `iterate f x` (lazy, infinite) |
+| `std/list` | `sort xs`, `sortBy cmp xs` (stable merge sort: equal elements keep their order; `cmp` returns negative / 0 / positive), `nub xs`, `nubBy eq xs`, `groupBy eq xs`, `partition pred xs` (`(yes = …; no = …)`), `flatMap f xs` (also on `Maybe`), `foldRight f z xs`, `scanLeft f acc xs`, `unfold f seed` (`f` returns `Nothing` or `Just {fst = elem; snd = nextSeed}`), `iterate f x` (lazy, infinite) |
 | `std/string` | `startsWith s prefix`, `endsWith s suffix`, `words s`, `lines s`, `unwords xs`, `unlines xs`; UTF-8: `codepoints s` (list of Ints), `fromCodepoint n`, `fromCodepoints ns`, `charCount s` (characters, not bytes), `chars s` (one string per character) |
 | `std/math` | `sqrt`, `cbrt`, `exp`, `expm1`, `log` (natural), `log10`, `log2`, `log1p`, `pow x y`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2 y x`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `hypot x y`, `fmod x y`, `trunc` (to a Float), `isNaN`, `isInf`, `isFinite`, `degrees`, `radians`, and the constants `pi`, `tau`, `e`, `inf`, `nan`. These are compiler primitives (the C library's libm), not FFI: they fold at compile time and work under `--no-ffi`. |
-| `std/result` | `andThen f r`, `map f r`, `mapErr f r`, `withDefault d r`, `orElse f r` (recover from an `Err`), `collect rs` (`Ok` list of values, or the first `Err`), `partition rs` (`{oks; errs}`), `isOk r`, `isErr r`, `fromMaybe msg m`, `toMaybe r`. Import it whole (`res = import "std/result"`): its `map` would shadow the prelude's |
+| `std/result` | `andThen f r`, `map f r`, `mapErr f r`, `withDefault d r`, `orElse f r` (recover from an `Err`), `collect rs` (`Ok` list of values, or the first `Err`), `partition rs` (`(oks = …; errs = …)`), `isOk r`, `isErr r`, `fromMaybe msg m`, `toMaybe r`. Import it whole (`res = import "std/result"`): its `map` would shadow the prelude's |
 | `std/builder` | `new`, `from s`, `add b s`, `addAll b strs`, `addLine b s`, `addByte b n`, `addBytes b ns`, `size b` (bytes so far), `toString b`. Builds a string (or binary data) piece by piece in linear time; `acc + piece` in a loop copies the whole string each time. |
-| `std/function` | `curry f a b`, `uncurry f pair`, `on f g a b`, `fst pair`, `snd pair` (pairs are `{fst; snd}` records) |
-| `std/monad` | `monad {bind; return}` builds a do-block processor; `maybe` is the `Maybe` monad |
+| `std/function` | `curry f a b`, `uncurry f pair`, `on f g a b`, `fst pair`, `snd pair` (pairs are `(fst = a; snd = b)` records) |
+| `std/monad` | `monad (bind = …; return = …)` builds a do-block processor; `maybe` is the `Maybe` monad |
 
 ```milang,run
 {maybe} = import "std/monad"
@@ -230,7 +231,7 @@ main world =
 p1 = toInt "123"
 p2 = toInt "abc"
 p3 = toFloat "3.14"
-r = {a = 1}
+r = (a = 1)
 
 show mi = mi -> Just {val} = toString val; Nothing = "Nothing"
 

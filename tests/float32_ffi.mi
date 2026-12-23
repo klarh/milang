@@ -1,7 +1,7 @@
 -- Test native float32 support via FFI
 -- Verifies that float32 values stay as 32-bit floats through FFI calls
 
-ffi = import' "lib/float32_ffi.h" ({src = "lib/float32_ffi.c"})
+ffi = import' "lib/float32_ffi.h" (src = "lib/float32_ffi.c")
 
 main world =
   -- Create float32 values from C

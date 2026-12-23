@@ -1,12 +1,12 @@
-pt = Point {x = 10, y = 20}
+pt = Point (x = 10; y = 20)
 px = 10
 py = 20
-Shape = _module_ {Circle = <closure>, Rect = <closure>}
+Shape = _module_ (Circle = <closure>; Rect = <closure>)
 Circle = <closure>
 Rect = <closure>
-c = Circle {_0 = 5}
+c = Circle (5,)
 cr = 5
-r = Rect {_0 = 3, _1 = 4}
+r = Rect (3, 4)
 rw = 3
 rh = 4
 first = 10

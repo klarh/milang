@@ -1,5 +1,5 @@
 -- Test struct-by-value FFI: milang records map to C structs
-ffi = import' "lib/struct_ffi.h" ({src = "lib/struct_ffi.c"})
+ffi = import' "lib/struct_ffi.h" (src = "lib/struct_ffi.c")
 
 main world =
   -- Create a Vec2 struct from milang

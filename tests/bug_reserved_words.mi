@@ -5,7 +5,7 @@
 --     MiVal short;
 --            ^~~~~
 
-make_spec short long = {short = short; long = long}
+make_spec short long = (short = short; long = long)
 
 main world =
   s = make_spec "-v" "--verbose"

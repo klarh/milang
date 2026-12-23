@@ -1,5 +1,5 @@
 -- Test record destructuring in bindings
-Point = Point {x = 10; y = 20}
+Point = Point (x = 10; y = 20)
 
 -- Destructure with shorthand: {x; y} = Point
 {x; y} = Point

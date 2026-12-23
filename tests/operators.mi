@@ -4,7 +4,7 @@
 (<=>) a b = if (a == b) 0 (if (a > b) 1 (0 - 1))
 
 /* Set its precedence via parse domain */
-(<=>) :! {prec = 30; assoc = Left}
+(<=>) :! (prec = 30; assoc = Left)
 
 /* Operator-as-function: wrap in parens */
 add = (+)

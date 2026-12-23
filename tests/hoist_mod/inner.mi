@@ -1,0 +1,3 @@
+-- imported by seq.mi: a nested module
+_twice x = x * 2
+double x = _twice x

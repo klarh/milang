@@ -6,7 +6,7 @@ ann ffi ns = values =>
   ffi.nonnull "fb_name"
   ffi.bytes "fb_with_extra" 1 |> ffi.param 2 "int32"
 
-lib = import' "lib/ffi_bytes.h" ({src = "lib/ffi_bytes.c"; annotate = ann})
+lib = import' "lib/ffi_bytes.h" (src = "lib/ffi_bytes.c"; annotate = ann)
 
 codes s = map (\i -> byteAt s i) (range 0 (len s))
 

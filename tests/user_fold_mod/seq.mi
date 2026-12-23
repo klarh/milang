@@ -1,11 +1,11 @@
 -- A module whose fold, map and range are its own (lazy sequences), not
 -- the prelude's
 next it = it.step 0
-range a b = {step = \_ -> if (a >= b) Nothing (Just ({val = a; rest = range (a + 1) b}))}
-map f it = {step = \_ -> _map f (next it)}
+range a b = (step = \_ -> if (a >= b) Nothing (Just {val = a; rest = range (a + 1) b}))
+map f it = (step = \_ -> _map f (next it))
 _map f r = r ->
   Nothing = Nothing
-  Just = Just ({val = f r.val.val; rest = map f r.val.rest})
+  Just = Just {val = f r.val.val; rest = map f r.val.rest}
 fold f acc it = _fold f acc (next it)
 _fold f acc r = r ->
   Nothing = acc

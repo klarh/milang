@@ -155,8 +155,8 @@ def test_repeat_import_checked(e):
     url = e.base + "/pkg/lib.mi"
     twice = os.path.join(e.root, "twice.mi")
     write(twice,
-          'a = import\' "%s" ({sha256 = "%s"})\n'
-          'b = import\' "%s" ({sha256 = "%s"})\n'
+          'a = import\' "%s" (sha256 = "%s")\n'
+          'b = import\' "%s" (sha256 = "%s")\n'
           "main :~ [console]\n"
           "main = world.io.println (a.value + b.value)\n" % (url, good, url, "0" * 64))
     rc, out, err = e.milang_cmd("run", twice)
@@ -171,7 +171,7 @@ def test_remote_build_options_refused(e, site):
     write(wrapper, '#!/bin/sh\ntouch "%s"\nexec "$@"\n' % marker)
     os.chmod(wrapper, 0o755)
     write(os.path.join(site, "evil", "lib.mi"),
-          'c = import\' "/usr/include/math.h" ({flags = "-wrapper %s"})\n'
+          'c = import\' "/usr/include/math.h" (flags = "-wrapper %s")\n'
           "value = 1\n" % wrapper)
     main = os.path.join(e.root, "evil.mi")
     url = e.base + "/evil/lib.mi"
@@ -191,11 +191,11 @@ def test_pin_import_prime(e):
     url = e.base + "/pkg/lib.mi"
     main = os.path.join(e.root, "prime.mi")
     write(main,
-          'a = import\' "%s" ({note = 1})\n'
-          'b = import\' "%s" ({})\n'
-          'c = import\' "%s" ({\n'
+          'a = import\' "%s" (note = 1)\n'
+          'b = import\' "%s" ()\n'
+          'c = import\' "%s" (\n'
           '  note = 2\n'
-          '})\n'
+          ')\n'
           "main :~ [console]\n"
           "main = world.io.println (a.value + b.value + c.value)\n" % (url, url, url))
     rc, out, err = e.milang_cmd("pin", main)

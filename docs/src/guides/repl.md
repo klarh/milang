@@ -50,9 +50,9 @@ All standard prelude functions are available immediately — no imports needed:
 
 ```text
 λ> map (\x = x * x) [1, 2, 3, 4, 5]
-Cons {head = 1, tail = Cons {head = 4, tail = ...}}
+Cons (head = 1, tail = Cons (head = 4, tail = ...))
 λ> filter (\x = x > 3) [1, 2, 3, 4, 5]
-Cons {head = 4, tail = Cons {head = 5, tail = Nil {}}}
+Cons (head = 4, tail = Cons (head = 5, tail = Nil ()))
 λ> fold (\acc x = acc + x) 0 [1, 2, 3]
 6
 λ> len [10, 20, 30]

@@ -29,6 +29,7 @@ executable milang-core
                   , Core.FFIBridge
                   , Core.Sys
                   , Core.Doc
+                  , Core.TestRunner
   hs-source-dirs:   src
   c-sources:        cbits/milang_prim.c
   default-language:  Haskell2010
@@ -50,6 +51,7 @@ executable milang-core
                    , optparse-applicative >= 0.17
                    , file-embed >= 0.0.15
                    , mtl >= 2.2
+                   , time >= 1.9
   -- loading C code into the interpreter (Core.FFIBridge)
   if os(windows)
     build-depends:   Win32 >= 2.10

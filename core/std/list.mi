@@ -16,27 +16,27 @@ scanLeft f acc lst = reverse (_scanLeft_acc f acc lst [acc])
 _scanLeft_acc f acc lst result = lst -> Nil = result; Cons h t = _scanLeft_acc f (f acc h) t (Cons (f acc h) result)
 scanLeft :: (a : b : a) : a : List : List
 
--- Build a list from a seed: f returns Nothing to stop, or Just {fst; snd}
+-- Build a list from a seed: f returns Nothing to stop, or Just {fst = x; snd = nextSeed}
 -- with the next element and the next seed
 unfold f seed = reverse (_unfold_acc f seed [])
 _unfold_acc f seed acc = _unfold_step f (f seed) acc
 _unfold_step f result acc = result -> Nothing = acc; Just pair = _unfold_acc f pair.snd (Cons pair.fst acc)
 
--- Split by a predicate into {yes; no} (each in reverse order of appearance)
-partition pred lst = fold (_partition_step pred) ({yes = []; no = []}) lst
-_partition_step pred acc x = if (pred x) ({yes = Cons x acc.yes; no = acc.no}) ({yes = acc.yes; no = Cons x acc.no})
+-- Split by a predicate into (yes = …; no = …) (each in reverse order of appearance)
+partition pred lst = fold (_partition_step pred) (yes = []; no = []) lst
+_partition_step pred acc x = if (pred x) (yes = Cons x acc.yes; no = acc.no) (yes = acc.yes; no = Cons x acc.no)
 
 -- Infinite list x, f x, f (f x), ... (lazy tail)
 iterate f x = Cons x ~(iterate f (f x))
 iterate :: (a : a) : a : List
 
--- Merge sort with a comparison returning negative / 0 / positive
+-- Merge sort with a comparison returning negative / 0 / positive. Stable:
+-- elements that compare equal keep their order.
 sortBy cmp lst = lst -> Nil = []; Cons h t = _sortBy_check cmp h t
-_sortBy_check cmp h t = t -> Nil = [h]; _ = _mergeSort cmp (Cons h t)
-_mergeSort cmp lst = _mergeSort_do cmp (_mergeSort_split lst [] [])
-_mergeSort_do cmp parts = _mergeSort_merge cmp (sortBy cmp parts.left) (sortBy cmp parts.right) []
-_mergeSort_split lst a b = lst -> Nil = {left = a; right = b}; Cons h t = _mergeSort_split t b (Cons h a)
-_mergeSort_merge cmp xs ys acc = if (null xs) (concat (reverse acc) ys) (if (null ys) (concat (reverse acc) xs) (if (cmp xs.head ys.head < 0) (_mergeSort_merge cmp xs.tail ys (Cons xs.head acc)) (_mergeSort_merge cmp xs ys.tail (Cons ys.head acc))))
+_sortBy_check cmp h t = t -> Nil = [h]; _ = _mergeSort cmp (Cons h t) (len t + 1)
+_mergeSort cmp lst n = _mergeSort_merge cmp (sortBy cmp (slice lst 0 (n / 2))) (sortBy cmp (slice lst (n / 2) n)) []
+-- (on a tie the left element, which came first, goes first)
+_mergeSort_merge cmp xs ys acc = if (null xs) (concat (reverse acc) ys) (if (null ys) (concat (reverse acc) xs) (if (cmp ys.head xs.head < 0) (_mergeSort_merge cmp xs ys.tail (Cons ys.head acc)) (_mergeSort_merge cmp xs.tail ys (Cons xs.head acc))))
 sortBy :: (a : a : Num) : List : List
 
 -- Ascending sort using < and ==

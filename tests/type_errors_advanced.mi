@@ -15,9 +15,9 @@ bad_sub = "world" - 1
 bad_exp = "foo" ** 2
 
 /* Missing record field */
-Point :: {x = Num; y = Num}
+Point :: (x = Num; y = Num)
 bad_point :: Point
-bad_point = {x = 1}
+bad_point = (x = 1)
 
 /* Infinite type (occurs check) */
 bad_inf :: a : a

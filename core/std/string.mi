@@ -27,21 +27,21 @@ unlines :: List : Str
 codepoints str = reverse (_cp_finish (fold (_cp_step str) _cp_init (range 0 (len str))))
 codepoints :: Str : List
 
-_cp_init = {out = []; cur = 0; need = 0}
+_cp_init = (out = []; cur = 0; need = 0)
 _cp_byte str i = default 0 (byteAt str i)
-_cp_bad st = st <- {out = 65533 : st.out; cur = 0; need = 0}
+_cp_bad st = st <- (out = 65533 : st.out; cur = 0; need = 0)
 _cp_finish st = if (st.need > 0) (_cp_bad st).out st.out
 _cp_step str st i = _cp_take (if (st.need > 0 && (bitAnd b 192) /= 128) (_cp_bad st) st) b
   b = _cp_byte str i
 _cp_take st b = \
   if (st.need > 0) (_cp_cont st (st.cur * 64 + bitAnd b 63) (st.need - 1)) \
-  (if (b < 128) (st <- {out = b : st.out}) \
+  (if (b < 128) (st <- (out = b : st.out)) \
   (if (b < 192) (_cp_bad st) \
-  (if (b < 224) (st <- {cur = bitAnd b 31; need = 1}) \
-  (if (b < 240) (st <- {cur = bitAnd b 15; need = 2}) \
-  (if (b < 248) (st <- {cur = bitAnd b 7; need = 3}) \
+  (if (b < 224) (st <- (cur = bitAnd b 31; need = 1)) \
+  (if (b < 240) (st <- (cur = bitAnd b 15; need = 2)) \
+  (if (b < 248) (st <- (cur = bitAnd b 7; need = 3)) \
   (_cp_bad st))))))
-_cp_cont st cur need = if (need == 0) (st <- {out = cur : st.out; cur = 0; need = 0}) (st <- {cur = cur; need = need})
+_cp_cont st cur need = if (need == 0) (st <- (out = cur : st.out; cur = 0; need = 0)) (st <- (cur = cur; need = need))
 
 -- The UTF-8 encoding of one code point (U+FFFD if it is not a valid one).
 fromCodepoint n = \

@@ -7,7 +7,7 @@ annotate_ffi ffi ns = values =>
   -- Mark make_rect's last param as an out-param
   ffi.out "make_rect" |> ffi.param 4 "ptr:TestRect"
 
-lib = import' "lib/nullable_test.h" ({src = "lib/nullable_test.c"; annotate = annotate_ffi})
+lib = import' "lib/nullable_test.h" (src = "lib/nullable_test.c"; annotate = annotate_ffi)
 
 main world =
   pr = world.io.println

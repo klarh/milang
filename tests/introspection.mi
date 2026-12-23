@@ -1,7 +1,7 @@
 -- Record introspection: fields, fieldNames, tag
 
 -- Basic record
-p = Point {x = 1; y = 2; z = 3}
+p = Point (x = 1; y = 2; z = 3)
 r1 = fields p
 r2 = fieldNames p
 r3 = tag p
@@ -28,8 +28,8 @@ r11 = contains [1, 2, 3] 5
 
 -- Contains on record field values
 containsField rec x = contains (fields rec) x
-r12 = containsField (Set {a = 1; b = 2; c = 3}) 2
-r13 = containsField (Set {a = 1; b = 2; c = 3}) 5
+r12 = containsField (Set (a = 1; b = 2; c = 3)) 2
+r13 = containsField (Set (a = 1; b = 2; c = 3)) 5
 
 -- getField: access field by name string
 r14 = getField p "x"

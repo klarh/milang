@@ -1,5 +1,5 @@
 -- Test callback/function pointer FFI support
-ffi = import' "lib/callback_ffi.h" ({src = "lib/callback_ffi.c"})
+ffi = import' "lib/callback_ffi.h" (src = "lib/callback_ffi.c")
 
 double x = x * 2
 square x = x * x

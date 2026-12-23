@@ -131,8 +131,8 @@ a = pipeline 5
 from `b`:
 
 ```milang,run
-base = {x = 1; y = 2; z = 3}
-updated = base <- {x = 10; z = 30}
+base = (x = 1; y = 2; z = 3)
+updated = base <- (x = 10; z = 30)
 ```
 
 ## Block Argument
@@ -185,5 +185,5 @@ chapters for details.
 
 ```milang
 (<=>) a b = if (a == b) 0 (if (a > b) 1 (0 - 1))
-(<=>) :! {prec = 30; assoc = Left}
+(<=>) :! (prec = 30; assoc = Left)
 ```

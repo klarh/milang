@@ -36,6 +36,7 @@ runtimeBuiltins =
   , ("fieldNames",  "mi_builtin_fieldNames")
   , ("tag",         "mi_builtin_tag")
   , ("typeOf",      "mi_builtin_typeOf")
+  , ("pointerType", "mi_builtin_pointerType")
   , ("getField",    "mi_builtin_getField")
   , ("setField",    "mi_builtin_setField")
   , ("gc_manage",   "mi_builtin_gc_manage")

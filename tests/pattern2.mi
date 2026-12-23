@@ -1,12 +1,12 @@
 -- Pattern matching where scrutinee is known at compile time
-s1 = Circle {r = 5}
+s1 = Circle (r = 5)
 a1 = s1 ->
   Circle {r} = r * r
   Rect {w; h} = w * h
 
 -- Nested record
-origin = Point {x = 0; y = 0}
-moved = Point {x = 3; y = 4}
+origin = Point (x = 0; y = 0)
+moved = Point (x = 3; y = 4)
 
 dist = moved ->
   Point {x; y} = x * x + y * y

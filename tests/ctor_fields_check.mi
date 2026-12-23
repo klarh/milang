@@ -1,0 +1,4 @@
+Shape = {Circle r; Rect w h; Dot}
+a = Circle (r = 1; colour = "red")
+b = Rect (w = 1)
+c = Dot (x = 1)

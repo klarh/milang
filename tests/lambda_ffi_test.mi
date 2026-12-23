@@ -1,4 +1,4 @@
-lib = import' "lib/nullable_return.h" ({src = "lib/nullable_return.c"})
+lib = import' "lib/nullable_return.h" (src = "lib/nullable_return.c")
 
 apply f a = f (lib.nullable_deref_ptr a)
 

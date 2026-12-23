@@ -3,12 +3,12 @@
 -- root this read freed memory; AddressSanitizer reports it.)
 
 -- a loop that allocates a record per step (and so triggers collections)
-spin n acc = if (n <= 0) acc.total (spin (n - 1) ({total = acc.total + 1; prev = acc}))
+spin n acc = if (n <= 0) acc.total (spin (n - 1) (total = acc.total + 1; prev = acc))
 
 Pair = {P a b}
 -- reads the pair's b field after spin has run
 pairSum p = p ->
-  P {a; b} = spin a ({total = 0; prev = 0}) + b
+  P {a; b} = spin a (total = 0; prev = 0) + b
 
 main world =
   k = len world.argv

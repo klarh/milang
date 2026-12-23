@@ -21,10 +21,11 @@ classify x = (if (x > 0)
     ~"negative"))
 
 -- Match arrows inside brace blocks
-transform val = result {
+transform val = {
   result = val ->
     0 = "zero"
     _ = "other"
+  result
 }
 
 -- Multi-line lambda body in parens

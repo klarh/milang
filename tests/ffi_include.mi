@@ -2,7 +2,7 @@
 ann ffi ns = values =>
   ffi.opaque "Packet" |> ffi.include "lib/ffi_include_types.h" |> ffi.accessor "id" "uint32" |> ffi.accessor "x" "int32" |> ffi.accessor "y" "int32"
 
-lib = import' "lib/ffi_include_test.h" ({src = "lib/ffi_include_test.c"; annotate = ann})
+lib = import' "lib/ffi_include_test.h" (src = "lib/ffi_include_test.c"; annotate = ann)
 
 main world =
   p = lib.create_packet 42 100 200

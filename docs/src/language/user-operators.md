@@ -25,10 +25,10 @@ declaration** (`:!`) to set the precedence level and associativity. The
 declaration must appear before the operator's first infix use:
 
 ```milang
-(<+>) :! {prec = 6; assoc = Left}
-(<+>) a b = {x = a.x + b.x; y = a.y + b.y}
+(<+>) :! (prec = 6; assoc = Left)
+(<+>) a b = (x = a.x + b.x; y = a.y + b.y)
 
-result = {x=1;y=2} <+> {x=3;y=4}
+result = (x=1;y=2) <+> (x=3;y=4)
 ```
 
 - `prec` — an integer; higher binds tighter (e.g. `*` is 7, `+` is 6).

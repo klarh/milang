@@ -22,9 +22,9 @@ bad7 := "hello" * 3
 bad8 := "world" - 1
 
 /* Record field type mismatch */
-Point :: {x = Num; y = Num}
+Point :: (x = Num; y = Num)
 p :: Point
-p = {x = "wrong"; y = 3}
+p = (x = "wrong"; y = 3)
 
 /* Valid code — no errors expected here */
 ok1 = double 5

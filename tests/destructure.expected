@@ -1,12 +1,12 @@
 10
 20
 10
-Point = Point {x = 10, y = 20}
-_destruct_119 = Point {x = 10, y = 20}
+Point = Point (x = 10; y = 20)
+_destruct_119 = Point (x = 10; y = 20)
 x = 10
 y = 20
 main1 = 0
 main2 = 0
-_destruct_273 = Point {x = 10, y = 20}
+_destruct_273 = Point (x = 10; y = 20)
 myX = 10
 main3 = 0

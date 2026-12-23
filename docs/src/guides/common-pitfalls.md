@@ -4,48 +4,49 @@ A guide to the most frequent mistakes and surprises in milang,
 especially for developers coming from Haskell, Python, or other
 mainstream languages.
 
-## Record Literals Must Be Parenthesized as Arguments
+## Parentheses Are Data, Braces Are Scopes
 
-A bare `{...}` after an expression is parsed as a **record update** (`<-`),
-not a function argument.
+`(x = 1; y = 2)` is a record and `{x = 1; y = 2}` is a scope. They look
+alike, and both give a record here, but a record's fields are computed in the
+surrounding scope while a scope's bindings see each other:
 
 ```milang
--- WRONG: parsed as (if cond) <- {x = 1} — a record update on if's result
-f cond = if cond {x = 1} {x = 2}
-
--- RIGHT: parenthesize the record literal
-f cond = if cond ({x = 1}) ({x = 2})
-
--- RIGHT: bind first, then pass
-f cond = if cond a b
-  a = {x = 1}
-  b = {x = 2}
+x = 100
+r = (x = 1; y = x)     -- (x = 1; y = 100): y is the outer x
+s = {x = 1; y = x}     -- (x = 1; y = 1): y is the binding above
 ```
 
-When a record literal follows a function call without parentheses, the
-parser treats it as a record update expression instead of a function
-argument.
+A binding's own name, outside a lambda, means the outer binding in both, so
+`mkPoint x y = {x = x; y = y}` and `step x = {x = x + 1; x * 2}` use the
+parameter `x`. With no outer binding of that name, it is an error.
 
-## Blocks Return Records, Not the Last Expression
+Braces after a constructor are its argument, as after any function:
+`Just {a = 1}` is `Just` holding the record `(a = 1)`, while
+`Just (val = 1)` names `Just`'s field and is the same as `Just 1`.
 
-Unlike Python or Rust, a block of bindings returns the **record of all
-named bindings**, not the last expression.
+## A Block Without a Final Expression Is a Record
+
+A block of bindings (indented, or in braces) whose last line is a binding
+returns the **record of its named bindings**. End it with a bare expression
+to return that instead:
 
 ```milang
--- Returns {doubled = 14, tripled = 21} — NOT tripled
+-- Returns (doubled = 14; tripled = 21)
 compute x =
   doubled = x * 2
   tripled = x * 3
 
--- To return a specific value, put the body expression FIRST:
-compute x = tripled
+-- Returns 35
+compute x =
+  doubled = x * 2
+  tripled = x * 3
+  doubled + tripled
+
+-- The body can also come first, with the local bindings indented below
+compute x = doubled + tripled
   doubled = x * 2
   tripled = x * 3
 ```
-
-The with-binding pattern — body expression on the same line as `=`,
-local bindings indented below — is the standard way to write functions
-that return a specific value.
 
 ## Line Continuation with `\`
 
@@ -281,9 +282,9 @@ In records and inline scopes, `;` separates fields.  It is not a
 statement terminator:
 
 ```milang
-point = {x = 1; y = 2}           -- record with two fields
+point = (x = 1; y = 2)           -- record with two fields
 f x = x -> 0 = "a"; _ = "b"     -- pattern match with two alternatives
-{a = 1; b = 2; c = 3}            -- three-field record
+(a = 1; b = 2; c = 3)            -- three-field record
 ```
 
 ## No Parentheses Around Function Arguments
@@ -334,5 +335,5 @@ expensive := computeHeavyThing x
 Prefix `~` creates an inline thunk:
 
 ```milang
-pair = {now = compute x; later = ~(compute y)}
+pair = (now = compute x; later = ~(compute y))
 ```

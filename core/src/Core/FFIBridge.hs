@@ -79,8 +79,8 @@ data Bridge = Bridge
   , bRecN :: P -> IO CInt
   , bRecName :: P -> CInt -> IO CString
   , bRecField :: P -> CInt -> IO P
-  , bGetPtr :: P -> IO (Ptr ())
   , bRawPtr :: P -> IO (Ptr ())
+  , bPtrCType :: P -> IO CString
   , bSizedWidth :: P -> IO CInt
   , bSizedSigned :: P -> IO CInt
   , bSizedIsBig :: P -> IO CInt
@@ -165,8 +165,9 @@ loadBridge dl = do
          <*> (dynPFloat <$> sym "br_get_float32") <*> (dynPCStr <$> sym "br_str_data")
          <*> (dynPInt <$> sym "br_str_len") <*> (dynPCStr <$> sym "br_rec_tag")
          <*> (dynPInt <$> sym "br_rec_n") <*> (dynPIntCStr <$> sym "br_rec_name")
-         <*> (dynPIntP <$> sym "br_rec_field") <*> (dynPPtr <$> sym "br_get_ptr")
-         <*> (dynPPtr <$> sym "br_raw_ptr") <*> (dynPInt <$> sym "br_sized_width")
+         <*> (dynPIntP <$> sym "br_rec_field")
+         <*> (dynPPtr <$> sym "br_raw_ptr") <*> (dynPCStr <$> sym "br_ptr_ctype")
+         <*> (dynPInt <$> sym "br_sized_width")
          <*> (dynPInt <$> sym "br_sized_signed") <*> (dynPInt <$> sym "br_sized_isbig")
          <*> (dynPI64 <$> sym "br_sized_int") <*> (dynPCStr <$> sym "br_big_str")
          <*> (dynPPP <$> sym "br_apply")
@@ -265,8 +266,9 @@ cToValue conv@(Conv b _) p0 = do
         v <- bRecField b p i >>= cToValue conv
         pure (name, v)
       pure (VRec tag fs)
-    7 -> VPtr <$> bGetPtr b p
-    8 -> VExt "managed" p <$> bRawPtr b p
+    -- pointers stay in C, held by handle: their C type goes with them
+    7 -> held "ptr:" p
+    8 -> held "managed:" p
     9 -> do
       w <- bSizedWidth b p
       s <- bSizedSigned b p
@@ -276,6 +278,10 @@ cToValue conv@(Conv b _) p0 = do
         else fromIntegral <$> bSizedInt b p
       pure (if w == 0 then VInt n else wrapSized (fromIntegral w) (s /= 0) n)
     _ -> pure (VCFun p (applyC conv p))   -- closures
+  where
+    held kind p = do
+      t <- bPtrCType b p >>= peekText
+      VExt (kind <> t) p <$> bRawPtr b p
 
 applyC :: Conv -> P -> Value -> IO Value
 applyC conv@(Conv b _) f x = do

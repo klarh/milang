@@ -1,5 +1,5 @@
--- Braces after a constructor whose fields they do not name are its
--- argument: Cons {kind = 1} rest conses a record, also when rest is only
+-- Braces after a constructor are its argument, like after any function:
+-- Cons {kind = 1} rest conses the record (kind = 1), also when rest is only
 -- known at run time and in a function defined before use.
 item k = Cons {kind = k; text = "t"} []
 push acc k = Cons {kind = k} acc
@@ -9,15 +9,15 @@ pre = Cons 1
 -- record arguments inside match alternatives
 f r = r.a + r.b
 g m = m ->
-  Just = f {a = m.val; b = 1}
+  Just = f (a = m.val; b = 1)
   Nothing = 0
-h x = x -> 0 = 0; _ = f {a = x; b = 2}
+h x = x -> 0 = 0; _ = f (a = x; b = 2)
 
 main world =
   k = len world.argv
   world.io.println (item k)
   world.io.println (push (push [] k) 2)
-  world.io.println (len (push (slice [{kind = 9}] 0 k) 3))
+  world.io.println (len (push (slice [(kind = 9)] 0 k) 3))
   world.io.println (wrap k)
   world.io.println (pre (slice [5] 0 k))
   world.io.println (map (Cons 0) [[k], [2]])

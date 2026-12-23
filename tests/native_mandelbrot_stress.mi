@@ -22,7 +22,7 @@ test_map = map (\cx -> mandel_iter 0.0 0.0 (cx * 0.5 + 0.0) 0.0 0 10) (range 0 4
 
 -- Test: record-based parameters
 compute_point params = mandel_iter 0.0 0.0 params.cx params.cy 0 params.max_iter
-test_record = compute_point ({cx = 0.0 - 0.5; cy = 0.5; max_iter = 10})
+test_record = compute_point (cx = 0.0 - 0.5; cy = 0.5; max_iter = 10)
 
 main world =
   io = world.io

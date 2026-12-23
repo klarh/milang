@@ -2,22 +2,22 @@
 
 /* Pipe operators — low precedence, opposite associativity */
 (|>) x f = f x
-(|>) :! {prec = 10; assoc = Left}
+(|>) :! (prec = 10; assoc = Left)
 
 (<|) f x = f x
-(<|) :! {prec = 10; assoc = Right}
+(<|) :! (prec = 10; assoc = Right)
 
 /* Composition — higher precedence than pipe */
 (>=>) f g x = g (f x)
-(>=>) :! {prec = 40; assoc = Right}
+(>=>) :! (prec = 40; assoc = Right)
 
 /* Custom arithmetic — between default and high */
 (+++) a b = a + b + 1
-(+++) :! {prec = 55; assoc = Left}
+(+++) :! (prec = 55; assoc = Left)
 
 /* High precedence custom operator */
 (!!) a b = a * b
-(!!) :! {prec = 80; assoc = Left}
+(!!) :! (prec = 80; assoc = Left)
 
 /* Helper functions */
 double x = x * 2

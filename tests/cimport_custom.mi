@@ -1,5 +1,5 @@
 -- Test importing a custom C header with source linking
-lib = import' "lib/mylib.h" ({src = "lib/mylib.c"})
+lib = import' "lib/mylib.h" (src = "lib/mylib.c")
 
 a = lib.add_ints 3 4
 main1 :~ [console]

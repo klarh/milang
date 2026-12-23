@@ -63,7 +63,7 @@ Inside a remote module, a relative path is resolved against the module's own URL
 URL imports must be pinned by their SHA-256 hash using the `import'` form:
 
 ```milang
-lib = import' "https://example.com/lib.mi" ({sha256 = "a1b2c3..."})
+lib = import' "https://example.com/lib.mi" (sha256 = "a1b2c3...")
 ```
 
 If the downloaded content does not match the hash, compilation fails. The hash also covers every module the import pulls in, so the imports inside a remote module need no pins of their own. The `milang pin` command computes the hashes and writes them into your file, both for plain `import` lines and for `import'` lines whose options have no `sha256` yet:
@@ -87,7 +87,7 @@ result = m.sin 1.0
 You can also associate C source files and compiler flags with `import'`:
 
 ```milang
-lib = import' "mylib.h" ({src = "mylib.c"})
+lib = import' "mylib.h" (src = "mylib.c")
 answer = lib.add_ints 3 4
 ```
 

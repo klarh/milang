@@ -174,16 +174,16 @@ preludeSrc = T.unlines
 -- These are exposed as the 'ffi' object passed to import' annotate functions.
 ffiFunctions :: Text
 ffiFunctions = T.unlines
-  [ "struct name = {_ffi = \"struct\"; name = name; fields = []}"
-  , "field name ctype desc = desc <- {fields = Cons {head = {name = name; ctype = ctype}; tail = desc.fields}}"
-  , "out func = {_ffi = \"out\"; func = func; params = []}"
-  , "param index ctype desc = desc <- {params = Cons {head = {index = index; ctype = ctype}; tail = desc.params}}"
-  , "opaque name = {_ffi = \"opaque\"; name = name; accessors = []}"
-  , "accessor path ctype desc = desc <- {accessors = Cons {head = {name = path; ctype = ctype}; tail = desc.accessors}}"
-  , "include path desc = desc <- {include = path}"
-  , "bytes func lenIndex = {_ffi = \"bytes\"; func = func; len = lenIndex; free = \"\"; params = []}"
-  , "free fname desc = desc <- {free = fname}"
-  , "nonnull func = {_ffi = \"nonnull\"; func = func}"
+  [ "struct name = (_ffi = \"struct\"; name = name; fields = [])"
+  , "field name ctype desc = desc <- (fields = Cons (head = (name = name; ctype = ctype); tail = desc.fields))"
+  , "out func = (_ffi = \"out\"; func = func; params = [])"
+  , "param index ctype desc = desc <- (params = Cons (head = (index = index; ctype = ctype); tail = desc.params))"
+  , "opaque name = (_ffi = \"opaque\"; name = name; accessors = [])"
+  , "accessor path ctype desc = desc <- (accessors = Cons (head = (name = path; ctype = ctype); tail = desc.accessors))"
+  , "include path desc = desc <- (include = path)"
+  , "bytes func lenIndex = (_ffi = \"bytes\"; func = func; len = lenIndex; free = \"\"; params = [])"
+  , "free fname desc = desc <- (free = fname)"
+  , "nonnull func = (_ffi = \"nonnull\"; func = func)"
   ]
 
 -- | Build the ffi namespace for the C backend.
