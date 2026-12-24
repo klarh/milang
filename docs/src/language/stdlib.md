@@ -201,6 +201,15 @@ halves one after the other, with the same result.
 |----------|-----------|-------------|
 | `gc_manage` | `Pointer : Native : Managed` | Wrap an FFI pointer with a finalizer for automatic GC cleanup. See [C FFI — Memory Management](./ffi.md#memory-management-for-ffi-pointers). |
 
+Compiled programs collect garbage with a copying collector. Two environment
+variables help when looking into memory use:
+
+- `MILANG_GC_STATS=1` reports each collection on stderr (memory before and
+  after, closure environments kept, roots).
+- `MILANG_GC_STRESS=n` collects after every `n` bytes allocated. It is slow;
+  `make test-stress` runs the test suite this way under AddressSanitizer, so
+  that a value the collector failed to keep is reported where it is used.
+
 ## Operators
 
 | Operator | Signature | Description |

@@ -65,8 +65,11 @@ static MI_TLS int mi_arena_gc_running = 0;
 // MILANG_GC_STRESS=n: collect after every n bytes allocated (for testing
 // that every live value is reachable from a root)
 static size_t mi_gc_stress = 0;
+// MILANG_GC_STATS: report each collection on stderr
+static int mi_gc_stats = 0;
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((constructor)) static void mi_gc_stress_init(void) {
+  mi_gc_stats = getenv("MILANG_GC_STATS") != NULL;
   const char *s = getenv("MILANG_GC_STRESS");
   if (s && *s) {
     mi_gc_stress = (size_t)strtoull(s, NULL, 10);
@@ -117,7 +120,9 @@ static void mi_arena_reset(MiArenaMark m) {
 typedef struct MiVal MiVal;
 
 // ── MiVal: runtime values ──
-typedef enum { MI_INT, MI_FLOAT, MI_FLOAT32, MI_STRING, MI_RECORD, MI_THUNK, MI_NATIVE, MI_POINTER, MI_MANAGED, MI_SIZED_INT, MI_TAILCALL } MiType;
+typedef enum { MI_INT, MI_FLOAT, MI_FLOAT32, MI_STRING, MI_RECORD, MI_THUNK, MI_NATIVE, MI_POINTER, MI_MANAGED, MI_SIZED_INT, MI_TAILCALL,
+  // (only during a collection: an old fields array already copied; see mi_val_to_arena)
+  MI_FORWARD } MiType;
 
 struct MiVal {
   MiType type;
@@ -555,31 +560,10 @@ static MiVal mi_native_env(MiVal (*fn)(MiVal, void*), void *env) {
 #define MI_NENV_HDR 8
 typedef struct MiNenvNode { void *raw; int nfields; struct MiNenvNode *next; } MiNenvNode;
 static MI_TLS MiNenvNode *mi_nenv_list = NULL;
-static MI_TLS MiNenvNode *mi_nenv_deferred = NULL;
 // The epoch of the heap's latest collection. Epochs are numbered across all
 // threads, so one heap's marks never look current to another's collection.
 static MI_TLS int mi_gc_epoch = 0;
 static int mi_gc_epoch_counter = 0;
-// Nenv mark stack: scoped sweep boundaries
-#define MI_NENV_MARK_STACK_SIZE 256
-static MI_TLS MiNenvNode *mi_nenv_marks[MI_NENV_MARK_STACK_SIZE];
-static MI_TLS int mi_nenv_mark_count = 0;
-static void mi_nenv_push_mark(void) {
-  if (mi_nenv_mark_count < MI_NENV_MARK_STACK_SIZE)
-    mi_nenv_marks[mi_nenv_mark_count++] = mi_nenv_list;
-}
-static void mi_nenv_pop_mark(void) {
-  if (mi_nenv_mark_count > 0) {
-    MiNenvNode *mark = mi_nenv_marks[--mi_nenv_mark_count];
-    // Move nodes from this scope to deferred list for lazy cleanup
-    while (mi_nenv_list && mi_nenv_list != mark) {
-      MiNenvNode *nn = mi_nenv_list;
-      mi_nenv_list = nn->next;
-      nn->next = mi_nenv_deferred;
-      mi_nenv_deferred = nn;
-    }
-  }
-}
 static void *mi_nenv_alloc(size_t size) {
   void *raw = mi_safe_calloc(1, MI_NENV_HDR + size);
   ((int*)raw)[1] = mi_heap_id;
@@ -775,6 +759,30 @@ static void mi_val_free_deep(MiVal v) {
   }
 }
 
+// The blocks being collected (this heap's, during a collection), sorted by
+// address: a fields array in one of them is replaced by a forwarding marker
+// once copied, so that data reached several times is copied once. Arrays
+// anywhere else (static data, a waiting heap's arena) are copied without
+// being written to.
+typedef struct { char *lo, *hi; } MiGcRange;
+static MI_TLS MiGcRange *mi_gc_old = NULL;
+static MI_TLS int mi_gc_old_count = 0, mi_gc_old_cap = 0;
+static int mi_gc_is_old(const void *p) {
+  const char *c = (const char*)p;
+  int lo = 0, hi = mi_gc_old_count - 1;
+  while (lo <= hi) {
+    int mid = (lo + hi) >> 1;
+    if (c < mi_gc_old[mid].lo) hi = mid - 1;
+    else if (c >= mi_gc_old[mid].hi) lo = mid + 1;
+    else return 1;
+  }
+  return 0;
+}
+static int mi_gc_range_cmp(const void *a, const void *b) {
+  const char *x = ((const MiGcRange*)a)->lo, *y = ((const MiGcRange*)b)->lo;
+  return x < y ? -1 : x > y;
+}
+
 static MiVal mi_val_to_arena(MiVal v) {
   switch (v.type) {
   case MI_STRING: return mi_stringn(v.as.str.data, v.as.str.len);
@@ -786,15 +794,29 @@ static MiVal mi_val_to_arena(MiVal v) {
       MiVal r = cur;
       int n = cur.as.rec.nfields;
       if (n == 0) { *dst = r; break; }
+      MiVal *of = cur.as.rec.fields;
+      int old = mi_gc_is_old(of);
+      if (old && of[0].type == MI_FORWARD) {
+        // copied already: share the copy
+        r.as.rec.fields = of[0].as.rec.fields;
+        r.as.rec.names = of[0].as.rec.names;
+        *dst = r; break;
+      }
       if (!cur.as.rec.fixed_names) {
         r.as.rec.names = mi_alloc_raw(n * sizeof(const char*));
         memcpy((void*)r.as.rec.names, cur.as.rec.names, n * sizeof(const char*));
       }
       r.as.rec.fields = mi_alloc_raw(n * sizeof(MiVal));
+      MiVal f0 = of[0];
+      if (old) {
+        MiVal fw; fw.type = MI_FORWARD;
+        fw.as.rec.fields = r.as.rec.fields; fw.as.rec.names = r.as.rec.names;
+        of[0] = fw;
+      }
       for (int i = 0; i < n - 1; i++)
-        r.as.rec.fields[i] = mi_val_to_arena(cur.as.rec.fields[i]);
+        r.as.rec.fields[i] = mi_val_to_arena(i == 0 ? f0 : of[i]);
       *dst = r;
-      MiVal tail = cur.as.rec.fields[n - 1];
+      MiVal tail = n == 1 ? f0 : of[n - 1];
       if (tail.type == MI_RECORD) {
         dst = &r.as.rec.fields[n - 1];
         cur = tail;
@@ -929,6 +951,17 @@ static void mi_gc_collect_arena(void) {
   MiArenaBlock *old = mi_arena.head;
   mi_arena.head = NULL;
   mi_arena_total = 0;
+  mi_gc_old_count = 0;
+  for (MiArenaBlock *b = old; b; b = b->next) {
+    if (mi_gc_old_count == mi_gc_old_cap) {
+      mi_gc_old_cap = mi_gc_old_cap ? mi_gc_old_cap * 2 : 256;
+      mi_gc_old = (MiGcRange*)mi_safe_realloc(mi_gc_old, mi_gc_old_cap * sizeof(MiGcRange));
+    }
+    mi_gc_old[mi_gc_old_count].lo = b->data;
+    mi_gc_old[mi_gc_old_count].hi = b->data + b->used;
+    mi_gc_old_count++;
+  }
+  qsort(mi_gc_old, mi_gc_old_count, sizeof(MiGcRange), mi_gc_range_cmp);
   // Copy global and pinned roots (the main heap's: a `par` half only reads
   // them, and they stay where they are until it is done)
   if (mi_heap_is_main) {
@@ -956,28 +989,25 @@ static void mi_gc_collect_arena(void) {
       } else mp = &m->gc_next;
     }
   }
-  // Scoped nenv sweep: free unreachable nodes within innermost mark boundary.
-  // Nodes before boundary: reachable ones already updated by root scanning;
-  // dead ones are skipped to avoid copying dead data to new arena.
-  MiNenvNode *_nenv_boundary = (mi_nenv_mark_count > 0) ? mi_nenv_marks[mi_nenv_mark_count - 1] : NULL;
+  // Closure environments not reached are dead (their fields would point
+  // into the old arena): free them
+  size_t nenv_kept = 0;
   { MiNenvNode **_np = &mi_nenv_list;
-    while (*_np && *_np != _nenv_boundary) {
+    while (*_np) {
       MiNenvNode *nn = *_np;
-      int *ep = (int*)nn->raw;
-      if (*ep == mi_gc_epoch) { _np = &nn->next; }
+      if (*(int*)nn->raw == mi_gc_epoch) { _np = &nn->next; nenv_kept++; }
       else { *_np = nn->next; free(nn->raw); free(nn); }
     }
   }
-  // Sweep deferred nenv list: free dead nodes from completed scopes
-  { MiNenvNode **_dp = &mi_nenv_deferred;
-    while (*_dp) {
-      MiNenvNode *nn = *_dp;
-      int *ep = (int*)nn->raw;
-      if (*ep == mi_gc_epoch) { _dp = &nn->next; }
-      else { *_dp = nn->next; free(nn->raw); free(nn); }
-    }
+  if (mi_gc_stats) {
+    size_t before = 0;
+    for (MiArenaBlock *b = old; b; b = b->next) before += b->used;
+    fprintf(stderr, "[gc heap %d] %zu KB -> %zu KB live; %zu closure envs; %d roots\n",
+            mi_heap_id, before / 1024, mi_arena_total / 1024, nenv_kept,
+            mi_gc_root_count - mi_gc_root_base);
   }
   // Free old arena blocks
+  mi_gc_old_count = 0;
   while (old) { MiArenaBlock *n = old->next; free(old); old = n; }
   // Dynamic threshold: next GC at max(base, 2x live data)
   mi_arena_gc_next = mi_arena_total * 2;
@@ -1374,26 +1404,26 @@ static MiVal mi_builtin_if(MiVal cond, void *env) {
 // A heap's memory, handed from a finished half to the heap adopting it
 typedef struct {
   MiArenaBlock *arena; size_t arena_total;
-  MiNenvNode *nenv_list, *nenv_deferred;
+  MiNenvNode *nenv_list;
   MiGcManaged *managed, *pending_final;
 } MiHeapPkg;
 // The state of the heap a thread leaves while it evaluates a half
 typedef struct {
   MiArena arena; size_t total, gc_next;
-  MiNenvNode *nenv_list, *nenv_deferred;
+  MiNenvNode *nenv_list;
   MiGcManaged *managed, *pending_final;
   int heap_id, is_main, root_base, epoch;
 } MiHeapSave;
 
 static void mi_heap_enter(MiHeapSave *sv) {
   sv->arena = mi_arena; sv->total = mi_arena_total; sv->gc_next = mi_arena_gc_next;
-  sv->nenv_list = mi_nenv_list; sv->nenv_deferred = mi_nenv_deferred;
+  sv->nenv_list = mi_nenv_list;
   sv->managed = mi_gc_managed_list; sv->pending_final = mi_gc_pending_final;
   sv->heap_id = mi_heap_id; sv->is_main = mi_heap_is_main;
   sv->root_base = mi_gc_root_base; sv->epoch = mi_gc_epoch;
   mi_arena.head = NULL; mi_arena_total = 0;
   mi_arena_gc_next = mi_gc_stress ? mi_gc_stress : MI_ARENA_GC_THRESHOLD;
-  mi_nenv_list = NULL; mi_nenv_deferred = NULL;
+  mi_nenv_list = NULL;
   mi_gc_managed_list = NULL; mi_gc_pending_final = NULL;
   mi_heap_id = __atomic_add_fetch(&mi_heap_next_id, 1, __ATOMIC_RELAXED);
   mi_heap_is_main = 0;
@@ -1402,10 +1432,10 @@ static void mi_heap_enter(MiHeapSave *sv) {
 }
 static void mi_heap_leave(MiHeapSave *sv, MiHeapPkg *out) {
   out->arena = mi_arena.head; out->arena_total = mi_arena_total;
-  out->nenv_list = mi_nenv_list; out->nenv_deferred = mi_nenv_deferred;
+  out->nenv_list = mi_nenv_list;
   out->managed = mi_gc_managed_list; out->pending_final = mi_gc_pending_final;
   mi_arena = sv->arena; mi_arena_total = sv->total; mi_arena_gc_next = sv->gc_next;
-  mi_nenv_list = sv->nenv_list; mi_nenv_deferred = sv->nenv_deferred;
+  mi_nenv_list = sv->nenv_list;
   mi_gc_managed_list = sv->managed; mi_gc_pending_final = sv->pending_final;
   mi_heap_id = sv->heap_id; mi_heap_is_main = sv->is_main;
   mi_gc_root_base = sv->root_base; mi_gc_epoch = sv->epoch;
@@ -1420,13 +1450,10 @@ static void mi_heap_adopt(MiHeapPkg *p) {
     tail->next = mi_arena.head; mi_arena.head = p->arena;
     mi_arena_total += p->arena_total;
   }
-  MiNenvNode **lists[2] = { &p->nenv_list, &p->nenv_deferred };
-  MiNenvNode **dests[2] = { &mi_nenv_list, &mi_nenv_deferred };
-  for (int k = 0; k < 2; k++) {
-    MiNenvNode *n = *lists[k];
-    if (!n) continue;
+  if (p->nenv_list) {
+    MiNenvNode *n = p->nenv_list;
     for (;;) { ((int*)n->raw)[1] = mi_heap_id; if (!n->next) break; n = n->next; }
-    n->next = *dests[k]; *dests[k] = *lists[k];
+    n->next = mi_nenv_list; mi_nenv_list = p->nenv_list;
   }
   MiGcManaged **mlists[2] = { &p->managed, &p->pending_final };
   MiGcManaged **mdests[2] = { &mi_gc_managed_list, &mi_gc_pending_final };

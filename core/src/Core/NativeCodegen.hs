@@ -663,10 +663,9 @@ nExprToC0 st (With body bindings)
           -- variables, so roots pushed by an iteration that ends in a tail
           -- call (rooted case scrutinees, ...) don't accumulate.
           rcVar = glabel ++ "_rc"
-          rootPop = "mi_nenv_pop_mark(); mi_gc_root_count = " ++ rcVar ++ " - " ++ show (length gParamVars) ++ "; "
+          rootPop = "mi_gc_root_count = " ++ rcVar ++ " - " ++ show (length gParamVars) ++ "; "
           gcCheck = "mi_gc_root_count = " ++ rcVar ++ "; if (mi_arena_total > mi_arena_gc_next) mi_gc_collect_arena(); "
       pure $ "({ " ++ initDecls ++ "int " ++ rcVar ++ " = mi_gc_root_count; MiVal " ++ gResultVar ++ "; " ++
-             "mi_nenv_push_mark(); " ++
              "MiArenaMark " ++ gMark ++ " = mi_arena_mark(); " ++
              glabel ++ ": " ++ gcCheck ++ gResultVar ++ " = " ++ bodyC ++ "; " ++
              rootPop ++ gResultVar ++ "; })"
@@ -1098,10 +1097,10 @@ emitFlatFn st name allParams innerBody = do
         then let rootPush = concat [ "  mi_gc_root_push(&" ++ cv ++ ");\n"
                                    | cv <- paramCVars ]
                  gcCheck = "  mi_gc_root_count = " ++ label ++ "_rc;\n  if (mi_arena_total > mi_arena_gc_next) mi_gc_collect_arena();\n"
-             in rootPush ++ "  int " ++ label ++ "_rc = mi_gc_root_count;\n  mi_nenv_push_mark();\n" ++ "  MiArenaMark " ++ label ++ "_am = mi_arena_mark();\n  " ++ label ++ ":;\n" ++ gcCheck
+             in rootPush ++ "  int " ++ label ++ "_rc = mi_gc_root_count;\n" ++ "  MiArenaMark " ++ label ++ "_am = mi_arena_mark();\n  " ++ label ++ ":;\n" ++ gcCheck
         else ""
       rootPop = if isSelfRec
-        then "  mi_nenv_pop_mark();\n  mi_gc_root_count = " ++ label ++ "_rc - " ++ show (length paramCVars) ++ ";\n"
+        then "  mi_gc_root_count = " ++ label ++ "_rc - " ++ show (length paramCVars) ++ ";\n"
         else ""
   if isSelfRec
     then addTopDef st $ unlines
