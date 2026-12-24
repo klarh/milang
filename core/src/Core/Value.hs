@@ -12,9 +12,11 @@ module Core.Value
   , mkRecord, mkCons, mkNil, mkJust, mkNothing, mkOk, mkErr
   , listToValue
   , wrapSized
+  , parDepth
   ) where
 
-import Control.Exception (Exception, throwIO)
+import Control.Exception (Exception, throwIO, finally)
+import System.IO.Unsafe (unsafePerformIO)
 import qualified Data.ByteString as BS
 import Data.IORef
 import Data.Text (Text)
@@ -58,6 +60,8 @@ class Monad m => PrimM m where
   forceV :: Value -> m Value
   -- | A runtime error.
   failV :: Text -> m a
+  -- | Inside a par half (where the world's effects are refused).
+  withinPar :: m a -> m a
 
 instance PrimM IO where
   forceV (VThunk ref) = do
@@ -72,6 +76,9 @@ instance PrimM IO where
         pure v
   forceV v = pure v
   failV msg = throwIO (MiError msg)
+  withinPar act = do
+    modifyIORef' parDepth (+ 1)
+    act `finally` modifyIORef' parDepth (subtract 1)
 
 -- | Constant folding: an error becomes an Error node; meeting something that
 -- isn't a known value (a lazy value) means the expression can't be folded.
@@ -92,6 +99,12 @@ instance PrimM Fold where
   forceV (VThunk _) = Fold (Left FoldStuck)
   forceV v = pure v
   failV = Fold . Left . FoldErr
+  withinPar = id
+
+-- | How many par halves are being evaluated (effects are refused inside).
+parDepth :: IORef Int
+parDepth = unsafePerformIO (newIORef 0)
+{-# NOINLINE parDepth #-}
 
 mkRecord :: Text -> [(Text, Value)] -> Value
 mkRecord = VRec

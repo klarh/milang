@@ -15,6 +15,8 @@ preludeSrc = T.unlines
   , "Maybe = {Nothing; Just val}"
   , "Result = {Ok value; Err msg}"
   , "if cond #t #e = (truthy cond) -> 0 = $e; _ = $t"
+  -- (a, b), the two evaluated at the same time (they must be pure)
+  , "par #a #b = _par ~($a) ~($b)"
   -- falsy: False, Nil, Nothing, any integer 0, 0.0 and "" (the last three
   -- are checked by the _truthy builtin)
   , "truthy val = val -> False = 0; Nil = 0; Nothing = 0; _ = _truthy val"

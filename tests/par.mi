@@ -1,0 +1,27 @@
+-- par: the pair of its two halves, evaluated in parallel
+fib n = if (n < 2) n (fib (n - 1) + fib (n - 2))
+pfib n = if (n < 12) (fib n) (add (par (pfib (n - 1)) (pfib (n - 2))))
+add p = p._0 + p._1
+build n = map (\i -> (i, toString i)) (range 0 n)
+main world =
+  n = len world.argv + 24
+  (a, b) = par (fib n) (fib (n + 1))
+  world.io.println [a, b]
+  -- closures and data from the caller, allocation-heavy halves
+  xs = build (n * 800)
+  k = n
+  (s1, s2) = par (sum (map (\p -> p._0 * k) xs)) (len (filter (\p -> len p._1 > 3) xs))
+  world.io.println [s1, s2]
+  -- nested
+  (xy, z) = par (par (fib 20) (fib 21)) (fib 22)
+  (x, y) = xy
+  world.io.println [x, y, z]
+  -- many in a list
+  pairs = map (\i -> par (fib (i + 10)) (i * 2)) (range 0 10)
+  world.io.println (map (\p -> p._0 + p._1) pairs)
+  -- allocation-heavy halves (their heaps collect while the caller waits)
+  big = map (\i -> [i, i + 1, i + 2]) (range 0 (n * 2500))
+  (t1, t2) = par (sum (map (\l -> sum l) big)) (len (map (\l -> map toString l) big))
+  world.io.println [t1, t2]
+  -- par recursion: deeper than there are workers
+  world.io.println (pfib 22)

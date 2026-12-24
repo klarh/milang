@@ -1410,7 +1410,7 @@ cmdReduce cc noCache opts = do
 -- | Compiler arguments for a program's C dependencies.
 linkArgs :: LinkInfo -> [String]
 linkArgs li = nub (map ("-I" ++) (linkIncludes li)) ++ nub (linkSources li)
-              ++ nub (linkCCFlags li) ++ nub ("-lm" : linkFlags li)
+              ++ nub (linkCCFlags li) ++ nub ("-lm" : "-pthread" : linkFlags li)
 
 -- | run --interpret: evaluate the reduced program directly
 cmdRun :: String -> Bool -> RunOpts -> IO ()
@@ -1457,7 +1457,7 @@ cmdCompileNative cc noCache opts = do
   hidden0 <- scriptHidden file reduced
   let stripped = optimize (stripDeepModules 3 reduced)
       hidden = hidden0 <> optimizerNames stripped
-      extraFlags = nub ("-lm" : linkFlags li)
+      extraFlags = nub ("-lm" : "-pthread" : linkFlags li)
       extraSrcs  = nub (linkSources li)
       extraIncls = nub (map ("-I" ++) (linkIncludes li))
       extraCCFlags = nub (linkCCFlags li)
@@ -1500,7 +1500,7 @@ cmdRunNative cc noCache opts = do
       hidden = hidden0 <> optimizerNames stripped
       cFile = dropExtension file ++ "_native.c"
       binBase = takeDirectory file </> (takeBaseName file ++ "_native")
-      extraFlags = nub ("-lm" : linkFlags li)
+      extraFlags = nub ("-lm" : "-pthread" : linkFlags li)
       extraSrcs  = nub (linkSources li)
       extraIncls = nub (map ("-I" ++) (linkIncludes li))
       extraCCFlags = nub (linkCCFlags li)

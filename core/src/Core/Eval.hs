@@ -432,7 +432,11 @@ primValue p = go (primArity p) []
 -- ── The world ───────────────────────────────────────────────────────
 
 ioFn :: Text -> (Value -> IO Value) -> Value
-ioFn = VBuiltin
+ioFn name f = VBuiltin name $ \v -> do
+  depth <- readIORef parDepth
+  when (depth > 0) $
+    failV (name <> ": effects are not allowed inside par (both halves must be pure)")
+  f v
 
 ioFn2 :: Text -> (Value -> Value -> IO Value) -> Value
 ioFn2 name f = VBuiltin name (\x -> pure (ioFn name (f x)))

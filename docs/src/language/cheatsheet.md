@@ -297,6 +297,7 @@ f #param = $param       -- auto-quote param: compiler quotes arg at call site
 - `toString x` — convert to string
 - `toInt s` — parse string to int; returns `Just` on success, `Nothing` on failure
 - `toFloat s` — parse string to float; returns `Just` on success, `Nothing` on failure
+- `par a b` — the pair `(a, b)`, its halves evaluated in parallel (both must be pure)
 
 ### String
 - `slice s start end` — substring (byte indices)

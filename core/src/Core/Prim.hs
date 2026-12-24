@@ -652,6 +652,11 @@ prims =
   , Prim "bitAnd" 2 $ \[a, b] -> bitop "bitAnd" (.&.) a b
   , Prim "bitOr" 2 $ \[a, b] -> bitop "bitOr" (.|.) a b
   , Prim "bitXor" 2 $ \[a, b] -> bitop "bitXor" xor a b
+  -- par a b: (a, b). The interpreter evaluates the two in turn (the C
+  -- runtime in parallel); either way they may not use the world's effects.
+  , Prim "_par" 2 $ \[a0, b0] -> do
+      (a, b) <- withinPar ((,) <$> forceV a0 <*> forceV b0)
+      pure (VRec "" [("_0", a), ("_1", b)])
   , Prim "_fmath1" 2 $ \[o0, x0] -> do
       op <- expectIndex "_fmath1" o0
       x <- expectDouble "std/math" x0
@@ -728,3 +733,4 @@ parseIntStrict s = case BC.uncons s of
   where
     digits r | not (BS.null r) && BC.all isDigit r = Just (BS.foldl' (\acc c -> acc * 10 + fromIntegral (c - 48)) 0 r)
              | otherwise = Nothing
+

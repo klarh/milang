@@ -44,6 +44,7 @@ runtimeBuiltins =
   , ("bitAnd",      "mi_builtin_bitAnd")
   , ("bitOr",       "mi_builtin_bitOr")
   , ("bitXor",      "mi_builtin_bitXor")
+  , ("_par",        "mi_builtin_par")
   , ("_fmath1",     "mi_builtin_fmath1")
   , ("_fmath2",     "mi_builtin_fmath2")
   , ("__sized_int", "mi_builtin_sized_int")

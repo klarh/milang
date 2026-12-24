@@ -15,7 +15,7 @@ import qualified Data.Text as T
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Graph (stronglyConnComp, SCC(..))
-import Data.List (isPrefixOf, foldl')
+import Data.List (isPrefixOf, foldl', nub)
 import Text.Read (readMaybe)
 import Data.Char (isAlpha, isDigit, isUpper, ord)
 import Data.Text.Encoding (encodeUtf8, decodeUtf8')
@@ -821,8 +821,42 @@ evalBindings d env bindings =
       unchecked = envInlined env || not (any fromProgram bindings)
       typeWarns  = if unchecked then [] else typeCheckBindings env2 bindings
       traitWarns = if unchecked then [] else traitCheckBindings env2 expanded
+                     ++ parPurityWarnings env2 bindings
       env3 = foldl (\e w -> envAddWarning w e) env2 (typeWarns ++ traitWarns)
   in env3
+
+-- | par's two halves run at the same time, so neither may use the world:
+-- a half that reaches it (world itself, or a name bound to a part of it)
+-- is an error here. (A function given a capability as an argument is
+-- caught when it runs: effects inside par stop the program.)
+parPurityWarnings :: Env -> [Binding] -> [Warning]
+parPurityWarnings env bindings =
+  [ TraitWarning pos (bindName b)
+      "par: both halves must be pure (this one uses world's effects)"
+  | b <- bindings, bindDomain b `elem` [Value, Lazy]
+  , let start = Set.insert "world" (envImpure env `Set.difference` Set.fromList (bindParams b))
+  , pos <- nub (tainted (bindPos b) start (bindBody b)) ]
+  where
+    -- where par calls have a half that uses a world-derived name, with the
+    -- world-derived names in scope (block bindings that use one are too)
+    tainted pos ws e = case e of
+      App (App (Name "par") a) c ->
+        [ pos | any (uses ws) [a, c] ] ++ tainted pos ws a ++ tainted pos ws c
+      Lam p body -> tainted pos (Set.insert "world" (Set.delete (lamParamName p) (Set.delete p ws))) body
+      With body bs ->
+        let ws' = foldl (\acc d -> if uses acc (bindBody d) then Set.insert (bindName d) acc
+                                    else Set.delete (bindName d) acc) ws bs
+        in concat [ tainted (maybe pos Just (bindPos d)) ws' (bindBody d) | d <- bs ]
+           ++ tainted pos ws' body
+      Quote _ -> []
+      _ -> concatMap (tainted pos ws) (exprChildren e)
+    -- (world.argv is a plain value, not an effect)
+    uses ws h = case h of
+      FieldAccess (Name "world") "argv" -> False
+      Name n -> n `Set.member` ws
+      Lam p body -> uses (Set.delete p ws) body
+      Quote _ -> False
+      _ -> any (uses ws) (exprChildren h)
 
 -- | Partition bindings into value/lazy vs annotation domains
 partitionBindings :: [Binding] -> ([Binding], [Binding])
@@ -3687,7 +3721,8 @@ closedDeps env e0
       Quote _ -> False
       Splice (Name _) -> True
       Splice _ -> False
-      Thunk _ -> False
+      -- (the interpreter delays a thunk as the program would: par's halves)
+      Thunk b -> evaluable b
       _ -> all evaluable (exprChildren ex)
 
 -- | Allocation budget (bytes) for one evaluation, and for the whole

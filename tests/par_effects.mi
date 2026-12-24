@@ -1,0 +1,7 @@
+-- par's halves must be pure: using the world in one is a compile error
+main world =
+  io = world.io
+  a = par (world.io.println "x") 2
+  b = par 1 (io.println "y")
+  n = par (len world.argv) 2
+  0

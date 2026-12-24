@@ -1,0 +1,6 @@
+-- An effect the compiler cannot see (a capability passed to a function)
+-- stops the program when it runs inside par
+both io x = par (io.println x) 2
+main world =
+  p = both world.io "left"
+  world.io.println p

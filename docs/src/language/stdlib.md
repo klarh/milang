@@ -166,6 +166,35 @@ Everything else (result helpers, string builders, monads, combinators such
 as `id` and `flip`) is library code in
 [milang-bits](https://github.com/klarh/milang-bits).
 
+## Parallelism
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `par` | `a : b : (a, b)` | The pair `(a, b)`, with `a` and `b` evaluated at the same time. |
+
+Since milang values never change, two pure computations cannot interfere
+with each other: `par a b` gives exactly the result of `(a, b)`, only
+sooner. Compiled programs evaluate `a` on a worker thread while the calling
+thread evaluates `b`; when every worker is busy, the two are evaluated one
+after the other instead, so `par` can be used freely in recursion:
+
+```milang,run
+fib n = if (n < 2) n (fib (n - 1) + fib (n - 2))
+pfib n = if (n < 20) (fib n) (add (par (pfib (n - 1)) (pfib (n - 2))))
+add p = p._0 + p._1
+result = pfib 24
+```
+
+Both halves must be pure. A half that uses the world's effects (printing,
+files, processes, time, randomness) is a compile error where the compiler
+can see it, and otherwise stops the program when it runs. (`world.argv` is
+a plain value and may be used.)
+
+The number of threads is the number of processors, or the
+`MILANG_THREADS` environment variable when it is set (`MILANG_THREADS=1`
+evaluates everything on the main thread). The interpreter evaluates the two
+halves one after the other, with the same result.
+
 ## Memory Management
 
 | Function | Signature | Description |

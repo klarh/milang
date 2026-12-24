@@ -29,15 +29,39 @@ static void *mi_safe_realloc(void *ptr, size_t size) {
   return p;
 }
 
+// ── Threads ──
+// Each thread evaluates in a heap of its own: the arena, the GC's roots and
+// the lists of closure environments and managed pointers are per thread
+// (MI_TLS). `par` runs its two halves in fresh heaps (one on a worker
+// thread), which the heap that called it adopts when both are done; so a
+// collection only ever moves or rewrites memory of its own heap, and the
+// heaps below it stay unchanged while they wait (see mi_builtin_par).
+#if defined(_MSC_VER)
+#define MI_TLS __declspec(thread)
+#else
+#define MI_TLS __thread
+#endif
+// The heap that allocates now (closure environments and managed pointers
+// record it: a collection leaves other heaps' ones alone), and whether it
+// is the program's main heap, the only one whose collections move the
+// top-level values.
+static MI_TLS int mi_heap_id = 1;
+static MI_TLS int mi_heap_is_main = 1;
+static int mi_heap_next_id = 1;
+// Inside a `par` half: the world's effects are refused there.
+static MI_TLS int mi_par_depth = 0;
+#define MI_NO_PAR(what) do { if (mi_par_depth) mi_errorf(NULL, \
+  "%s: effects are not allowed inside par (both halves must be pure)", what); } while (0)
+
 // ── Arena allocator ──
 #define MI_ARENA_BLOCK_SIZE (1024 * 1024)
 #define MI_ARENA_GC_THRESHOLD (64 * 1024 * 1024)
 typedef struct MiArenaBlock { char *data; size_t used; size_t cap; struct MiArenaBlock *next; } MiArenaBlock;
 typedef struct { MiArenaBlock *head; } MiArena;
-static MiArena mi_arena = {0};
-static size_t mi_arena_total = 0;
-static size_t mi_arena_gc_next = MI_ARENA_GC_THRESHOLD;
-static int mi_arena_gc_running = 0;
+static MI_TLS MiArena mi_arena = {0};
+static MI_TLS size_t mi_arena_total = 0;
+static MI_TLS size_t mi_arena_gc_next = MI_ARENA_GC_THRESHOLD;
+static MI_TLS int mi_arena_gc_running = 0;
 
 static void *mi_alloc_raw(size_t size);
 static void *mi_alloc(size_t size) {
@@ -112,10 +136,11 @@ typedef struct MiGcManaged {
   MiVal native_fn;
   int gc_mark;        // GC epoch in which it was last reached
   int finalized;
+  int owner;          // the heap it belongs to (mi_heap_id)
   const char *ctype;  // the pointer's C type, as for MI_POINTER
   struct MiGcManaged *gc_next;
 } MiGcManaged;
-static MiGcManaged *mi_gc_managed_list = NULL;
+static MI_TLS MiGcManaged *mi_gc_managed_list = NULL;
 
 // ── MiBignum: arbitrary-precision integer ──
 typedef struct MiBignum {
@@ -424,7 +449,8 @@ static MiVal mi_pointer_t(void *p, const char *ctype) { MiVal r = mi_pointer(p);
 static MiVal mi_managed(void *p, void (*fin)(void*)) {
   MiGcManaged *m = (MiGcManaged*)mi_safe_malloc(sizeof(MiGcManaged));
   m->ptr = p; m->c_finalizer = fin; m->native_fn.type = MI_INT; m->native_fn.as.i = 0;
-  m->gc_mark = 0; m->finalized = 0; m->ctype = NULL; m->gc_next = mi_gc_managed_list; mi_gc_managed_list = m;
+  m->gc_mark = 0; m->finalized = 0; m->ctype = NULL; m->owner = mi_heap_id;
+  m->gc_next = mi_gc_managed_list; mi_gc_managed_list = m;
   MiVal r; r.type = MI_MANAGED; r.as.ptr = m; return r;
 }
 static void *mi_raw_ptr(MiVal v) {
@@ -512,16 +538,19 @@ static MiVal mi_native_env(MiVal (*fn)(MiVal, void*), void *env) {
 }
 
 // ── Heap-allocated native closure environments ──
-// Native env layout: [gc_epoch (8 bytes, aligned)] [MiVal fields...]
+// Native env layout: [gc_epoch (int)] [owner heap (int)] [MiVal fields...]
 #define MI_NENV_HDR 8
 typedef struct MiNenvNode { void *raw; int nfields; struct MiNenvNode *next; } MiNenvNode;
-static MiNenvNode *mi_nenv_list = NULL;
-static MiNenvNode *mi_nenv_deferred = NULL;
-static int mi_gc_epoch = 0;
+static MI_TLS MiNenvNode *mi_nenv_list = NULL;
+static MI_TLS MiNenvNode *mi_nenv_deferred = NULL;
+// The epoch of the heap's latest collection. Epochs are numbered across all
+// threads, so one heap's marks never look current to another's collection.
+static MI_TLS int mi_gc_epoch = 0;
+static int mi_gc_epoch_counter = 0;
 // Nenv mark stack: scoped sweep boundaries
 #define MI_NENV_MARK_STACK_SIZE 256
-static MiNenvNode *mi_nenv_marks[MI_NENV_MARK_STACK_SIZE];
-static int mi_nenv_mark_count = 0;
+static MI_TLS MiNenvNode *mi_nenv_marks[MI_NENV_MARK_STACK_SIZE];
+static MI_TLS int mi_nenv_mark_count = 0;
 static void mi_nenv_push_mark(void) {
   if (mi_nenv_mark_count < MI_NENV_MARK_STACK_SIZE)
     mi_nenv_marks[mi_nenv_mark_count++] = mi_nenv_list;
@@ -540,6 +569,7 @@ static void mi_nenv_pop_mark(void) {
 }
 static void *mi_nenv_alloc(size_t size) {
   void *raw = mi_safe_calloc(1, MI_NENV_HDR + size);
+  ((int*)raw)[1] = mi_heap_id;
   void *env = (char*)raw + MI_NENV_HDR;
   MiNenvNode *node = (MiNenvNode*)mi_safe_malloc(sizeof(MiNenvNode));
   node->raw = raw; node->nfields = (int)(size / sizeof(MiVal));
@@ -773,7 +803,7 @@ static MiVal mi_val_to_arena(MiVal v) {
   case MI_MANAGED: {
     // reached: keep it, and its free function (which may hold arena data)
     MiGcManaged *m = (MiGcManaged*)v.as.ptr;
-    if (m->gc_mark != mi_gc_epoch) {
+    if (m->owner == mi_heap_id && m->gc_mark != mi_gc_epoch) {
       m->gc_mark = mi_gc_epoch;
       m->native_fn = mi_val_to_arena(m->native_fn);
     }
@@ -782,7 +812,9 @@ static MiVal mi_val_to_arena(MiVal v) {
   case MI_THUNK: case MI_NATIVE: {
     if (v.as.native.env && v.as.native.env_nfields > 0) {
       int *epoch = (int*)((char*)v.as.native.env - MI_NENV_HDR);
-      if (*epoch != mi_gc_epoch) {
+      // (another heap's closure is left as it is: that heap is waiting
+      // for this one, and its memory stays where it is meanwhile)
+      if (epoch[1] == mi_heap_id && *epoch != mi_gc_epoch) {
         *epoch = mi_gc_epoch;
         MiVal *f = (MiVal*)v.as.native.env;
         for (int i = 0; i < v.as.native.env_nfields; i++)
@@ -798,9 +830,11 @@ static MiVal mi_val_to_arena(MiVal v) {
 // ── GC roots ──
 // Shadow stack: GC roots for MiVal locals on the C stack (dynamic)
 #define MI_ROOT_INIT_CAP 4096
-static MiVal **mi_gc_roots = NULL;
-static int mi_gc_root_count = 0;
-static int mi_gc_root_cap = 0;
+static MI_TLS MiVal **mi_gc_roots = NULL;
+static MI_TLS int mi_gc_root_count = 0;
+static MI_TLS int mi_gc_root_cap = 0;
+// the first root of the current heap (the ones below are a waiting heap's)
+static MI_TLS int mi_gc_root_base = 0;
 static void mi_gc_root_push(MiVal *v) {
   if (__builtin_expect(mi_gc_root_count >= mi_gc_root_cap, 0)) {
     mi_gc_root_cap = mi_gc_root_cap ? mi_gc_root_cap * 2 : MI_ROOT_INIT_CAP;
@@ -834,9 +868,12 @@ static void mi_gc_register_global(MiVal *v) {
   mi_gc_val_globals[mi_gc_val_global_count++] = v;
 }
 
+// A pending tail call (see mi_tailcall), scanned by the collector
+static MI_TLS MiVal mi_tc_fn, mi_tc_arg;
+
 // Managed pointers found unreachable, waiting for their finalizers to run
-static MiGcManaged *mi_gc_pending_final = NULL;
-static int mi_gc_finalizing = 0;
+static MI_TLS MiGcManaged *mi_gc_pending_final = NULL;
+static MI_TLS int mi_gc_finalizing = 0;
 static MiVal mi_apply(MiVal f, MiVal arg);
 static void mi_managed_finalize(MiGcManaged *m) {
   if (m->finalized) return;
@@ -875,19 +912,23 @@ static void mi_finalize_all(void) {
 static void mi_gc_collect_arena(void) {
   if (mi_arena_gc_running) return;
   mi_arena_gc_running = 1;
-  mi_gc_epoch++;
+  mi_gc_epoch = __atomic_add_fetch(&mi_gc_epoch_counter, 1, __ATOMIC_RELAXED);
   MiArenaBlock *old = mi_arena.head;
   mi_arena.head = NULL;
   mi_arena_total = 0;
-  // Copy global roots
-  for (int i = 0; i < mi_gc_val_global_count; i++)
-    *mi_gc_val_globals[i] = mi_val_to_arena(*mi_gc_val_globals[i]);
-  // Copy stack roots
-  for (int i = 0; i < mi_gc_root_count; i++)
+  // Copy global and pinned roots (the main heap's: a `par` half only reads
+  // them, and they stay where they are until it is done)
+  if (mi_heap_is_main) {
+    for (int i = 0; i < mi_gc_val_global_count; i++)
+      *mi_gc_val_globals[i] = mi_val_to_arena(*mi_gc_val_globals[i]);
+    for (int i = 0; i < mi_gc_pin_count; i++)
+      *mi_gc_pinned[i] = mi_val_to_arena(*mi_gc_pinned[i]);
+  }
+  // Copy stack roots (this heap's)
+  for (int i = mi_gc_root_base; i < mi_gc_root_count; i++)
     *mi_gc_roots[i] = mi_val_to_arena(*mi_gc_roots[i]);
-  // Copy pinned roots
-  for (int i = 0; i < mi_gc_pin_count; i++)
-    *mi_gc_pinned[i] = mi_val_to_arena(*mi_gc_pinned[i]);
+  mi_tc_fn = mi_val_to_arena(mi_tc_fn);
+  mi_tc_arg = mi_val_to_arena(mi_tc_arg);
   // Managed pointers: finalizers still to run need their free functions
   for (MiGcManaged *m = mi_gc_pending_final; m; m = m->gc_next)
     m->native_fn = mi_val_to_arena(m->native_fn);
@@ -1001,14 +1042,7 @@ static void mi_println_val(MiVal v) { mi_print_val(v); printf("\n"); }
 // and the caller waiting for the result (mi_apply, or mi_resolve after a
 // direct call) makes the call in a loop. A marker is only ever returned
 // straight up to such a caller, never stored.
-static MiVal mi_tc_fn, mi_tc_arg;
-static int mi_tc_registered = 0;
 static MiVal mi_tailcall(MiVal f, MiVal arg) {
-  if (!mi_tc_registered) {
-    mi_tc_registered = 1;
-    mi_gc_register_global(&mi_tc_fn);
-    mi_gc_register_global(&mi_tc_arg);
-  }
   mi_tc_fn = f; mi_tc_arg = arg;
   MiVal m; m.type = MI_TAILCALL; m.as.i = 0;
   return m;
@@ -1292,11 +1326,11 @@ static inline int64_t mi_truthy(MiVal v) {
   }
 }
 static MiVal mi_builtin_truthy(MiVal v, void *e) { (void)e; return mi_int(mi_truthy(v)); }
-static MiVal mi_builtin_print(MiVal v, void *e) { (void)e; mi_print_val(v); return mi_int(0); }
-static MiVal mi_builtin_println(MiVal v, void *e) { (void)e; mi_println_val(v); return mi_int(0); }
+static MiVal mi_builtin_print(MiVal v, void *e) { (void)e; MI_NO_PAR("print"); mi_print_val(v); return mi_int(0); }
+static MiVal mi_builtin_println(MiVal v, void *e) { (void)e; MI_NO_PAR("println"); mi_println_val(v); return mi_int(0); }
 // stderr: flush stdout first so interleaved output keeps its order
-static MiVal mi_builtin_eprint(MiVal v, void *e) { (void)e; fflush(stdout); mi_fput_val(stderr, v); return mi_int(0); }
-static MiVal mi_builtin_eprintln(MiVal v, void *e) { (void)e; fflush(stdout); mi_fput_val(stderr, v); fputc('\n', stderr); return mi_int(0); }
+static MiVal mi_builtin_eprint(MiVal v, void *e) { (void)e; MI_NO_PAR("eprint"); fflush(stdout); mi_fput_val(stderr, v); return mi_int(0); }
+static MiVal mi_builtin_eprintln(MiVal v, void *e) { (void)e; MI_NO_PAR("eprintln"); fflush(stdout); mi_fput_val(stderr, v); fputc('\n', stderr); return mi_int(0); }
 
 // if: 3-arg curried
 struct mi_if_env2 { MiVal cond; MiVal then_val; };
@@ -1315,6 +1349,196 @@ static MiVal mi_builtin_if2(MiVal then_val, void *env) {
 static MiVal mi_builtin_if(MiVal cond, void *env) {
   (void)env; struct mi_if_env1 *e = mi_nenv_alloc(sizeof(struct mi_if_env1));
   e->cond = cond; return mi_native_env_n(mi_builtin_if2, e, (int)(sizeof(*e) / sizeof(MiVal)));
+}
+
+// ── par: evaluate two values at once ──
+// par a b is (a, b), with a evaluated on a worker thread while b is
+// evaluated here. Each half runs in a fresh heap; the heap that called par
+// waits, unchanged, until both are done and then adopts their memory (no
+// copying). With no idle worker, a and b are simply evaluated in turn.
+
+// A heap's memory, handed from a finished half to the heap adopting it
+typedef struct {
+  MiArenaBlock *arena; size_t arena_total;
+  MiNenvNode *nenv_list, *nenv_deferred;
+  MiGcManaged *managed, *pending_final;
+} MiHeapPkg;
+// The state of the heap a thread leaves while it evaluates a half
+typedef struct {
+  MiArena arena; size_t total, gc_next;
+  MiNenvNode *nenv_list, *nenv_deferred;
+  MiGcManaged *managed, *pending_final;
+  int heap_id, is_main, root_base, epoch;
+} MiHeapSave;
+
+static void mi_heap_enter(MiHeapSave *sv) {
+  sv->arena = mi_arena; sv->total = mi_arena_total; sv->gc_next = mi_arena_gc_next;
+  sv->nenv_list = mi_nenv_list; sv->nenv_deferred = mi_nenv_deferred;
+  sv->managed = mi_gc_managed_list; sv->pending_final = mi_gc_pending_final;
+  sv->heap_id = mi_heap_id; sv->is_main = mi_heap_is_main;
+  sv->root_base = mi_gc_root_base; sv->epoch = mi_gc_epoch;
+  mi_arena.head = NULL; mi_arena_total = 0; mi_arena_gc_next = MI_ARENA_GC_THRESHOLD;
+  mi_nenv_list = NULL; mi_nenv_deferred = NULL;
+  mi_gc_managed_list = NULL; mi_gc_pending_final = NULL;
+  mi_heap_id = __atomic_add_fetch(&mi_heap_next_id, 1, __ATOMIC_RELAXED);
+  mi_heap_is_main = 0;
+  mi_gc_root_base = mi_gc_root_count;
+  mi_par_depth++;
+}
+static void mi_heap_leave(MiHeapSave *sv, MiHeapPkg *out) {
+  out->arena = mi_arena.head; out->arena_total = mi_arena_total;
+  out->nenv_list = mi_nenv_list; out->nenv_deferred = mi_nenv_deferred;
+  out->managed = mi_gc_managed_list; out->pending_final = mi_gc_pending_final;
+  mi_arena = sv->arena; mi_arena_total = sv->total; mi_arena_gc_next = sv->gc_next;
+  mi_nenv_list = sv->nenv_list; mi_nenv_deferred = sv->nenv_deferred;
+  mi_gc_managed_list = sv->managed; mi_gc_pending_final = sv->pending_final;
+  mi_heap_id = sv->heap_id; mi_heap_is_main = sv->is_main;
+  mi_gc_root_base = sv->root_base; mi_gc_epoch = sv->epoch;
+  mi_par_depth--;
+}
+// The current heap takes over a finished half's memory: its arena blocks,
+// closure environments and managed pointers become this heap's own.
+static void mi_heap_adopt(MiHeapPkg *p) {
+  if (p->arena) {
+    MiArenaBlock *tail = p->arena;
+    while (tail->next) tail = tail->next;
+    tail->next = mi_arena.head; mi_arena.head = p->arena;
+    mi_arena_total += p->arena_total;
+  }
+  MiNenvNode **lists[2] = { &p->nenv_list, &p->nenv_deferred };
+  MiNenvNode **dests[2] = { &mi_nenv_list, &mi_nenv_deferred };
+  for (int k = 0; k < 2; k++) {
+    MiNenvNode *n = *lists[k];
+    if (!n) continue;
+    for (;;) { ((int*)n->raw)[1] = mi_heap_id; if (!n->next) break; n = n->next; }
+    n->next = *dests[k]; *dests[k] = *lists[k];
+  }
+  MiGcManaged **mlists[2] = { &p->managed, &p->pending_final };
+  MiGcManaged **mdests[2] = { &mi_gc_managed_list, &mi_gc_pending_final };
+  for (int k = 0; k < 2; k++) {
+    MiGcManaged *m = *mlists[k];
+    if (!m) continue;
+    for (;;) { m->owner = mi_heap_id; if (!m->gc_next) break; m = m->gc_next; }
+    m->gc_next = *mdests[k]; *mdests[k] = *mlists[k];
+  }
+}
+
+static const char *mi_names_pair[] = { "_0", "_1" };
+static MiVal mi_pair(MiVal a, MiVal b) {
+  MiVal f[2]; f[0] = a; f[1] = b;
+  return mi_make_rec_s("", 2, mi_names_pair, f);
+}
+
+#if !defined(_WIN32) && !defined(MI_NO_THREADS)
+#include <pthread.h>
+#include <sys/resource.h>
+typedef struct {
+  MiVal thunk, result; MiHeapPkg heap;
+  int done; pthread_mutex_t mu; pthread_cond_t cv;
+} MiParTask;
+typedef struct {
+  pthread_t th; pthread_mutex_t mu; pthread_cond_t cv;
+  MiParTask *task; int busy;
+} MiWorker;
+static MiWorker *mi_workers = NULL;
+static int mi_nworkers = 0;
+static pthread_once_t mi_workers_once = PTHREAD_ONCE_INIT;
+
+static void *mi_worker_main(void *arg) {
+  MiWorker *w = (MiWorker*)arg;
+#if (defined(__unix__) || defined(__APPLE__)) && !defined(MI_NO_CRASH_HANDLER)
+  // (the crash handler runs on this thread's own signal stack)
+  stack_t ss; ss.ss_sp = mi_safe_malloc(65536); ss.ss_size = 65536; ss.ss_flags = 0;
+  sigaltstack(&ss, NULL);
+#endif
+  mi_heap_is_main = 0;
+  for (;;) {
+    pthread_mutex_lock(&w->mu);
+    while (!w->task) pthread_cond_wait(&w->cv, &w->mu);
+    MiParTask *t = w->task;
+    pthread_mutex_unlock(&w->mu);
+    // a fresh heap for the task (this thread's own state is empty between tasks)
+    MiHeapSave sv; mi_heap_enter(&sv);
+    MiVal r = mi_force(t->thunk, NULL);
+    mi_heap_leave(&sv, &t->heap);
+    t->result = r;
+    pthread_mutex_lock(&w->mu); w->task = NULL; pthread_mutex_unlock(&w->mu);
+    pthread_mutex_lock(&t->mu); t->done = 1; pthread_cond_signal(&t->cv); pthread_mutex_unlock(&t->mu);
+    __atomic_store_n(&w->busy, 0, __ATOMIC_RELEASE);
+  }
+  return NULL;
+}
+static void mi_workers_start(void) {
+  long n = 0;
+  const char *env = getenv("MILANG_THREADS");
+  if (env && *env) n = atol(env);
+  else n = sysconf(_SC_NPROCESSORS_ONLN);
+  if (n < 1) n = 1;
+  mi_nworkers = (int)n - 1;   // the calling thread works too
+  if (mi_nworkers <= 0) { mi_nworkers = 0; return; }
+  // workers get a stack as large as the main thread's
+  size_t stack = 8u << 20;
+  struct rlimit rl;
+  if (getrlimit(RLIMIT_STACK, &rl) == 0) {
+    if (rl.rlim_cur == RLIM_INFINITY) stack = 1u << 30;
+    else if (rl.rlim_cur > stack) stack = rl.rlim_cur;
+  }
+  if (stack > (1u << 30)) stack = 1u << 30;
+  pthread_attr_t attr; pthread_attr_init(&attr);
+  pthread_attr_setstacksize(&attr, stack);
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  mi_workers = mi_safe_calloc((size_t)mi_nworkers, sizeof(MiWorker));
+  for (int i = 0; i < mi_nworkers; i++) {
+    MiWorker *w = &mi_workers[i];
+    pthread_mutex_init(&w->mu, NULL); pthread_cond_init(&w->cv, NULL);
+    if (pthread_create(&w->th, &attr, mi_worker_main, w) != 0) { mi_nworkers = i; break; }
+  }
+  pthread_attr_destroy(&attr);
+}
+static MiWorker *mi_claim_worker(void) {
+  pthread_once(&mi_workers_once, mi_workers_start);
+  for (int i = 0; i < mi_nworkers; i++) {
+    if (__atomic_load_n(&mi_workers[i].busy, __ATOMIC_RELAXED)) continue;
+    if (__atomic_exchange_n(&mi_workers[i].busy, 1, __ATOMIC_ACQUIRE) == 0) return &mi_workers[i];
+  }
+  return NULL;
+}
+#endif
+
+static MiVal mi_par(MiVal a, MiVal b) {
+#if !defined(_WIN32) && !defined(MI_NO_THREADS)
+  MiWorker *w = mi_claim_worker();
+  if (w) {
+    MiParTask t; memset(&t, 0, sizeof t);
+    t.thunk = a;
+    pthread_mutex_init(&t.mu, NULL); pthread_cond_init(&t.cv, NULL);
+    pthread_mutex_lock(&w->mu); w->task = &t; pthread_cond_signal(&w->cv); pthread_mutex_unlock(&w->mu);
+    MiHeapSave sv; mi_heap_enter(&sv);
+    MiVal rb = mi_force(b, NULL);
+    MiHeapPkg pb; mi_heap_leave(&sv, &pb);
+    pthread_mutex_lock(&t.mu);
+    while (!t.done) pthread_cond_wait(&t.cv, &t.mu);
+    pthread_mutex_unlock(&t.mu);
+    pthread_mutex_destroy(&t.mu); pthread_cond_destroy(&t.cv);
+    mi_heap_adopt(&t.heap); mi_heap_adopt(&pb);
+    return mi_pair(t.result, rb);
+  }
+#endif
+  // no idle worker: one after the other, here (still refusing effects)
+  int rc = mi_gc_root_count;
+  mi_gc_root_push(&a); mi_gc_root_push(&b);
+  mi_par_depth++;
+  a = mi_force(a, NULL);
+  b = mi_force(b, NULL);
+  mi_par_depth--;
+  MiVal r = mi_pair(a, b);
+  mi_gc_root_count = rc;
+  return r;
+}
+static MiVal mi_builtin_par2(MiVal b, void *env) { return mi_par(*(MiVal*)env, b); }
+static MiVal mi_builtin_par(MiVal a, void *env) {
+  (void)env; MiVal *stored = mi_nenv_alloc(sizeof(MiVal)); *stored = a;
+  return mi_native_env_n(mi_builtin_par2, stored, 1);
 }
 
 // ── Byte strings ──
@@ -1975,7 +2199,8 @@ static MiVal mi_builtin_gc_manage2(MiVal free_fn, void *env) {
   MiGcManaged *m = (MiGcManaged*)mi_safe_malloc(sizeof(MiGcManaged));
   m->ptr = mi_maybe_ptr(ptr_val); m->c_finalizer = NULL; m->native_fn = free_fn;
   m->ctype = mi_ptr_ctype(ptr_val);
-  m->gc_mark = 0; m->finalized = 0; m->gc_next = mi_gc_managed_list; mi_gc_managed_list = m;
+  m->gc_mark = 0; m->finalized = 0; m->owner = mi_heap_id;
+  m->gc_next = mi_gc_managed_list; mi_gc_managed_list = m;
   MiVal r; r.type = MI_MANAGED; r.as.ptr = m; return r;
 }
 static MiVal mi_builtin_gc_manage(MiVal ptr, void *env) {
@@ -1993,6 +2218,7 @@ static MiVal mi_err(const char *msg) {
 }
 
 static MiVal mi_world_readFile(MiVal path, void *env) {
+  MI_NO_PAR("readFile");
   (void)env;
   path = mi_expect_string(path, "fs.read.file");
   FILE *f = fopen(path.as.str.data, "rb");
@@ -2029,21 +2255,26 @@ static MiVal mi_write_file(MiVal pathv, MiVal contents, const char *mode, const 
   return mi_ok(mi_int(0));
 }
 static MiVal mi_world_writeFile2(MiVal contents, void *env) {
+  MI_NO_PAR("writeFile");
   return mi_write_file(((struct mi_wf_env *)env)->path, contents, "wb", "fs.write.file", "write");
 }
 static MiVal mi_world_writeFile(MiVal path, void *env) {
+  MI_NO_PAR("writeFile");
   (void)env; struct mi_wf_env *e = mi_nenv_alloc(sizeof(struct mi_wf_env));
   e->path = mi_expect_string(path, "fs.write.file"); return mi_native_env_n(mi_world_writeFile2, e, (int)(sizeof(*e) / sizeof(MiVal)));
 }
 static MiVal mi_world_appendFile2(MiVal contents, void *env) {
+  MI_NO_PAR("appendFile");
   return mi_write_file(((struct mi_wf_env *)env)->path, contents, "ab", "fs.write.append", "append to");
 }
 static MiVal mi_world_appendFile(MiVal path, void *env) {
+  MI_NO_PAR("appendFile");
   (void)env; struct mi_wf_env *e = mi_nenv_alloc(sizeof(struct mi_wf_env));
   e->path = mi_expect_string(path, "fs.write.append"); return mi_native_env_n(mi_world_appendFile2, e, (int)(sizeof(*e) / sizeof(MiVal)));
 }
 
 static MiVal mi_world_exists(MiVal path, void *env) {
+  MI_NO_PAR("exists");
   (void)env;
   path = mi_expect_string(path, "fs.read.exists");
   FILE *f = fopen(path.as.str.data, "r");
@@ -2052,6 +2283,7 @@ static MiVal mi_world_exists(MiVal path, void *env) {
 }
 
 static MiVal mi_world_remove(MiVal path, void *env) {
+  MI_NO_PAR("remove");
   (void)env;
   path = mi_expect_string(path, "fs.write.remove");
   if (remove(path.as.str.data) == 0) return mi_ok(mi_int(0));
@@ -2062,6 +2294,7 @@ static MiVal mi_world_remove(MiVal path, void *env) {
 // readLine prompt: Just the next line of stdin (without its newline), or
 // Nothing at end of input.  A non-empty String prompt is printed first.
 static MiVal mi_world_readLine(MiVal prompt, void *env) {
+  MI_NO_PAR("readLine");
   (void)env;
   prompt = mi_force(prompt, NULL);
   if (prompt.type == MI_STRING && prompt.as.str.len > 0) {
@@ -2086,6 +2319,7 @@ static MiVal mi_world_readLine(MiVal prompt, void *env) {
 
 // getEnv name: Just the value, or Nothing if unset
 static MiVal mi_world_getEnv(MiVal name, void *env) {
+  MI_NO_PAR("getEnv");
   (void)env;
   name = mi_expect_string(name, "getEnv");
   const char *val = getenv(name.as.str.data);
@@ -2101,6 +2335,7 @@ static void mi_sb_append(char **buf, size_t *len, size_t *cap, const char *s, si
   memcpy(*buf + *len, s, n); *len += n; (*buf)[*len] = '\0';
 }
 static MiVal mi_world_exec2(MiVal args, void *env) {
+  MI_NO_PAR("process.exec");
   struct mi_exec_env *e = (struct mi_exec_env *)env;
   size_t cap = 256, len = 0;
   char *cmdline = mi_safe_malloc(cap); cmdline[0] = '\0';
@@ -2149,6 +2384,7 @@ static MiVal mi_world_exec2(MiVal args, void *env) {
   return r;
 }
 static MiVal mi_world_exec(MiVal cmd, void *env) {
+  MI_NO_PAR("process.exec");
   (void)env; struct mi_exec_env *e = mi_nenv_alloc(sizeof(struct mi_exec_env));
   e->cmd = mi_expect_string(cmd, "process.exec"); return mi_native_env_n(mi_world_exec2, e, (int)(sizeof(*e) / sizeof(MiVal)));
 }
@@ -2163,6 +2399,7 @@ static int mi_rec_find(MiVal rec, const char *name, MiVal *out) {
   return 0;
 }
 static MiVal mi_world_run(MiVal spec, void *env) {
+  MI_NO_PAR("process.run");
   (void)env;
   // (forcing a lazy field can run code that collects the arena: keep the
   // record rooted while reading it, and copy every string out at once)
@@ -2227,6 +2464,7 @@ static MiVal mi_world_run(MiVal spec, void *env) {
 }
 
 static MiVal mi_world_exit(MiVal code, void *env) {
+  MI_NO_PAR("process.exit");
   (void)env;
   int64_t c = mi_expect_index(code, "process.exit");
   mi_finalize_all();
@@ -2242,15 +2480,19 @@ static double mi_expect_seconds(MiVal v, const char *fn) {
   return (double)mi_expect_index(v, fn);
 }
 static MiVal mi_world_time_now(MiVal unit, void *env) {
+  MI_NO_PAR("time.now");
   (void)unit; (void)env; return mi_float(milang_sys_time_now());
 }
 static MiVal mi_world_time_monotonic(MiVal unit, void *env) {
+  MI_NO_PAR("time.monotonic");
   (void)unit; (void)env; return mi_float(milang_sys_time_monotonic());
 }
 static MiVal mi_world_time_sleep(MiVal secs, void *env) {
+  MI_NO_PAR("time.sleep");
   (void)env; fflush(stdout); milang_sys_sleep(mi_expect_seconds(secs, "time.sleep")); return mi_int(0);
 }
 static MiVal mi_world_random_bytes(MiVal n, void *env) {
+  MI_NO_PAR("random.bytes");
   (void)env;
   int64_t len = mi_expect_index(n, "random.bytes");
   if (len < 0) len = 0;
@@ -2261,6 +2503,7 @@ static MiVal mi_world_random_bytes(MiVal n, void *env) {
   return r;
 }
 static MiVal mi_world_random_seed(MiVal unit, void *env) {
+  MI_NO_PAR("random.seed");
   (void)unit; (void)env;
   unsigned char b[8];
   if (milang_sys_random_bytes(b, 8) != 0) mi_error(NULL, "random.seed: no OS entropy source");
@@ -2269,6 +2512,7 @@ static MiVal mi_world_random_seed(MiVal unit, void *env) {
   return mi_int((int64_t)(v & (uint64_t)INT64_MAX));
 }
 static MiVal mi_world_list(MiVal path, void *env) {
+  MI_NO_PAR("list");
   (void)env;
   path = mi_expect_string(path, "fs.read.list");
   int n = 0;
@@ -2283,6 +2527,7 @@ static MiVal mi_world_list(MiVal path, void *env) {
   return mi_ok(lst);
 }
 static MiVal mi_world_stat(MiVal path, void *env) {
+  MI_NO_PAR("stat");
   (void)env;
   path = mi_expect_string(path, "fs.read.stat");
   int64_t size; int kind; double mtime;
@@ -2301,6 +2546,7 @@ static MiVal mi_world_stat(MiVal path, void *env) {
   return mi_ok(r);
 }
 static MiVal mi_world_mkdir(MiVal path, void *env) {
+  MI_NO_PAR("mkdir");
   (void)env;
   path = mi_expect_string(path, "fs.write.mkdir");
   if (milang_sys_mkdirs(path.as.str.data) == 0) return mi_ok(mi_int(0));
@@ -2309,6 +2555,7 @@ static MiVal mi_world_mkdir(MiVal path, void *env) {
 }
 // readAll: the rest of stdin as one String
 static MiVal mi_world_readAll(MiVal unit, void *env) {
+  MI_NO_PAR("readAll");
   (void)unit; (void)env;
   fflush(stdout);
   size_t cap = 65536, total = 0, n;
