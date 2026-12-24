@@ -12,9 +12,24 @@ import Data.List (nub)
 -- | Apply all optimization passes to the top-level expression.
 optimize :: Expr -> Expr
 optimize = wrapTailRecBindings
+         . everywhere lastStmtResult
          . everywherePrelude specializeKnownCalls
          . everywhere betaReduce
          . everywherePrelude fuseFoldMap
+
+-- | A block whose result is its last statement (`{ ...; _stmt = e; _stmt }`,
+-- as a function body of statements reduces to) has e as its result: the
+-- same order of evaluation, and a call in e is then in tail position (a
+-- loop of statements that calls itself last no longer grows the stack).
+lastStmtResult :: Expr -> Expr
+lastStmtResult (With (Name x) bs)
+  | not (null bs)
+  , b <- last bs
+  , bindName b == x, bindDomain b == Value, null (bindParams b)
+  , length [() | b' <- bs, bindName b' == x] == 1
+  , not (any (Set.member x . exprFreeVars . bindBody) bs)
+  = if null (init bs) then bindBody b else With (bindBody b) (init bs)
+lastStmtResult e = e
 
 -- | Names the fusion and specialization rules recognise as the prelude's
 -- (fold, map, filter, range).

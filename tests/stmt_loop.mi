@@ -1,0 +1,15 @@
+-- A loop whose last statement calls itself does not grow the stack
+loop n w =
+  w.io.print ""
+  if (n == 0) 0 (loop (n - 1) w)
+
+-- two functions calling each other last, through a statement
+ping n acc w = if (n == 0) acc (pong n acc w)
+pong n acc w =
+  x = n + 1
+  ping (n - 1) (acc + x) w
+
+main world =
+  k = len world.argv
+  world.io.println (loop (k + 1000000) world)
+  world.io.println (ping (k + 1000000) 0 world)
