@@ -252,6 +252,27 @@ If the compiler can see that a top-level constant always reaches an
 positive n = if (n > 0) n (error ("expected a positive number, got " + toString n))
 ```
 
+`world.task.try f` runs `f world` and gives `Ok value`, or `Err msg` when an
+error would have stopped the program (an `error`, a division by zero, a
+match with no case, and so on):
+
+```milang
+parseAll text w = map (\line -> positive (default 0 (toInt line))) (split text "\n")
+
+main world =
+  r = world.task.try (parseAll "3\n-1\n4")
+  world.io.println (r ->
+    Ok = "all positive"
+    Err = "rejected: " + r.msg)     -- rejected: expected a positive number, got -1
+```
+
+Which error is reported, when there could be several, depends on the order
+things are evaluated in; that is why `try` is an effect (part of
+`world.task`) and pure code cannot catch errors. Anything `f` did before the
+error (printing, writing files) stays done. An error in a `par` half, or in
+a task `f` spawned, still stops the program, and so does `process.exit`;
+a stack overflow cannot be recovered from.
+
 ## Exit Code
 
 The return value of `main` is used as the process exit code. An integer is used directly; any non-integer value (record, string, etc.) defaults to exit code 0.

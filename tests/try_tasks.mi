@@ -1,0 +1,17 @@
+-- world.task.try with tasks spawned inside, and a large result
+sumList xs = fold (\a x -> a + x) 0 xs
+work xs w = sumList (map (\x -> x * 2) xs)
+-- spawns tasks, uses one, then fails with the other still running
+failing xs w =
+  a = w.task.spawn (work xs)
+  b = w.task.spawn (work xs)
+  r = w.task.await a
+  if (r > 0) (error "gave up") r
+big n w = map (\x -> [x, x + 1]) (range 0 n)
+main world =
+  k = len world.argv
+  xs = range 0 (k + 20000)
+  world.io.println (world.task.try (failing xs))
+  r = world.task.try (big (k + 50000))
+  world.io.println (r -> Ok = len r.value; Err = 0)
+  world.io.println (sumList (map (\x -> x + 1) xs))

@@ -186,6 +186,7 @@ main world =
   world.process.exit 1                  -- exit with code
   t = world.task.spawn (\w -> work w)   -- run work at the same time: a Task
   r = world.task.await t                -- wait for it: its result
+  res = world.task.try (\w -> risky w)  -- Ok value, or Err msg instead of stopping
   ch = world.task.channel 0             -- a channel between tasks (0: no limit; n: at most n waiting)
   world.task.send ch 42                 -- send a value (waits while the channel is full)
   m = world.task.recv ch                -- wait: Just value, or Nothing once closed and empty

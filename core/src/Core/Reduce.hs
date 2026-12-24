@@ -3244,6 +3244,7 @@ worldCapabilities =
   , (["process", "exit"],       Set.singleton "process")
   , (["task", "spawn"],         Set.singleton "task")
   , (["task", "await"],         Set.singleton "task")
+  , (["task", "try"],           Set.singleton "task")
   , (["task", "channel"],       Set.singleton "task")
   , (["task", "send"],          Set.singleton "task")
   , (["task", "recv"],          Set.singleton "task")

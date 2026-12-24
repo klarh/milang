@@ -1,0 +1,9 @@
+Ok (value = 5)
+Err (msg = division by zero)
+Err (msg = bottom reached)
+before the error
+Err (msg = division by zero)
+Ok (value = Err (msg = division by zero))
+Ok (value = Err (msg = division by zero))
+1000
+still running

@@ -487,9 +487,22 @@ spawnV world f = do
     r <- try (applyValue f world >>= forceV)
     putMVar mv r
     case r of
-      Left e -> throwTo spawner e
+      Left e -> throwTo spawner (asFatal e)
       Right _ -> pure ()
   pure (VRec "Task" [("id", VInt (fromIntegral n))])
+
+-- | try f: f world, as Ok of its value, or Err of the message of an error
+-- that stops it (where it would otherwise stop the program). Errors in par
+-- halves and in tasks it spawns still stop the program.
+tryV :: Value -> Value -> IO Value
+tryV world f = do
+  r <- try (applyValue f world >>= forceV)
+  case r of
+    Right v -> pure (mkOk v)
+    Left e
+      | Just (ErrorIn msg _) <- fromException e -> pure (mkErr (TE.encodeUtf8 msg))
+      | Just (MiError msg) <- fromException e -> pure (mkErr (TE.encodeUtf8 msg))
+      | otherwise -> throwIO e
 
 -- | await t: the task's result, once it is done
 awaitV :: Value -> IO Value
@@ -572,6 +585,7 @@ buildWorld argv = world
   [ ("task", VRec "_task_"
       [ ("spawn", ioFn "task.spawn" (spawnV world))
       , ("await", ioFn "task.await" awaitV)
+      , ("try", ioFn "task.try" (tryV world))
       , ("channel", ioFn "task.channel" chanNewV)
       , ("send", ioFn2 "task.send" chanSendV)
       , ("recv", ioFn "task.recv" chanRecvV)
@@ -839,6 +853,7 @@ isMainBinding b = bindName b == "main" && (not (null (bindParams b)) || isLam (b
 
 reportError :: SomeException -> IO ()
 reportError ex
+  | Just (Fatal e) <- fromException ex = reportError e
   | Just (ErrorIn msg lbl) <- fromException ex = do
       BS.hPut stderr (TE.encodeUtf8 msg <> "\n")
       unless (lbl == "<top level>") $ BS.hPut stderr (TE.encodeUtf8 ("  in " <> lbl) <> "\n")

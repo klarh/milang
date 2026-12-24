@@ -1,3 +1,4 @@
+{-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE OverloadedStrings #-}
 -- | Runtime values, as the C runtime represents them, for the compiler's own
 -- evaluation: the interpreter ("milang run --interpret") and the reducer's
@@ -13,11 +14,14 @@ module Core.Value
   , listToValue
   , wrapSized
   , parDepth
+  , Fatal (..)
+  , asFatal
   , insidePar
   ) where
 
-import Control.Exception (Exception, throwIO, finally)
+import Control.Exception (Exception, SomeException, SomeAsyncException, throwIO, finally, catch, fromException, toException)
 import Control.Concurrent (ThreadId, myThreadId, yield)
+import System.Exit (ExitCode)
 import qualified Data.Map.Strict as Map
 import System.IO.Unsafe (unsafePerformIO)
 import qualified Data.ByteString as BS
@@ -56,6 +60,19 @@ data Thunk = Pending (IO Value) | Forcing !ThreadId | Forced Value
 newtype MiError = MiError Text deriving Show
 instance Exception MiError
 
+-- | An error that stops the program even inside world.task.try: one raised
+-- in a par half or in a task (it reaches the task that spawned it as this).
+newtype Fatal = Fatal SomeException deriving Show
+instance Exception Fatal
+
+-- | An exception as a Fatal one (exits and Fatal ones as they are).
+asFatal :: SomeException -> SomeException
+asFatal e
+  | Just (_ :: Fatal) <- fromException e = e
+  | Just (_ :: ExitCode) <- fromException e = e
+  | Just (_ :: SomeAsyncException) <- fromException e = e
+  | otherwise = toException (Fatal e)
+
 -- | Where primitives run: the interpreter (IO, where lazy values can be
 -- forced) or the reducer's constant folding ('Fold', which only ever sees
 -- fully known values).
@@ -92,7 +109,8 @@ instance PrimM IO where
   withinPar act = do
     me <- myThreadId
     atomicModifyIORef' parDepth (\m -> (Map.insertWith (+) me 1 m, ()))
-    act `finally` atomicModifyIORef' parDepth (\m -> (Map.update (\d -> if d <= 1 then Nothing else Just (d - 1)) me m, ()))
+    (act `catch` (\e -> throwIO (asFatal e)))
+      `finally` atomicModifyIORef' parDepth (\m -> (Map.update (\d -> if d <= 1 then Nothing else Just (d - 1)) me m, ()))
 
 -- | Constant folding: an error becomes an Error node; meeting something that
 -- isn't a known value (a lazy value) means the expression can't be folded.

@@ -648,7 +648,16 @@ static MiVal mi_native_env_n(MiVal (*fn)(MiVal, void*), void *env, int nfields) 
 // Called before an error ends the program (the interpreter's FFI bridge
 // flushes the interpreter's own output here).
 static void (*mi_error_hook)(void) = NULL;
+// Inside world.task.try (on this thread, not in a par half or a task it
+// spawned): an error returns there, as Err of its message
+#include <setjmp.h>
+typedef struct MiTry { jmp_buf jb; char msg[1024]; MiVal res; struct MiTry *up; } MiTry;
+static MI_TLS MiTry *mi_try_top = NULL;
 static MI_NORETURN void mi_error(const char *loc, const char *msg) {
+  if (mi_try_top) {
+    snprintf(mi_try_top->msg, sizeof(mi_try_top->msg), "%s", msg);
+    longjmp(mi_try_top->jb, 1);
+  }
   if (mi_error_hook) mi_error_hook();
   fflush(stdout);
   if (loc) fprintf(stderr, "%s: %s\n", loc, msg);
@@ -675,6 +684,11 @@ static void *mi_typed_ptr(MiVal v, const char *want, const char *fn) {
   return mi_maybe_ptr(v);
 }
 static MI_NORETURN void mi_errorf(const char *loc, const char *fmt, ...) {
+  if (mi_try_top) {
+    va_list args; va_start(args, fmt);
+    vsnprintf(mi_try_top->msg, sizeof(mi_try_top->msg), fmt, args); va_end(args);
+    longjmp(mi_try_top->jb, 1);
+  }
   if (mi_error_hook) mi_error_hook();
   fflush(stdout);
   if (loc) fprintf(stderr, "%s: ", loc);
@@ -1666,7 +1680,9 @@ static MiVal mi_par(MiVal a, MiVal b) {
     pthread_mutex_lock(&w->mu); w->task = &t; pthread_cond_signal(&w->cv); pthread_mutex_unlock(&w->mu);
     MiHeapSave sv; mi_heap_enter(&sv);
     mi_frozen = &fz;
+    MiTry *tr = mi_try_top; mi_try_top = NULL;   // (an error in a half stops the program)
     MiVal rb = mi_force(b, NULL);
+    mi_try_top = tr;
     MiHeapPkg pb; mi_heap_leave(&sv, &pb);
     pthread_mutex_lock(&t.mu);
     while (!t.done) pthread_cond_wait(&t.cv, &t.mu);
@@ -1680,8 +1696,10 @@ static MiVal mi_par(MiVal a, MiVal b) {
   int rc = mi_gc_root_count;
   mi_gc_root_push(&a); mi_gc_root_push(&b);
   mi_par_depth++;
+  MiTry *tr = mi_try_top; mi_try_top = NULL;
   a = mi_force(a, NULL);
   b = mi_force(b, NULL);
+  mi_try_top = tr;
   mi_par_depth--;
   MiVal r = mi_pair(a, b);
   mi_gc_root_count = rc;
@@ -1785,6 +1803,7 @@ static void mi_task_body(MiTask *t) {
   mi_frozen = t->frozen;
   int64_t self = mi_task_self; mi_task_self = t->id;
   MiVal oldworld = mi_task_world; mi_task_world = t->world;
+  MiTry *oldtry = mi_try_top; mi_try_top = NULL;
   MiSeg *segs = mi_own_segs; mi_own_segs = NULL;
   MiVal r = mi_force(mi_apply(t->fn, t->world), NULL);
   int rc = mi_gc_root_count; mi_gc_root_push(&r);
@@ -1794,7 +1813,7 @@ static void mi_task_body(MiTask *t) {
   mi_heap_unseal();
   mi_own_segs = NULL;
   mi_gc_root_count = rc;
-  mi_own_segs = segs; mi_task_self = self; mi_task_world = oldworld;
+  mi_own_segs = segs; mi_task_self = self; mi_task_world = oldworld; mi_try_top = oldtry;
   mi_par_depth++;
   mi_heap_leave(&sv, &t->pkg);
   t->result = r;
@@ -2123,6 +2142,56 @@ static MiVal mi_world_task_send(MiVal h, void *env) {
 }
 static MiVal mi_world_task_recv(MiVal h, void *env) { (void)env; return mi_chan_recv(h); }
 static MiVal mi_world_task_close(MiVal h, void *env) { (void)env; return mi_chan_close(h); }
+
+// try f: f world as Ok of its value, or Err of the message of an error that
+// stops it. It runs in a fresh heap while this one waits, as a par half
+// does; that heap is adopted either way (what is unreachable is collected).
+static MiVal mi_ok(MiVal v);
+static MiVal mi_err(const char *msg);
+static MiVal mi_task_try(MiVal f, MiVal world) {
+  MI_NO_PAR("task.try");
+  MiFrozen fz = { mi_arena.head, mi_frozen };
+  int depth = mi_par_depth, rc = mi_gc_root_count;
+  MiHeapSave sv; mi_heap_enter(&sv);
+  mi_par_depth = depth;                   // (effects are allowed)
+  mi_arena_gc_next = mi_gc_stress ? mi_gc_stress : MI_ARENA_GC_THRESHOLD;
+  mi_frozen = &fz;
+  MiSeg *segs = mi_own_segs; mi_own_segs = NULL;
+  MiTry *t = mi_safe_malloc(sizeof(MiTry));
+  t->up = mi_try_top; t->msg[0] = 0; t->res = mi_int(0);
+  int failed = 0;
+  if (setjmp(t->jb) == 0) {
+    mi_try_top = t;
+    t->res = mi_force(mi_apply(f, world), NULL);
+  } else {
+    // (back from wherever the error was: undo what it left half done)
+    failed = 1;
+    mi_gc_root_count = rc;   // (the roots it had when it began)
+    mi_tc_fn = mi_int(0); mi_tc_arg = mi_int(0);
+    mi_int_fail = 0; mi_arena_small = 0; mi_arena_gc_running = 0;
+    mi_par_depth = depth;
+  }
+  mi_try_top = t->up;
+  int rc2 = mi_gc_root_count; mi_gc_root_push(&t->res);
+  // (segments sealed in it come back, except ones its tasks still read)
+  mi_heap_unseal();
+  mi_gc_root_count = rc2;
+  mi_own_segs = segs;
+  mi_par_depth = depth + 1;               // (mi_heap_leave takes one off)
+  MiHeapPkg pkg; mi_heap_leave(&sv, &pkg);
+  mi_frozen = fz.up;
+  mi_heap_adopt(&pkg);
+  MiVal r = t->res;
+  mi_gc_root_count = rc;
+  mi_gc_root_push(&r);
+  MiVal out = failed ? mi_err(t->msg) : mi_ok(r);
+  mi_gc_root_count = rc;
+  free(t);
+  return out;
+}
+static MiVal mi_world_task_try(MiVal f, void *env) {
+  return mi_task_try(f, mi_task_self ? mi_task_world : *(MiVal*)env);
+}
 
 static MiVal mi_world_task_spawn(MiVal f, void *env) {
   return mi_task_spawn(f, mi_task_self ? mi_task_world : *(MiVal*)env);
@@ -3230,7 +3299,7 @@ static MiVal mi_build_world(int argc, char **argv) {
   // kept here)
   MiVal *task_world = mi_safe_malloc(sizeof(MiVal));
   *task_world = mi_int(0); mi_gc_register_global(task_world);
-  const int task_n = 6;
+  const int task_n = 7;
   const char **task_names = mi_alloc(task_n * sizeof(const char*));
   MiVal *task_fields = mi_alloc(task_n * sizeof(MiVal));
   task_names[0] = "spawn"; task_fields[0] = mi_native_env(mi_world_task_spawn, task_world);
@@ -3239,6 +3308,7 @@ static MiVal mi_build_world(int argc, char **argv) {
   task_names[3] = "send";  task_fields[3] = mi_native(mi_world_task_send);
   task_names[4] = "recv";  task_fields[4] = mi_native(mi_world_task_recv);
   task_names[5] = "close"; task_fields[5] = mi_native(mi_world_task_close);
+  task_names[6] = "try";   task_fields[6] = mi_native_env(mi_world_task_try, task_world);
   MiVal task_rec = mi_make_record("_task_", task_n, task_names, task_fields);
 
   const int world_n = 8;

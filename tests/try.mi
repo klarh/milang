@@ -1,0 +1,22 @@
+-- world.task.try: errors as Err, effects before them kept, nested, in a loop
+divide a b w = a / b
+deep n = if (n == 0) (error "bottom reached") (1 + deep (n - 1))
+noisy w =
+  w.io.println "before the error"
+  1 / 0
+inner w = w.task.try (divide 1 0)
+build n acc = if (n == 0) acc (build (n - 1) (concat [n] acc))
+attempts n acc w = if (n == 0) acc \
+  (attempts (n - 1) (acc + countOk (w.task.try (\v -> if (n % 2 == 0) (len (build 1000 [])) (error "odd")))) w)
+countOk r = r ->
+  Ok = 1
+  Err = 0
+main world =
+  world.io.println (world.task.try (divide 10 2))
+  world.io.println (world.task.try (divide 1 0))
+  world.io.println (world.task.try (\w -> deep 1000))
+  world.io.println (world.task.try noisy)
+  world.io.println (world.task.try (\w -> w.task.try (divide 1 0)))
+  world.io.println (world.task.try inner)
+  world.io.println (attempts (len world.argv + 2000) 0 world)
+  world.io.println "still running"
