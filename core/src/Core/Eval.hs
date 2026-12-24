@@ -22,6 +22,8 @@ import Control.Exception
 import Control.Monad (forM_, when, unless)
 import Control.Concurrent (forkIO, myThreadId, throwTo, threadDelay, ThreadId)
 import Control.Concurrent.MVar
+import Control.Concurrent.STM
+import qualified Data.Sequence as Seq
 import GHC.Conc (setAllocationCounter, getAllocationCounter, enableAllocationLimit, disableAllocationLimit)
 import Data.Int (Int64)
 import qualified Data.ByteString as BS
@@ -509,6 +511,54 @@ awaitV h0 = do
     Left True -> failV "task.await: a task can only be awaited by the task that spawned it"
     Right (TaskEntry _ mv) -> readMVar mv >>= either throwIO pure
 
+-- | Channels (world.task.channel): a queue of values, and whether it is
+-- closed. (Values are shared, never copied: none of them can change.)
+type Chan = TVar (Seq.Seq Value, Bool)
+chanTable :: IORef (Int, Map.Map Int Chan)
+chanTable = unsafePerformIO (newIORef (0, Map.empty))
+{-# NOINLINE chanTable #-}
+
+chanNewV :: Value -> IO Value
+chanNewV _ = do
+  tv <- newTVarIO (Seq.empty, False)
+  n <- atomicModifyIORef' chanTable (\(k, m) -> ((k + 1, Map.insert (k + 1) tv m), k + 1))
+  pure (VRec "Channel" [("id", VInt (fromIntegral n))])
+
+chanOf :: Text -> Value -> IO Chan
+chanOf fn h0 = do
+  h <- forceV h0
+  n <- case h of
+    VRec "Channel" [("id", i)] -> forceV i >>= \v -> case v of
+      VInt k -> pure (fromIntegral k :: Int)
+      _ -> failV ("type error: " <> fn <> " expects a Channel")
+    _ -> failV ("type error: " <> fn <> " expects a Channel, got " <> typeName h)
+  (_, m) <- readIORef chanTable
+  maybe (failV (fn <> ": no such channel")) pure (Map.lookup n m)
+
+chanSendV :: Value -> Value -> IO Value
+chanSendV h v = do
+  tv <- chanOf "task.send" h
+  ok <- atomically $ do
+    (q, closed) <- readTVar tv
+    if closed then pure False else writeTVar tv (q Seq.|> v, closed) >> pure True
+  if ok then pure (VInt 0) else failV "task.send: the channel is closed"
+
+chanRecvV :: Value -> IO Value
+chanRecvV h = do
+  tv <- chanOf "task.recv" h
+  r <- atomically $ do
+    (q, closed) <- readTVar tv
+    case Seq.viewl q of
+      x Seq.:< rest -> writeTVar tv (rest, closed) >> pure (Just x)
+      Seq.EmptyL -> if closed then pure Nothing else retry
+  pure (maybe mkNothing mkJust r)
+
+chanCloseV :: Value -> IO Value
+chanCloseV h = do
+  tv <- chanOf "task.close" h
+  atomically (modifyTVar' tv (\(q, _) -> (q, True)))
+  pure (VInt 0)
+
 buildWorld :: [String] -> Value
 buildWorld argv = world
  where
@@ -516,6 +566,10 @@ buildWorld argv = world
   [ ("task", VRec "_task_"
       [ ("spawn", ioFn "task.spawn" (spawnV world))
       , ("await", ioFn "task.await" awaitV)
+      , ("channel", ioFn "task.channel" chanNewV)
+      , ("send", ioFn2 "task.send" chanSendV)
+      , ("recv", ioFn "task.recv" chanRecvV)
+      , ("close", ioFn "task.close" chanCloseV)
       ])
   , ("argv", listToValue [VStr (TE.encodeUtf8 (T.pack a)) | a <- argv])
   , ("getEnv", ioFn "getEnv" $ \n -> do

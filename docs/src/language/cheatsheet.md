@@ -186,6 +186,10 @@ main world =
   world.process.exit 1                  -- exit with code
   t = world.task.spawn (\w -> work w)   -- run work at the same time: a Task
   r = world.task.await t                -- wait for it: its result
+  ch = world.task.channel 0             -- a channel between tasks
+  world.task.send ch 42                 -- send a value
+  m = world.task.recv ch                -- wait: Just value, or Nothing once closed and empty
+  world.task.close ch
   args = world.argv                     -- command-line args (list)
   val = world.getEnv "PATH"             -- Just value, or Nothing
   0

@@ -1,0 +1,63 @@
+-- world.task channels: send, recv, close; values of every kind cross
+sumList xs = fold (\a x -> a + x) 0 xs
+
+-- send each number, then close
+produce ch xs w =
+  forEach xs w ch
+  w.task.close ch
+forEach xs w ch = if (len xs == 0) 0 (sendFirst xs w ch)
+sendFirst xs w ch =
+  w.task.send ch (default 0 (head xs))
+  forEach (default [] (tail xs)) w ch
+
+-- add everything received until the channel is closed
+consume ch acc w = (w.task.recv ch) ->
+  Nothing = acc
+  Just v = consume ch (acc + v) w
+
+-- workers: take jobs, send results, until jobs are closed
+worker jobs results w = (w.task.recv jobs) ->
+  Nothing = 0
+  Just n = job jobs results n w
+job jobs results n w =
+  w.task.send results (sumList (range 0 n))
+  worker jobs results w
+
+collect ch k acc w = if (k == 0) acc \
+  (collect ch (k - 1) (acc + default 0 (w.task.recv ch)) w)
+
+adder k = \x -> x + k
+
+unpack box lazyBox w =
+  f = default (\x -> x) (w.task.recv box)
+  ls = default [] (w.task.recv box)
+  big = default 0 (w.task.recv box)
+  lz = default 0 (w.task.recv lazyBox)
+  [f 5, len ls, sumList (default [] (head ls)), big % 1000, lz]
+
+main world =
+  k = len world.argv
+  ch = world.task.channel 0
+  p = world.task.spawn (produce ch (range 0 (k + 1000)))
+  world.io.println (consume ch 0 world)
+  world.task.await p
+  -- a pool of four workers
+  jobs = world.task.channel 0
+  results = world.task.channel 0
+  ws = map (\_ -> world.task.spawn (worker jobs results)) (range 0 4)
+  forEach (range 0 (k + 40)) world jobs
+  world.task.close jobs
+  world.io.println (collect results (k + 40) 0 world)
+  map (\t -> world.task.await t) ws
+  -- values of every kind
+  box = world.task.channel 0
+  shared = range 0 (k + 100000)
+  world.task.send box (adder 10)
+  world.task.send box [shared, shared]
+  world.task.send box (2 ** (k + 100))
+  lazyBox = world.task.channel 0
+  world.task.send lazyBox ~(sumList shared)
+  t = world.task.spawn (unpack box lazyBox)
+  world.io.println (world.task.await t)
+  world.task.close box
+  world.io.println (world.task.recv box)

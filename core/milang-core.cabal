@@ -52,6 +52,7 @@ executable milang-core
                    , file-embed >= 0.0.15
                    , mtl >= 2.2
                    , time >= 1.9
+                   , stm >= 2.5
   -- loading C code into the interpreter (Core.FFIBridge)
   if os(windows)
     build-depends:   Win32 >= 2.10

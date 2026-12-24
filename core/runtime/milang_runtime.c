@@ -131,11 +131,19 @@ static MiArenaBlock *mi_block_get(void) { return (MiArenaBlock*)mi_safe_malloc(s
 static void mi_block_free(MiArenaBlock *b) { free(b); }
 #endif
 
+// Set while a message is copied (see mi_chan_send): its heap starts with a
+// small block, doubling as it fills, since most messages are small
+static MI_TLS int mi_arena_small = 0;
+
 static void *mi_alloc_raw(size_t size) {
   size = (size + 7) & ~7;
   MiArenaBlock *b = mi_arena.head;
   if (!b || b->used + size > b->cap) {
     size_t cap = MI_ARENA_BLOCK_SIZE;
+    if (mi_arena_small) {
+      cap = b ? b->cap * 2 : 1024;
+      if (cap > MI_ARENA_BLOCK_SIZE) cap = MI_ARENA_BLOCK_SIZE;
+    }
     if (size > cap) cap = size;
     b = cap == MI_ARENA_BLOCK_SIZE ? mi_block_get()
         : (MiArenaBlock*)mi_safe_malloc(sizeof(MiArenaBlock) + cap);
@@ -1532,9 +1540,11 @@ static void mi_heap_leave(MiHeapSave *sv, MiHeapPkg *out) {
 // closure environments and managed pointers become this heap's own.
 static void mi_heap_adopt(MiHeapPkg *p) {
   if (p->arena) {
+    // (behind this heap's current block, which allocation goes on filling)
     MiArenaBlock *tail = p->arena;
     while (tail->next) tail = tail->next;
-    tail->next = mi_arena.head; mi_arena.head = p->arena;
+    if (mi_arena.head) { tail->next = mi_arena.head->next; mi_arena.head->next = p->arena; }
+    else mi_arena.head = p->arena;
     mi_arena_total += p->arena_total;
   }
   if (p->nenv_list) {
@@ -1890,6 +1900,201 @@ static MiVal mi_task_await(MiVal h) {
   mi_gc_root_count = rc;
   return r;
 }
+// ── Channels: world.task.channel, send, recv, close ──
+// A value sent is copied into a small heap of its own (the sender goes on
+// collecting its heap); the task that receives it adopts that heap. Parts
+// shared within the value stay shared in the copy; lazy parts are copied
+// unevaluated, and the receiver evaluates them.
+typedef struct { const void *k; MiVal v; } MiCopyEnt;
+typedef struct { MiCopyEnt *e; size_t cap, n; } MiCopyMap;
+static size_t mi_copy_slot(const MiCopyMap *m, const void *k) {
+  uintptr_t h = (uintptr_t)k; h ^= h >> 17; h *= 0x9E3779B97F4A7C15ull; h ^= h >> 29;
+  return (size_t)h & (m->cap - 1);
+}
+static MiVal *mi_copy_find(MiCopyMap *m, const void *k) {
+  if (!m->cap) return NULL;
+  for (size_t i = mi_copy_slot(m, k); m->e[i].k; i = (i + 1) & (m->cap - 1))
+    if (m->e[i].k == k) return &m->e[i].v;
+  return NULL;
+}
+static void mi_copy_put(MiCopyMap *m, const void *k, MiVal v) {
+  if ((m->n + 1) * 2 > m->cap) {
+    MiCopyMap g = { NULL, m->cap ? m->cap * 2 : 256, 0 };
+    g.e = mi_safe_calloc(g.cap, sizeof(MiCopyEnt));
+    for (size_t i = 0; i < m->cap; i++) if (m->e[i].k) mi_copy_put(&g, m->e[i].k, m->e[i].v);
+    free(m->e); *m = g;
+  }
+  size_t i = mi_copy_slot(m, k);
+  while (m->e[i].k) i = (i + 1) & (m->cap - 1);
+  m->e[i].k = k; m->e[i].v = v; m->n++;
+}
+static MiVal mi_val_send_copy(MiVal v, MiCopyMap *m) {
+  MiVal root; MiVal *dst = &root; MiVal cur = v;
+  for (;;) {
+    switch (cur.type) {
+    case MI_STRING: {
+      MiVal *f = mi_copy_find(m, cur.as.str.data);
+      if (f) { *dst = *f; return root; }
+      MiVal r = mi_stringn(cur.as.str.data, cur.as.str.len);
+      mi_copy_put(m, cur.as.str.data, r);
+      *dst = r; return root;
+    }
+    case MI_SIZED_INT: {
+      if (!cur.as.sized.is_big) { *dst = cur; return root; }
+      MiBignum *b = cur.as.sized.big, *nb = mi_bn_alloc(b->cap);
+      memcpy(nb->digits, b->digits, b->len * sizeof(uint32_t));
+      nb->len = b->len; nb->sign = b->sign;
+      MiVal r = cur; r.as.sized.big = nb; *dst = r; return root;
+    }
+    case MI_MANAGED:
+      mi_error(NULL, "task.send: a pointer with a finalizer cannot be sent to another task");
+      return root;
+    case MI_THUNK: case MI_NATIVE: {
+      if (!cur.as.native.env || cur.as.native.env_nfields <= 0) { *dst = cur; return root; }
+      MiVal *f = mi_copy_find(m, cur.as.native.env);
+      if (f) { MiVal r = cur; r.as.native.env = f->as.native.env; *dst = r; return root; }
+      int n = cur.as.native.env_nfields;
+      MiVal *of = (MiVal*)cur.as.native.env;
+      MiVal *nf = (MiVal*)mi_nenv_alloc((size_t)n * sizeof(MiVal));
+      MiVal r = cur; r.as.native.env = nf;
+      mi_copy_put(m, of, r);
+      for (int i = 0; i < n; i++) nf[i] = mi_val_send_copy(of[i], m);
+      *dst = r; return root;
+    }
+    case MI_RECORD: {
+      int n = cur.as.rec.nfields;
+      if (n == 0) { *dst = cur; return root; }
+      MiVal *of = cur.as.rec.fields;
+      MiVal *f = mi_copy_find(m, of);
+      if (f) { *dst = *f; return root; }
+      MiVal r = cur;
+      if (!cur.as.rec.fixed_names) {
+        r.as.rec.names = mi_alloc_raw(n * sizeof(const char*));
+        memcpy((void*)r.as.rec.names, cur.as.rec.names, n * sizeof(const char*));
+      }
+      r.as.rec.fields = mi_alloc_raw(n * sizeof(MiVal));
+      mi_copy_put(m, of, r);
+      for (int i = 0; i < n - 1; i++) r.as.rec.fields[i] = mi_val_send_copy(of[i], m);
+      *dst = r;
+      // (the last field in the loop: long lists don't recurse)
+      dst = &r.as.rec.fields[n - 1];
+      cur = of[n - 1];
+      continue;
+    }
+    default: *dst = cur; return root;
+    }
+  }
+}
+typedef struct MiMsg { MiVal v; MiHeapPkg pkg; struct MiMsg *next; } MiMsg;
+typedef struct {
+  MiMsg *head, *tail; int closed;
+#if !defined(_WIN32) && !defined(MI_NO_THREADS)
+  pthread_mutex_t mu; pthread_cond_t cv;
+#endif
+} MiChan;
+static MiChan **mi_chans = NULL;
+static int64_t mi_chans_cap = 0, mi_chans_next = 1;
+static MiVal mi_chan_new(void) {
+  MiChan *c = mi_safe_calloc(1, sizeof(MiChan));
+#if !defined(_WIN32) && !defined(MI_NO_THREADS)
+  pthread_mutex_init(&c->mu, NULL); pthread_cond_init(&c->cv, NULL);
+#endif
+  MI_TASKS_LOCK();
+  int64_t id = mi_chans_next++;
+  if (id >= mi_chans_cap) {
+    int64_t nc = mi_chans_cap ? mi_chans_cap * 2 : 64;
+    while (nc <= id) nc *= 2;
+    mi_chans = mi_safe_realloc(mi_chans, (size_t)nc * sizeof(MiChan*));
+    memset(mi_chans + mi_chans_cap, 0, (size_t)(nc - mi_chans_cap) * sizeof(MiChan*));
+    mi_chans_cap = nc;
+  }
+  mi_chans[id] = c;
+  MI_TASKS_UNLOCK();
+  static const char *names[] = { "id" };
+  MiVal fields[1]; fields[0] = mi_int(id);
+  return mi_make_rec_s("Channel", 1, names, fields);
+}
+static MiChan *mi_chan_get(MiVal h, const char *fn) {
+  h = mi_force(h, NULL);
+  if (h.type != MI_RECORD || strcmp(h.as.rec.tag, "Channel") != 0 || h.as.rec.nfields != 1)
+    mi_errorf(NULL, "type error: %s expects a Channel, got %s", fn, mi_type_name(h));
+  MiVal iv = mi_force(h.as.rec.fields[0], NULL);
+  MiChan *c = NULL;
+  MI_TASKS_LOCK();
+  if (iv.type == MI_INT && iv.as.i > 0 && iv.as.i < mi_chans_cap) c = mi_chans[iv.as.i];
+  MI_TASKS_UNLOCK();
+  if (!c) mi_errorf(NULL, "%s: no such channel", fn);
+  return c;
+}
+#if !defined(_WIN32) && !defined(MI_NO_THREADS)
+#define MI_CHAN_LOCK(c) pthread_mutex_lock(&(c)->mu)
+#define MI_CHAN_UNLOCK(c) pthread_mutex_unlock(&(c)->mu)
+#else
+#define MI_CHAN_LOCK(c) ((void)0)
+#define MI_CHAN_UNLOCK(c) ((void)0)
+#endif
+static MiVal mi_chan_send(MiVal h, MiVal v) {
+  MI_NO_PAR("task.send");
+  MiChan *c = mi_chan_get(h, "task.send");
+  MiMsg *msg = mi_safe_calloc(1, sizeof(MiMsg));
+  MiHeapSave sv; mi_heap_enter(&sv);
+  mi_arena_small = 1;
+  MiCopyMap m = { NULL, 0, 0 };
+  msg->v = mi_val_send_copy(v, &m);
+  free(m.e);
+  mi_arena_small = 0;
+  mi_heap_leave(&sv, &msg->pkg);
+  MI_CHAN_LOCK(c);
+  int closed = c->closed;
+  if (!closed) {
+    if (c->tail) c->tail->next = msg; else c->head = msg;
+    c->tail = msg;
+#if !defined(_WIN32) && !defined(MI_NO_THREADS)
+    pthread_cond_signal(&c->cv);
+#endif
+  }
+  MI_CHAN_UNLOCK(c);
+  if (closed) mi_error(NULL, "task.send: the channel is closed");
+  return mi_int(0);
+}
+static MiVal mi_chan_recv(MiVal h) {
+  MI_NO_PAR("task.recv");
+  MiChan *c = mi_chan_get(h, "task.recv");
+  MI_CHAN_LOCK(c);
+#if !defined(_WIN32) && !defined(MI_NO_THREADS)
+  while (!c->head && !c->closed) pthread_cond_wait(&c->cv, &c->mu);
+#else
+  if (!c->head && !c->closed) mi_error(NULL, "task.recv: the channel is empty, and without threads nothing else can send to it");
+#endif
+  MiMsg *msg = c->head;
+  if (msg) { c->head = msg->next; if (!c->head) c->tail = NULL; }
+  MI_CHAN_UNLOCK(c);
+  if (!msg) return mi_nothing();
+  mi_heap_adopt(&msg->pkg);
+  MiVal v = msg->v;
+  free(msg);
+  return mi_just(v);
+}
+static MiVal mi_chan_close(MiVal h) {
+  MI_NO_PAR("task.close");
+  MiChan *c = mi_chan_get(h, "task.close");
+  MI_CHAN_LOCK(c);
+  c->closed = 1;
+#if !defined(_WIN32) && !defined(MI_NO_THREADS)
+  pthread_cond_broadcast(&c->cv);
+#endif
+  MI_CHAN_UNLOCK(c);
+  return mi_int(0);
+}
+static MiVal mi_world_task_channel(MiVal u, void *env) { (void)u; (void)env; MI_NO_PAR("task.channel"); return mi_chan_new(); }
+static MiVal mi_world_task_send2(MiVal v, void *env) { return mi_chan_send(*(MiVal*)env, v); }
+static MiVal mi_world_task_send(MiVal h, void *env) {
+  (void)env; MiVal *stored = mi_nenv_alloc(sizeof(MiVal)); *stored = h;
+  return mi_native_env_n(mi_world_task_send2, stored, 1);
+}
+static MiVal mi_world_task_recv(MiVal h, void *env) { (void)env; return mi_chan_recv(h); }
+static MiVal mi_world_task_close(MiVal h, void *env) { (void)env; return mi_chan_close(h); }
+
 static MiVal mi_world_task_spawn(MiVal f, void *env) {
   return mi_task_spawn(f, mi_task_self ? mi_task_world : *(MiVal*)env);
 }
@@ -2996,11 +3201,15 @@ static MiVal mi_build_world(int argc, char **argv) {
   // kept here)
   MiVal *task_world = mi_safe_malloc(sizeof(MiVal));
   *task_world = mi_int(0); mi_gc_register_global(task_world);
-  const int task_n = 2;
+  const int task_n = 6;
   const char **task_names = mi_alloc(task_n * sizeof(const char*));
   MiVal *task_fields = mi_alloc(task_n * sizeof(MiVal));
   task_names[0] = "spawn"; task_fields[0] = mi_native_env(mi_world_task_spawn, task_world);
   task_names[1] = "await"; task_fields[1] = mi_native(mi_world_task_await);
+  task_names[2] = "channel"; task_fields[2] = mi_native(mi_world_task_channel);
+  task_names[3] = "send";  task_fields[3] = mi_native(mi_world_task_send);
+  task_names[4] = "recv";  task_fields[4] = mi_native(mi_world_task_recv);
+  task_names[5] = "close"; task_fields[5] = mi_native(mi_world_task_close);
   MiVal task_rec = mi_make_record("_task_", task_n, task_names, task_fields);
 
   const int world_n = 8;

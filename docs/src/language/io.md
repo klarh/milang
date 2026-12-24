@@ -24,7 +24,7 @@ main world =
 | `world.process` | Process execution and exit |
 | `world.time` | Wall clock, monotonic clock, sleep |
 | `world.random` | Random bytes and seeds from the OS entropy source |
-| `world.task` | Tasks: functions of the world running at the same time |
+| `world.task` | Tasks running at the same time, and channels between them |
 | `world.argv` | Command-line arguments (pure — no effect) |
 | `world.getEnv` | Read environment variables |
 
@@ -155,11 +155,47 @@ can hand a task less than all of it (`world.task.spawn (\w -> work world.io)`).
 - An error in a task stops the program, as an error anywhere does.
 - Tasks still running when `main` returns are stopped.
 
+### Channels
+
+A channel carries values from one task to another, in the order sent:
+
+```milang
+produce ch n w =
+  w.task.send ch n
+  if (n == 0) (w.task.close ch) (produce ch (n - 1) w)
+
+total ch acc w = (w.task.recv ch) ->
+  Nothing = acc                      -- closed, and nothing left in it
+  Just v = total ch (acc + v) w
+
+main world =
+  ch = world.task.channel 0
+  p = world.task.spawn (produce ch 100)
+  world.io.println (total ch 0 world)   -- 5050
+  world.task.await p
+```
+
+- `world.task.channel 0` makes a channel (any number of tasks may send to
+  it and receive from it).
+- `world.task.send ch v` adds `v`; it does not wait.
+- `world.task.recv ch` waits for a value: `Just v`, or `Nothing` once the
+  channel is closed and every value sent has been received.
+- `world.task.close ch` closes it; sending to a closed channel is an error.
+
+A value sent may be anything, functions and lazy values included (a lazy
+value is evaluated by whoever uses it), except a C pointer with a finalizer.
+A channel holds any number of values, so a task that sends much faster than
+another receives can use a lot of memory.
+
 Compiled programs run each task on a thread of its own (threads are kept for
-later tasks); values are shared between tasks, never copied, since none of
-them can change. The interpreter runs tasks as lightweight threads of its
+later tasks). A task reads the values it was spawned with where they are;
+a value sent through a channel is copied for the task receiving it (the
+sending task's memory goes on changing as it collects garbage). The
+interpreter shares values both ways, since none can change. The interpreter runs tasks as lightweight threads of its
 own, with the same results. Where threads are not available (Windows, for
-now) a task runs to its end when it is spawned.
+now) a task runs to its end when it is spawned, so a task receiving from a
+channel finds only what was sent before it was spawned (an empty channel is
+an error there, rather than a wait that could never end).
 
 ## Randomness
 
