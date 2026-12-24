@@ -31,7 +31,7 @@ import Core.Syntax
 import Core.Parser (parseProgram, parseProgramWith, parseExpr)
 import Core.Lexer (Assoc(..), OpTable)
 import Text.Megaparsec (errorBundlePretty)
-import Core.Reduce (reduce, reduceProgram, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, patVars, substExpr, isPrivateName)
+import Core.Reduce (reduce, reduceProgram, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, patVars, substExpr, isPrivateName, chainOpen)
 import Core.Eval (runInterpreted)
 import Core.FFIBridge (ffiHooks)
 import Core.Optimize (optimize)
@@ -403,6 +403,8 @@ loadAndReduce cc noCache file = do
       msgs = dedupByLine (map fmtWarn userWarns ++ privateAccessErrors resolved
                           ++ (if null modErrs then unboundNameErrors reduced else modErrs))
   mapM_ (\(pos, msg) -> hPutStrLn stderr $ "error: " ++ fmtLoc file pos ++ ": " ++ msg) msgs
+  mapM_ (\(pos, msg) -> hPutStrLn stderr $ "warning: " ++ fmtLoc file pos ++ ": " ++ msg)
+        (dedupByLine (preludeShadowWarnings resolved))
   if not (null msgs)
     then do
       hPutStrLn stderr $ show (length msgs) ++ " error(s)"
@@ -471,6 +473,76 @@ privateAccessErrors (Namespace bs) =
       Quote _ -> []
       _ -> concatMap reads (exprChildren e)
 privateAccessErrors _ = []
+
+-- | A definition that replaces a prelude function (rather than extending it,
+-- see open functions) is what that name means everywhere in its file or
+-- module, also in the helpers it is built from. A helper that meant the
+-- prelude's version calls the replacement instead, typically with the
+-- arguments it was given: a parallel `map f xs` whose pieces end in
+-- `map f xs` never finishes. Warned about when such a helper passes only
+-- its own parameters, unchanged, back to the name (recursion through it on
+-- smaller data, like an iterator's `map f rest`, is fine). Each namespace
+-- is checked on its own.
+preludeShadowWarnings :: Expr -> [(Maybe SrcPos, String)]
+-- (Imported modules are checked as they are loaded, in loadModuleSource.)
+preludeShadowWarnings e = case e of
+  Namespace bs -> inNamespace bs
+  _ -> []
+  where
+    preludeNames = Set.fromList [bindName b | b <- preludeBindings]
+    fromFile b = maybe False (not . ("<prelude>" `isPrefixOf`) . srcFile) (bindPos b)
+    fn b = foldr Lam (bindBody b) (bindParams b)
+    inNamespace bs =
+      let defs = [b | b <- bs, bindDomain b `elem` [Value, Lazy]]
+          counts = Map.fromListWith (+) [(bindName b, 1 :: Int) | b <- defs]
+          byName = Map.fromList [(bindName b, b) | b <- defs]
+          uses b = Set.intersection (exprFreeVars (fn b)) (Map.keysSet byName)
+          -- the namespace's bindings reachable from these names, not
+          -- going through `n` itself
+          reach n = go Set.empty
+            where go seen [] = seen
+                  go seen (x : xs)
+                    | x == n || Set.member x seen = go seen xs
+                    | Just b <- Map.lookup x byName = go (Set.insert x seen) (Set.toList (uses b) ++ xs)
+                    | otherwise = go seen xs
+      in [ (bindPos h, T.unpack (bindName h) ++ ": calls " ++ T.unpack n ++ " with its own arguments, "
+                       ++ "and " ++ T.unpack n ++ " here is this file's (it replaces the prelude's), which leads back to "
+                       ++ T.unpack (bindName h) ++ ": this never finishes. Did you mean the prelude's "
+                       ++ T.unpack n ++ "? (then give this file's another name)")
+         | d <- defs, let n = bindName d
+         , Set.member n preludeNames, fromFile d
+         , Map.lookup n counts == Just 1
+         , not (null (bindParams d)) || isLam (bindBody d)
+         , Nothing <- [chainOpen (fn d) (Name n)]
+         , hn <- Set.toList (reach n (Set.toList (Set.delete n (uses d))))
+         , Just h <- [Map.lookup hn byName]
+         , Set.member n (uses h)
+         , let ps = paramsOf h
+         , any (all (\a -> case a of Name x -> Set.member x ps; _ -> False)) (callsTo n (fn h)) ]
+         ++
+         -- a name imported ({x} = import ...) and then defined again in the
+         -- same scope: the definition replaces the import (unless it extends
+         -- it, as an open function), which is then never used
+         [ (bindPos later, T.unpack (bindName later) ++ ": this replaces the " ++ T.unpack (bindName later)
+                           ++ " imported" ++ maybe "" (\p -> " on line " ++ show (srcLine p)) (bindPos imp)
+                           ++ ", which is then unused")
+         | (i, imp) <- zip [0 :: Int ..] defs, isImported imp, fromFile imp
+         , later <- take 1 [b | (j, b) <- zip [0 ..] defs, j > i, bindName b == bindName imp]
+         , Nothing <- [chainOpen (fn later) (Name (bindName imp))] ]
+    isImported b = null (bindParams b) && case bindBody b of
+      FieldAccess (Name m) _ -> "_destruct_" `T.isPrefixOf` m || "__mod_" `T.isPrefixOf` m
+      _ -> False
+    paramsOf h = Set.fromList (go (fn h)) where
+      go (Lam p b) = lamParamName p : go b
+      go _ = []
+    -- the argument lists of the calls of n in an expression
+    callsTo n ex = case spine ex [] of
+      (Name m, args@(_ : _)) | m == n -> args : concatMap (callsTo n) args
+      _ -> concatMap (callsTo n) (exprChildren ex)
+    spine (App f x) args = spine f (x : args)
+    spine f args = (f, args)
+    isLam (Lam _ _) = True
+    isLam _ = False
 
 -- | Names an imported module uses that it doesn't bind (or the prelude).
 -- A module is a namespace inside the importing code, so such a name would
@@ -961,6 +1033,8 @@ loadModuleSource ctx relPath src = do
       modifyIORef (rcInProgress ctx) (Set.delete relPath)
       pure $ Error (T.pack err)
     Right resolved -> do
+      mapM_ (\(pos, msg) -> hPutStrLn stderr $ "warning: " ++ fmtLoc relPath pos ++ ": " ++ msg)
+            (preludeShadowWarnings resolved)
       -- Pre-reduce module with its own prelude, then strip
       -- prelude bindings. This gives modules automatic access
       -- to prelude functions without leaking them into exports.

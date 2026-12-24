@@ -133,3 +133,19 @@ main world =
 
 If you include a catch-all in an extension, it fully replaces the base —
 use this when you genuinely want to override all behavior.
+
+## Replacing a name
+
+A definition that is not an extension (not a `->` match, or one with a
+catch-all) replaces the name for the whole file or module, including the
+helpers it is built from. Two mistakes this makes easy are reported as
+warnings (the program still compiles):
+
+- A helper that meant the prelude's function calls the replacement
+  instead, passing its own arguments back unchanged, so the recursion never
+  finishes. For example, a module's `map f xs = _pieces f xs` whose
+  `_pieces f xs` ends in `map f xs`. Give the module's function another
+  name, or the helper a different way to do the work. Recursion through
+  the name on smaller data (an iterator's `map f rest`) is not reported.
+- A name imported with `{name} = import "..."` and then defined again in
+  the same scope: the import is never used.

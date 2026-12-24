@@ -2,7 +2,7 @@
 module Core.Reduce
   ( reduce, reduceProgram, reduceWithEnv, Env, emptyEnv, builtinEnv
   , Warning(..), warnings
-  , exprFreeVars, patVars, exprSize, isIfCase, isPrivateName
+  , exprFreeVars, patVars, exprSize, isIfCase, isPrivateName, chainOpen
   , envInsert, envMap, envLookup
   , substExpr
   , nativeBuiltinNames

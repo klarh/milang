@@ -4,7 +4,9 @@ For each tests/NAME.mi:
   * if NAME.mi.errors exists, every non-comment line in it must appear in
     stderr (the program is expected to fail);
   * otherwise the program must exit 0, and if NAME.expected exists its
-    stdout must match that file exactly.
+    stdout must match that file exactly;
+  * if NAME.mi.warnings exists, every non-comment line in it must appear in
+    stderr as well.
 
 Each test runs under the native backend, the interpreter, or both
 (--mode).  In "both" mode the two backends must also print the same stdout.
@@ -97,6 +99,14 @@ def check_one(label, filename, milang, cc, mode, timeout, compare=True):
 
     if code != 0:
         return False, "exit code {}".format(code), out, err
+
+    warning_file = filename + ".warnings"
+    if os.path.exists(warning_file):
+        with open(warning_file) as f:
+            wanted = [l.strip() for l in f if l.strip() and not l.startswith("#")]
+        missing = [w for w in wanted if w not in err]
+        if missing:
+            return False, "missing expected warning: {!r}".format(missing[0]), out, err
 
     expected_file = os.path.splitext(filename)[0] + ".expected"
     if compare and os.path.exists(expected_file):

@@ -1,0 +1,3 @@
+_mapN: calls map with its own arguments
+sortBy: this replaces the sortBy imported on line 3
+head: this replaces the head imported on line 4

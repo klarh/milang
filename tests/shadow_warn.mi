@@ -1,0 +1,9 @@
+-- Warnings (the program still runs): a module's definition that replaces a
+-- prelude function its own helper meant, and definitions replacing imports
+m = import "shadow_warn_mod/pieces.mi"
+{head} = import "std/list"
+head = 7
+
+main world =
+  world.io.println [m.answer, head]
+  world.io.println (m.walk (\x -> x * 2) [1, 2, 3])

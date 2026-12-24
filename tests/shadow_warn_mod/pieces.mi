@@ -1,0 +1,14 @@
+-- A module that replaces the prelude's map, built from a helper that meant
+-- the prelude's (calling it would never finish), and replaces an import
+{sortBy; take} = import "std/list"
+
+map f xs = _mapN f xs (len xs)
+_mapN f xs n = if (n < 2) (map f xs) (concat (_mapN f (take (n / 2) xs) (n / 2)) [])
+
+sortBy cmp xs = xs
+
+-- an iterator-style map recursing on smaller data is fine
+walk f xs = xs -> Nil = []; Cons = _walkOne f xs
+_walkOne f xs = Cons (f xs.head) (walk f xs.tail)
+
+answer = 42
