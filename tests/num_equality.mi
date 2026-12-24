@@ -1,0 +1,9 @@
+-- Mixed numbers compare by value in both backends (compiled code used to
+-- say 1 == 1.0 is false)
+main world =
+  k = len world.argv - 1
+  xs = [1 + k, 2]
+  ys = [1.0, 2.5]
+  world.io.println [xs.head == ys.head, ys.head == xs.head, (1 + k) /= 1.0]
+
+  world.io.println [(1 + len world.argv) == 2.0, 3.0 /= (len world.argv + 2), [1, 2.0] == [1.0, 2]]

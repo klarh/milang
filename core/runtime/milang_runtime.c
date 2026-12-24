@@ -1154,6 +1154,11 @@ static int mi_vals_equal(MiVal a, MiVal b) {
     int64_t vb = (b.type == MI_SIZED_INT) ? b.as.sized.i : b.as.i;
     return va == vb;
   }
+  // Mixed numbers compare by value, as < does (1 == 1.0)
+  #define MI_IS_NUM(t) ((t) == MI_INT || (t) == MI_SIZED_INT || (t) == MI_FLOAT || (t) == MI_FLOAT32)
+  if (a.type != b.type && MI_IS_NUM(a.type) && MI_IS_NUM(b.type))
+    return mi_to_float(a) == mi_to_float(b);
+  #undef MI_IS_NUM
   if (a.type != b.type) return 0;
   switch (a.type) {
     case MI_INT: return a.as.i == b.as.i;

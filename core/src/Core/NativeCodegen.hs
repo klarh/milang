@@ -11,7 +11,8 @@ import Data.IORef
 import Data.Int (Int64)
 import Data.List (intercalate, nub, partition)
 import Text.Read (readMaybe)
-import Control.Monad (when, unless, forM, foldM_)
+import Control.Monad (when, unless, forM, foldM, foldM_)
+import Data.Maybe (fromMaybe)
 import Core.Syntax
 import Core.Builtins (runtimeBuiltins)
 import Core.CFFI (emitPreamble, runtimeSource, CGState(..), cfunctionToC, cRetTypeName, cDoubleLit, cSizedBits)
@@ -42,6 +43,8 @@ data NCGState = NCGState
   , ncgDeopt :: Maybe String           -- inside an unboxed int loop: label to jump to on overflow
   , ncgForceCaptures :: Maybe [Text]   -- next Lam: use exactly these captures (a flat fn's env)
   , ncgFlatGroup :: Map.Map Text [Text] -- bindings being emitted that have flat fns -> captures
+  , ncgWorkers :: Map.Map Text (String, WSig) -- top-level functions with an unboxed
+                                       -- numeric worker: its C name and signature
   , ncgTail :: Bool                    -- compiling a function body's tail position:
                                        -- a call there may be left pending (mi_tailcall)
   }
@@ -75,6 +78,7 @@ newNCGState = do
     , ncgDeopt = Nothing
     , ncgForceCaptures = Nothing
     , ncgFlatGroup = Map.empty
+    , ncgWorkers = Map.empty
     , ncgTail = False
     }
 
@@ -1032,8 +1036,8 @@ matchSaturatedCall expr = go expr []
 -- | Generate a flat (multi-arg) C function for a multi-arg binding.
 -- The flat function takes all params as C function args instead of currying.
 -- Self-recursive tail calls become goto loops.
-emitFlatFn :: NCGState -> Text -> [Text] -> Expr -> IO [Text]
-emitFlatFn st name allParams innerBody = do
+emitFlatFn :: NCGState -> Bool -> Text -> [Text] -> Expr -> IO [Text]
+emitFlatFn st topLevel name allParams innerBody = do
   cid <- freshId st
   let flatFnName = "_nfn_flat_" ++ show cid
       label = flatFnName ++ "_top"
@@ -1090,10 +1094,19 @@ emitFlatFn st name allParams innerBody = do
     then nTailBodyToC bodyScope name (length allParams) paramCVars label innerBody
     else nExprToC bodyScope { ncgTail = True } innerBody
 
-  -- An unboxed copy of an integer function, tried first (see emitIntWorker)
-  workerGuard <- if null capturedNames && isIntWorkerBody name (length allParams) (Set.fromList allParams) innerBody
-    then emitIntWorker st flatFnName name allParams paramCVars innerBody
-    else pure ""
+  -- An unboxed copy of a numeric function, tried first (see emitWorker).
+  -- A top-level function's was planned with the others (planWorkers); a
+  -- local one may call itself and top-level workers.
+  let outerWorkers = Map.filterWithKey (\n _ -> isEffectiveGlobal n) (ncgWorkers st)
+  workerGuard <- case (topLevel, Map.lookup name (ncgWorkers st)) of
+    (True, Just (wname, _)) ->
+      emitWorker st wname name allParams paramCVars (ncgWorkers st) innerBody
+    (False, _) | null capturedNames -> do
+      mine <- planWorkers st outerWorkers [(name, allParams, innerBody)] []
+      case Map.lookup name mine of
+        Just (wname, _) -> emitWorker st wname name allParams paramCVars (Map.union mine outerWorkers) innerBody
+        Nothing -> pure ""
+    _ -> pure ""
 
   -- Emit flat function
   let envSetup = if null capturedNames
@@ -1131,141 +1144,328 @@ emitFlatFn st name allParams innerBody = do
         ]
   pure capturedNames
 
--- ── Unboxed integer workers ───────────────────────────────────────
+-- ── Unboxed numeric workers ───────────────────────────────────────
 --
--- A function whose body only does integer arithmetic on its parameters,
--- tests them, and calls itself (fib, ackermann, gcd, ...) also gets a copy
--- over plain int64_t: no MiVal boxes, GC roots or arena. The boxed function
--- calls it when every argument is an MI_INT. When a value stops fitting in
--- an int64 (or a division would fail, or no case alternative matches) the
--- worker sets mi_int_fail and returns; the boxed function then evaluates
--- the call itself, which gives the program's own result (bignums, the
--- error). Such a body is pure, so running it again has no other effect.
+-- A function whose body only does arithmetic on integers and floats, tests
+-- them, and calls itself or other such functions (fib, gcd, mandelbrot's
+-- iteration, ...) also gets a copy over plain int64_t / double values: no
+-- MiVal boxes, GC roots or arena. Each parameter and the result has one of
+-- the two types (a signature); the boxed function calls the worker when
+-- every argument has its parameter's type. When an integer stops fitting
+-- in an int64 (or a division would fail, or no case alternative matches)
+-- the worker sets mi_int_fail and returns; the boxed function then
+-- evaluates the call itself, which gives the program's own result
+-- (bignums, the error). Such a body is pure, so that has no other effect.
 -- After one failure the function stops trying its worker, so a program
 -- that needs bignums does not keep redoing work.
+--
+-- Parameter types are guessed from the arguments at the calls the compiler
+-- sees (an unknown one is taken to be an integer): a wrong guess only means
+-- the guard sends calls to the boxed code. Workers call each other directly,
+-- so those calls must match the callee's signature exactly.
 
-isIntWorkerBody :: Text -> Int -> Set.Set Text -> Expr -> Bool
-isIntWorkerBody self nparams = go
+-- | A worker value's type; WBot: not known yet (a call whose callee's
+-- result is still being worked out), compatible with either.
+data WT = WInt | WFloat | WBot deriving (Eq, Show)
+
+type WSig = ([WT], WT)
+
+joinWT :: WT -> WT -> Maybe WT
+joinWT WBot t = Just t
+joinWT t WBot = Just t
+joinWT a b = if a == b then Just a else Nothing
+
+wCType :: WT -> String
+wCType WFloat = "double"
+wCType _ = "int64_t"
+
+-- | The type of an expression in a worker (Nothing: it can't be in one)
+workerType :: (Text -> Maybe WSig) -> Map.Map Text WT -> Expr -> Maybe WT
+workerType sig = go
   where
-    go _ (IntLit n) = n >= toInteger (minBound :: Int64) && n <= toInteger (maxBound :: Int64)
-    go ints (Name n) = Set.member n ints
-    go ints (BinOp op l r) = op `elem` intOps && go ints l && go ints r
-    go ints (Case scrut alts)
-      | Just (c, t, e) <- matchTruthiness scrut alts = go ints c && go ints t && go ints e
-      | otherwise = go ints scrut && not (null alts) && all (altOk ints) alts
-    go ints (With body bs) =
-      let rbs = filter (not . skipBinding) bs
-          step (ok, is) b = (ok && bindDomain b == Value && null (bindParams b)
-                                 && go is (bindBody b), Set.insert (bindName b) is)
-          (allOk, ints') = foldl step (True, ints) rbs
-      in allOk && go ints' body
-    go ints e
-      | Just args <- matchCallChain self e, length args == nparams, nparams > 0 = all (go ints) args
-    go _ _ = False
-    altOk ints (Alt (PLit (IntLit _)) Nothing b) = go ints b
-    altOk ints (Alt PWild Nothing b) = go ints b
-    altOk _ _ = False
+    go _ (IntLit n) | inInt64 n = Just WInt
+    go _ (FloatLit _) = Just WFloat
+    go env (Name n) = Map.lookup n env
+    go env (BinOp op l r) = do
+      lt <- go env l
+      rt <- go env r
+      binopType op lt rt
+    go env (Case scrut alts)
+      | Just (c, t, e) <- matchTruthiness scrut alts = do
+          ct <- go env c
+          if ct == WFloat then Nothing else do
+            tt <- go env t
+            et <- go env e
+            joinWT tt et
+      | otherwise = do
+          st <- go env scrut
+          if st == WFloat || null alts || not (all simpleAlt alts) then Nothing
+            else do
+              ts <- mapM (\(Alt _ _ b) -> go env b) alts
+              foldM joinWT WBot ts
+    go env e
+      | Just (ln, ps, inits, lb) <- matchNativeTailLoop e = do
+          its <- mapM (go env) inits
+          let env' = foldr (uncurry Map.insert) env (zip ps its)
+              sig' f = if f == ln then Just (its, WBot) else sig f
+          workerType sig' env' lb
+    go env (With body bs) = do
+      env' <- foldM bind env (filter (not . skipBinding) bs)
+      go env' body
+    go env e
+      | (Name f, args@(_ : _)) <- appSpine e, not (Map.member f env)
+      , Just (pts, rt) <- sig f, length args == length pts = do
+          ats <- mapM (go env) args
+          if and (zipWith (\a p -> a == p || a == WBot || p == WBot) ats pts)
+            then Just rt else Nothing
+    go _ _ = Nothing
+    bind env b
+      | bindDomain b == Value, null (bindParams b) = do
+          t <- go env (bindBody b)
+          Just (Map.insert (bindName b) t env)
+      | otherwise = Nothing
+    simpleAlt (Alt (PLit (IntLit _)) Nothing _) = True
+    simpleAlt (Alt PWild Nothing _) = True
+    simpleAlt _ = False
 
-intOps :: [Text]
-intOps = ["+","-","*","/","%","==","/=","<",">","<=",">="]
+inInt64 :: Integer -> Bool
+inInt64 n = n >= toInteger (minBound :: Int64) && n <= toInteger (maxBound :: Int64)
+
+-- | The type of a builtin operator's result (Nothing: not in a worker)
+binopType :: Text -> WT -> WT -> Maybe WT
+binopType op lt rt
+  | op `elem` ["<", ">", "<=", ">=", "==", "/="] = Just WInt
+  | op `elem` ["+", "-", "*", "/"] = Just (arith lt rt)
+  | op == "%" = if lt == WFloat || rt == WFloat then Nothing else Just WInt
+  | otherwise = Nothing
+  where arith WFloat _ = WFloat
+        arith _ WFloat = WFloat
+        arith WBot t = t
+        arith t _ = t
+
+appSpine :: Expr -> (Expr, [Expr])
+appSpine = go []
+  where go args (App f x) = go (x : args) f
+        go args f = (f, args)
+
+-- | The argument types at the calls of the candidates in an expression
+-- (WBot: not known), with the types of the names in scope
+callSiteTypes :: (Text -> Maybe WSig) -> Set.Set Text -> Map.Map Text WT -> Expr -> [(Text, [WT])]
+callSiteTypes sig cands env0 = go env0
+  where
+    ty env e = fromMaybe WBot (workerType sig env e)
+    go env e = case appSpine e of
+      (Name f, args@(_ : _)) | Set.member f cands, not (Map.member f env) ->
+        (f, map (ty env) args) : concatMap (go env) args
+      _ -> concatMap (go env) (exprChildren e)
+
+-- | Which of a group of functions get workers, and their signatures. outer:
+-- workers already planned that these may call. code: where to look for
+-- calls of the candidates (to guess their parameter types).
+planWorkers :: NCGState -> Map.Map Text (String, WSig) -> [(Text, [Text], Expr)] -> [Expr]
+            -> IO (Map.Map Text (String, WSig))
+planWorkers st outer cands0 code = do
+  let cands1 = [c | c@(_, ps, _) <- cands0, not (null ps)]
+      outerSig f = snd <$> Map.lookup f outer
+      -- one round: parameter types from the call sites, result types from
+      -- the bodies; candidates that cannot be workers are dropped
+      step (cands, sigs) =
+        let names = Set.fromList [n | (n, _, _) <- cands]
+            -- (a candidate not typed yet: nothing known about it)
+            provisional = Map.fromList [(n, (map (const WBot) ps, WBot)) | (n, ps, _) <- cands]
+            lookupSig f = case Map.lookup f sigs of
+              Just s -> Just s
+              Nothing -> case Map.lookup f provisional of
+                Just s -> Just s
+                Nothing -> outerSig f
+            envOf n = case (Map.lookup n sigs, [ps | (m, ps, _) <- cands, m == n]) of
+              (Just (pts, _), ps : _) -> Map.fromList (zip ps pts)
+              _ -> Map.empty
+            sites = concatMap (callSiteTypes lookupSig names Map.empty) code
+                    ++ concat [callSiteTypes lookupSig names (envOf n) body | (n, _, body) <- cands]
+            paramTypes n k = mapM (\i -> foldM joinWT WBot [ts !! i | (m, ts) <- sites, m == n, length ts == k])
+                                  [0 .. k - 1]
+            next = [ (c, (pts, rt))
+                   | c@(n, ps, body) <- cands
+                   , Just pts <- [paramTypes n (length ps)]
+                   , let sigs' = Map.insert n (pts, maybe WBot snd (Map.lookup n sigs)) sigs
+                         look f = case Map.lookup f sigs' of { Just s -> Just s; Nothing -> lookupSig f }
+                   , Just rt <- [workerType look (Map.fromList (zip ps pts)) body] ]
+        in ([c | (c, _) <- next], Map.fromList [(n, s) | ((n, _, _), s) <- next])
+      infer k cs sigs =
+        let (cs', sigs') = step (cs, sigs)
+        in if k > (30 :: Int) || (map fst3 cs' == map fst3 cs && sigs' == sigs) then (cs', sigs')
+           else infer (k + 1) cs' sigs'
+      fst3 (a, _, _) = a
+      (cands2, sigs2) = infer 0 cands1 Map.empty
+      -- parameters nothing says anything about are taken to be integers;
+      -- then the signatures must check with concrete types everywhere
+      concrete = Map.map (\(pts, rt) -> (map (\t -> if t == WBot then WInt else t) pts, rt)) sigs2
+      -- result types again with the concrete parameters, until they settle;
+      -- a function whose result is still unknown (it never returns a value
+      -- of its own) has no worker
+      verify k cs sigs =
+        let look f = case Map.lookup f sigs of { Just s -> Just s; Nothing -> outerSig f }
+            retype (n, ps, body) = case Map.lookup n sigs of
+              Just (pts, _) -> case workerType look (Map.fromList (zip ps pts)) body of
+                Just rt -> Just (n, (pts, rt))
+                Nothing -> Nothing
+              Nothing -> Nothing
+            typed = [(c, r) | c <- cs, Just r <- [retype c]]
+            sigs' = Map.fromList (map snd typed)
+            cs' = map fst typed
+        in if (length cs' == length cs && sigs' == sigs) || k > (30 :: Int)
+             then (cs', Map.filter (\(pts, rt) -> rt /= WBot && WBot `notElem` pts) sigs')
+             else verify (k + 1) cs' sigs'
+      -- (dropping one whose result stayed unknown leaves its callers to
+      -- check again)
+      settle cs sigs =
+        let (cs', sigs') = verify 0 cs sigs
+            kept = [c | c@(n, _, _) <- cs', Map.member n sigs']
+        in if length kept == length cs then sigs' else settle kept sigs'
+      finalSigs = settle cands2 concrete
+  named <- mapM (\(n, sg@(pts, rt)) -> do
+    wid <- freshId st
+    let wname = "_w_" ++ sanitizeName n ++ "_" ++ show wid
+    addTopDef st $ "static " ++ wCType rt ++ " " ++ wname ++ "(" ++
+      intercalate ", " (map wCType pts) ++ ");\n"
+    pure (n, (wname, sg))) (Map.toList finalSigs)
+  pure (Map.fromList named)
 
 -- | Emit the worker of a flat function; returns the code its boxed
 -- function starts with, to call it.
-emitIntWorker :: NCGState -> String -> Text -> [Text] -> [String] -> Expr -> IO String
-emitIntWorker st flatFnName self params paramCVars body = do
-  let wname = flatFnName ++ "_w"
-      offVar = flatFnName ++ "_w_off"
+emitWorker :: NCGState -> String -> Text -> [Text] -> [String] -> Map.Map Text (String, WSig) -> Expr -> IO String
+emitWorker st wname self params paramCVars workers body = do
+  let (pts, rty) = snd (workers Map.! self)
+      offVar = wname ++ "_off"
       wparams = ["_w" ++ show i | i <- [0 .. length params - 1]]
-      locals0 = Map.fromList (zip params wparams)
-      nparams = length params
+      locals0 = Map.fromList (zip params (zip wparams pts))
       failC = "goto _w_fail"
-      callW args = wname ++ "(" ++ intercalate ", " args ++ ")"
-      -- an int64_t expression
-      ex _ (IntLit n) = pure (cIntLit n)
+      sigOf f = snd <$> Map.lookup f workers
+      tyEnv ls = Map.map snd ls
+      callW f args = fst (workers Map.! f) ++ "(" ++ intercalate ", " args ++ ")"
+      dbl (c, WFloat) = c
+      dbl (c, _) = "((double)(" ++ c ++ "))"
+      -- an expression and its type
+      ex _ (IntLit n) = pure (cIntLit n, WInt)
+      ex _ (FloatLit d) = pure ("((double)" ++ cDoubleLit d ++ ")", WFloat)
       ex ls (Name n) = pure (Map.findWithDefault (error "worker: unbound name") n ls)
       ex ls (BinOp op l r) = do
-        lc <- ex ls l
-        rc <- ex ls r
-        if op `elem` ["==","/=","<",">","<=",">="]
-          then pure ("(int64_t)(" ++ lc ++ " " ++ intCOp op ++ " " ++ rc ++ ")")
+        lv@(lc, lt) <- ex ls l
+        rv@(rc, rt) <- ex ls r
+        let bothInt = lt /= WFloat && rt /= WFloat
+        if op `elem` ["==", "/="]
+          then pure (if bothInt
+                       then ("(int64_t)(" ++ lc ++ " " ++ intCOp op ++ " " ++ rc ++ ")", WInt)
+                       -- (mixed numbers compare by value)
+                       else ("(int64_t)(" ++ dbl lv ++ " " ++ intCOp op ++ " " ++ dbl rv ++ ")", WInt))
+          else if op `elem` ["<", ">", "<=", ">="]
+          then pure (if bothInt then ("(int64_t)(" ++ lc ++ " " ++ intCOp op ++ " " ++ rc ++ ")", WInt)
+                     else ("(int64_t)(" ++ dbl lv ++ " " ++ intCOp op ++ " " ++ dbl rv ++ ")", WInt))
+          else if not bothInt
+          then pure ("(" ++ dbl lv ++ " " ++ intCOp op ++ " " ++ dbl rv ++ ")", WFloat)
           else case lookup op [("+","add"),("-","sub"),("*","mul")] of
             Just bop -> pure ("({ int64_t _r; if (__builtin_" ++ bop ++ "_overflow(" ++ lc ++ ", " ++ rc ++
-                              ", &_r)) " ++ failC ++ "; _r; })")
+                              ", &_r)) " ++ failC ++ "; _r; })", WInt)
             Nothing -> do
               cid <- freshId st
               let dv = "_dv" ++ show cid
               pure ("({ int64_t " ++ dv ++ " = " ++ rc ++ "; if (" ++ dv ++ " == 0 || " ++ dv ++
-                    " == -1) " ++ failC ++ "; (" ++ lc ++ ") " ++ intCOp op ++ " " ++ dv ++ "; })")
-      ex ls (Case scrut alts)
-        | Just (c, t, e) <- matchTruthiness scrut alts = do
-            cc <- ex ls c; tc <- ex ls t; ec <- ex ls e
-            pure ("(" ++ cc ++ " ? " ++ tc ++ " : " ++ ec ++ ")")
+                    " == -1) " ++ failC ++ "; (" ++ lc ++ ") " ++ intCOp op ++ " " ++ dv ++ "; })", WInt)
+      ex ls e@(Case scrut alts)
+        | Just (c, t, f) <- matchTruthiness scrut alts = do
+            (cc, _) <- ex ls c
+            (tc, _) <- ex ls t
+            (fc, _) <- ex ls f
+            pure ("(" ++ cc ++ " ? " ++ tc ++ " : " ++ fc ++ ")", resultType ls e)
         | otherwise = do
             cid <- freshId st
             let sv = "_ws" ++ show cid
-            sc <- ex ls scrut
+                ty = resultType ls e
+            (sc, _) <- ex ls scrut
             arms <- mapM (\(Alt pat _ b) -> do
-                      bc <- ex ls b
+                      (bc, _) <- ex ls b
                       pure (case pat of
                               PLit (IntLit n) -> "(" ++ sv ++ " == " ++ cIntLit n ++ ") ? " ++ bc ++ " : "
                               _ -> "1 ? " ++ bc ++ " : ")) alts
             pure ("({ int64_t " ++ sv ++ " = " ++ sc ++ "; " ++ concat arms ++
-                  "({ " ++ failC ++ "; (int64_t)0; }); })")
+                  "({ " ++ failC ++ "; (" ++ wCType ty ++ ")0; }); })", ty)
+      ex ls e
+        | Just (ln, ps, inits, lb) <- matchNativeTailLoop e = do
+            cid <- freshId st
+            let vars = ["_wv" ++ show cid ++ "_" ++ show i | i <- [0 .. length ps - 1]]
+                top = "_wloop" ++ show cid
+                done = "_wdone" ++ show cid
+                res = "_wres" ++ show cid
+                ty = resultType ls e
+            ivs <- mapM (ex ls) inits
+            let ls' = foldr (uncurry Map.insert) (Map.delete ln ls) (zip ps (zip vars (map snd ivs)))
+            bodyS <- tl (ln, vars, top, \c -> "{ " ++ res ++ " = " ++ c ++ "; goto " ++ done ++ "; }") ls' lb
+            pure ("({ " ++ concat [wCType t ++ " " ++ v ++ " = " ++ c ++ "; " | (v, (c, t)) <- zip vars ivs] ++
+                  wCType ty ++ " " ++ res ++ "; " ++ top ++ ": " ++ bodyS ++ " " ++ done ++ ": ; " ++ res ++ "; })", ty)
       ex ls (With b bs) = do
         (decls, ls') <- bindings ls (filter (not . skipBinding) bs)
-        bc <- ex ls' b
-        pure ("({ " ++ decls ++ bc ++ "; })")
+        (bc, bt) <- ex ls' b
+        pure ("({ " ++ decls ++ bc ++ "; })", bt)
       ex ls e
-        | Just args <- matchCallChain self e = do
-            acs <- mapM (ex ls) args
-            pure ("({ int64_t _c = " ++ callW acs ++ "; if (__builtin_expect(mi_int_fail, 0)) " ++
-                  failC ++ "; _c; })")
+        | (Name f, args@(_ : _)) <- appSpine e, not (Map.member f ls), Just (_, rt) <- sigOf f = do
+            acs <- mapM (fmap fst . ex ls) args
+            pure ("({ " ++ wCType rt ++ " _c = " ++ callW f acs ++ "; if (__builtin_expect(mi_int_fail, 0)) " ++
+                  failC ++ "; _c; })", rt)
       ex _ _ = error "worker: unsupported expression"
+      resultType ls e = case workerType sigOf (tyEnv ls) e of
+        Just WBot -> WInt
+        Just t -> t
+        Nothing -> error "worker: untyped expression"
       bindings ls [] = pure ("", ls)
       bindings ls (b:rest) = do
         cid <- freshId st
         let v = "_wl" ++ show cid
-        c <- ex ls (bindBody b)
-        (more, ls') <- bindings (Map.insert (bindName b) v ls) rest
-        pure ("int64_t " ++ v ++ " = " ++ c ++ "; " ++ more, ls')
-      -- statements for an expression in tail position
-      tl ls e
-        | Just args <- matchCallChain self e, length args == nparams = do
-            acs <- mapM (ex ls) args
+        (c, t) <- ex ls (bindBody b)
+        (more, ls') <- bindings (Map.insert (bindName b) (v, t) ls) rest
+        pure (wCType t ++ " " ++ v ++ " = " ++ c ++ "; " ++ more, ls')
+      -- statements for an expression in tail position: in the loop (name,
+      -- variables, label) whose own calls jump back to the label, ending with
+      -- `finish` of the result
+      tl (ln, vars, top, _) ls e
+        | Just args <- matchCallChain ln e, length args == length vars, not (Map.member ln ls) = do
+            avs <- mapM (ex ls) args
             cid <- freshId st
-            let tmps = ["_wt" ++ show cid ++ "_" ++ show i | i <- [0 .. nparams - 1]]
-            pure ("{ " ++ concat ["int64_t " ++ t ++ " = " ++ a ++ "; " | (t, a) <- zip tmps acs] ++
-                  concat [w ++ " = " ++ t ++ "; " | (w, t) <- zip wparams tmps] ++ "goto _w_top; }")
-      tl ls (Case scrut alts)
+            let tmps = ["_wt" ++ show cid ++ "_" ++ show i | i <- [0 .. length vars - 1]]
+            pure ("{ " ++ concat [wCType t ++ " " ++ tv ++ " = " ++ a ++ "; " | (tv, (a, t)) <- zip tmps avs] ++
+                  concat [w ++ " = " ++ tv ++ "; " | (w, tv) <- zip vars tmps] ++ "goto " ++ top ++ "; }")
+      tl ctx ls (Case scrut alts)
         | Just (c, t, e) <- matchTruthiness scrut alts = do
-            cc <- ex ls c; ts <- tl ls t; es <- tl ls e
+            (cc, _) <- ex ls c
+            ts <- tl ctx ls t
+            es <- tl ctx ls e
             pure ("if (" ++ cc ++ ") " ++ ts ++ " else " ++ es)
         | otherwise = do
             cid <- freshId st
             let sv = "_ws" ++ show cid
-            sc <- ex ls scrut
+            (sc, _) <- ex ls scrut
             -- (alternatives after a wildcard are never reached)
             let (lits, rest) = break (\(Alt pat _ _) -> pat == PWild) alts
             arms <- mapM (\(Alt pat _ b) -> do
-                      bs <- tl ls b
+                      bs <- tl ctx ls b
                       pure (case pat of
                               PLit (IntLit n) -> "if (" ++ sv ++ " == " ++ cIntLit n ++ ") " ++ bs ++ " else "
                               _ -> "")) lits
             final <- case rest of
-              (Alt _ _ wb : _) -> tl ls wb
+              (Alt _ _ wb : _) -> tl ctx ls wb
               [] -> pure (failC ++ ";")
             pure ("{ int64_t " ++ sv ++ " = " ++ sc ++ "; " ++ concat arms ++ final ++ " }")
-      tl ls (With b bs) = do
-        (decls, ls') <- bindings ls (filter (not . skipBinding) bs)
-        bs' <- tl ls' b
-        pure ("{ " ++ decls ++ bs' ++ " }")
-      tl ls e = do
-        c <- ex ls e
-        pure ("return " ++ c ++ ";")
-  bodyS <- tl locals0 body
+      tl ctx ls e@(With b bs)
+        | Nothing <- matchNativeTailLoop e = do
+            (decls, ls') <- bindings ls (filter (not . skipBinding) bs)
+            bs' <- tl ctx ls' b
+            pure ("{ " ++ decls ++ bs' ++ " }")
+      tl (_, _, _, finish) ls e = finish . fst <$> ex ls e
+  bodyS <- tl (self, wparams, "_w_top", \c -> "return " ++ c ++ ";") locals0 body
   addTopDef st $ unlines
     [ "static int " ++ offVar ++ " = 0;"
-    , "static int64_t " ++ wname ++ "(" ++ intercalate ", " ["int64_t " ++ w | w <- wparams] ++ ") {"
+    , "static " ++ wCType rty ++ " " ++ wname ++ "(" ++
+      intercalate ", " [wCType t ++ " " ++ w | (w, t) <- zip wparams pts] ++ ") {"
     , "  _w_top: __attribute__((unused));"
     , "  " ++ bodyS
     , "  _w_fail: __attribute__((unused));"
@@ -1273,10 +1473,12 @@ emitIntWorker st flatFnName self params paramCVars body = do
     , "}"
     , ""
     ]
-  let guardC = intercalate " && " [cv ++ ".type == MI_INT" | cv <- paramCVars]
+  let guardC = intercalate " && " [cv ++ ".type == " ++ (if t == WFloat then "MI_FLOAT" else "MI_INT")
+                                  | (cv, t) <- zip paramCVars pts]
+      argC = [cv ++ (if t == WFloat then ".as.f" else ".as.i") | (cv, t) <- zip paramCVars pts]
   pure $ "  if (!__atomic_load_n(&" ++ offVar ++ ", __ATOMIC_RELAXED) && " ++ guardC ++ ") {\n" ++
-         "    int64_t _wr = " ++ callW [cv ++ ".as.i" | cv <- paramCVars] ++ ";\n" ++
-         "    if (!mi_int_fail) return mi_int(_wr);\n" ++
+         "    " ++ wCType rty ++ " _wr = " ++ wname ++ "(" ++ intercalate ", " argC ++ ");\n" ++
+         "    if (!mi_int_fail) return " ++ (if rty == WFloat then "mi_float" else "mi_int") ++ "(_wr);\n" ++
          "    mi_int_fail = 0; __atomic_store_n(&" ++ offVar ++ ", 1, __ATOMIC_RELAXED);\n" ++
          "  }\n"
 
@@ -1826,7 +2028,7 @@ emitBindings st0 bindings = do
         otherBindings = Set.delete (bindName b) bindingNames
         hasMutualRefs = not (Set.null (Set.intersection bodyFvs otherBindings))
     if length allParams >= 1 && bindDomain b /= Lazy && not hasMutualRefs
-      then do caps <- emitFlatFn st (bindName b) allParams innerBody
+      then do caps <- emitFlatFn st False (bindName b) allParams innerBody
               pure [(bindName b, caps)]
       else pure []
     ) bindings
@@ -2068,7 +2270,12 @@ nativeNamespaceToC st hidden allBindings = do
             [(name, cVarName name) | name <- allNames] ++
             [(T.pack n, cVarName (T.pack n)) | (n, _) <- liveBuiltinEntries] ++
             (if not hasMainWithArg then [("world", cVarName "world")] else [])
-      st' = withGlobals (withScope st globalScope) allGlobalNames
+      stG = withGlobals (withScope st globalScope) allGlobalNames
+  workers <- planWorkers stG Map.empty
+    [ (bindName b, ps, inner) | b <- liveBs, bindDomain b /= Lazy
+    , let (ps, inner) = unwrapLams (foldr Lam (bindBody b) (bindParams b)) ]
+    [ foldr Lam (bindBody b) (bindParams b) | b <- liveBs ]
+  let st' = stG { ncgWorkers = workers }
 
   -- Emit static global declarations for all namespace bindings
   addTopDef st $ unlines $
@@ -2119,7 +2326,7 @@ nativeNamespaceToC st hidden allBindings = do
                    else foldr Lam (bindBody b) (bindParams b)
         (allParams, _innerBody) = unwrapLams bodyExpr
     if length allParams >= 1 && bindDomain b /= Lazy
-      then do caps <- emitFlatFn st' (bindName b) allParams _innerBody
+      then do caps <- emitFlatFn st' True (bindName b) allParams _innerBody
               pure [(bindName b, caps)]
       else pure []
     ) liveBs

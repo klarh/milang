@@ -1,4 +1,4 @@
--- Integer functions run unboxed when their arguments are plain integers;
+-- Numeric functions run unboxed when their arguments are plain integers;
 -- anything that does not fit (bignums, floats, errors) gives the same
 -- result as the boxed code
 fib n = if (n < 2) n (fib (n - 1) + fib (n - 2))
@@ -16,7 +16,25 @@ tri n =
   t = h * (h + 1)
   if (n < 1) 0 (t + tri (n - 1))
 add a b = a + b
+-- integer functions calling each other
+divides d n = n % d == 0
+noDivisor n d = if (d * d > n) 1 (if (divides d n) 0 (noDivisor n (d + 1)))
+isPrime n = if (n < 2) 0 (noDivisor n 2)
+countPrimes a b = if (a >= b) 0 (isPrime a + countPrimes (a + 1) b)
+isEven n = if (n == 0) 1 (isOdd (n - 1))
+isOdd n = if (n == 0) 0 (isEven (n - 1))
+sq x = x * x
+sumSq n = if (n == 0) 0 (sq n + sumSq (n - 1))
+-- floats, and integers mixed with them
+iter zr zi i maxi cx cy = if (i >= maxi) maxi (if (zr * zr + zi * zi > 4.0) i (iter (zr * zr - zi * zi + cx) (2.0 * zr * zi + cy) (i + 1) maxi cx cy))
+half x = x / 2
+fdiv a b = a / b
+same a b = a == b
+less a b = a < b
+fsum n acc = if (n == 0) acc (fsum (n - 1) (acc + 0.5))
+mixed n = if (n > 0) 1.5 n
 
+toFloat n = n * 1.0
 main world =
   k = len world.argv - 1
   out = world.io.println
@@ -33,3 +51,11 @@ main world =
   out (tri (100 + k))
   out [add (1 + k) 2, add (1.5 * (k + 1)) 2, add (9223372036854775807 + k) 1]
   out (only (1 + k))
+  out [countPrimes 0 (1000 + k), isEven (10 + k), isOdd (7 + k)]
+  out (sumSq (10 + k))
+  out [iter 0.0 0.0 0 (100 + k) (0.0 - 0.5) 0.5, iter 0.0 0.0 0 (100 + k) 0.3 0.6]
+  out [half (7.0 + toFloat k), half (7 + k), fdiv (1.0 + toFloat k) 0.0, fdiv (0.0 - 1.0) (0.0 + toFloat k)]
+  out [same (1 + k) 1.0, same (1.0 + toFloat k) 1.0, same (2 + k) 2, less (1 + k) 1.5, less (2.5 + toFloat k) 2]
+  out [fsum (10 + k) 0.0, fsum (3 + k) 1]
+  out [mixed (1 + k), mixed (0 - 1 + k)]
+  out (sq (4000000000 + k))
