@@ -195,6 +195,9 @@ The number of threads is the number of processors, or the
 evaluates everything on the main thread). The interpreter evaluates the two
 halves one after the other, with the same result.
 
+For work that uses effects, such as waiting on several programs or files
+at once, see tasks (`world.task`) in [IO & the World](./io.md#tasks).
+
 ## Memory Management
 
 | Function | Signature | Description |

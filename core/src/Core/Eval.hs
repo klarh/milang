@@ -20,6 +20,8 @@ module Core.Eval
 
 import Control.Exception
 import Control.Monad (forM_, when, unless)
+import Control.Concurrent (forkIO, myThreadId, throwTo, threadDelay, ThreadId)
+import Control.Concurrent.MVar
 import GHC.Conc (setAllocationCounter, getAllocationCounter, enableAllocationLimit, disableAllocationLimit)
 import Data.Int (Int64)
 import qualified Data.ByteString as BS
@@ -433,8 +435,8 @@ primValue p = go (primArity p) []
 
 ioFn :: Text -> (Value -> IO Value) -> Value
 ioFn name f = VBuiltin name $ \v -> do
-  depth <- readIORef parDepth
-  when (depth > 0) $
+  inside <- insidePar
+  when inside $
     failV (name <> ": effects are not allowed inside par (both halves must be pure)")
   f v
 
@@ -451,24 +453,80 @@ expectStr fn v0 = do
 pathOf :: BS.ByteString -> FilePath
 pathOf = T.unpack . TE.decodeUtf8With TEE.lenientDecode
 
+-- | A line in one write (lines from tasks running at once do not mix)
+writeLine :: Handle -> Value -> IO ()
+writeLine h v = do
+  when (h == stderr) (hFlush stdout)
+  s <- formatBytes v
+  BS.hPut h (s <> "\n")
+
 writeOut :: Handle -> Value -> IO ()
 writeOut h v = do
   when (h == stderr) (hFlush stdout)
   s <- formatBytes v
   BS.hPut h s
 
+-- | Tasks (world.task): each one's spawner and its result, by number
+data TaskEntry = TaskEntry !ThreadId !(MVar (Either SomeException Value))
+taskTable :: IORef (Int, Map.Map Int TaskEntry)
+taskTable = unsafePerformIO (newIORef (0, Map.empty))
+{-# NOINLINE taskTable #-}
+
+-- | spawn f: f world runs as a task of its own; the result is a Task
+-- handle. An error in a task stops the program (it is raised in the task
+-- that spawned it), as it does in compiled code.
+spawnV :: Value -> Value -> IO Value
+spawnV world f = do
+  spawner <- myThreadId
+  mv <- newEmptyMVar
+  n <- atomicModifyIORef' taskTable (\(k, m) -> ((k + 1, m), k + 1))
+  atomicModifyIORef' taskTable (\(k, m) -> ((k, Map.insert n (TaskEntry spawner mv) m), ()))
+  _ <- forkIO $ do
+    r <- try (applyValue f world >>= forceV)
+    putMVar mv r
+    case r of
+      Left e -> throwTo spawner e
+      Right _ -> pure ()
+  pure (VRec "Task" [("id", VInt (fromIntegral n))])
+
+-- | await t: the task's result, once it is done
+awaitV :: Value -> IO Value
+awaitV h0 = do
+  h <- forceV h0
+  n <- case h of
+    VRec "Task" [("id", i)] -> forceV i >>= \v -> case v of
+      VInt k -> pure (fromIntegral k :: Int)
+      _ -> failV "type error: task.await expects a Task"
+    _ -> failV ("type error: task.await expects a Task, got " <> typeName h)
+  me <- myThreadId
+  -- (a task is awaited once: its entry goes)
+  found <- atomicModifyIORef' taskTable $ \(k, m) -> case Map.lookup n m of
+    Just e@(TaskEntry spawner _) | spawner == me -> ((k, Map.delete n m), Right e)
+    Just _ -> ((k, m), Left True)
+    Nothing -> ((k, m), Left False)
+  case found of
+    Left False -> failV "task.await: no such task (or it was already awaited)"
+    Left True -> failV "task.await: a task can only be awaited by the task that spawned it"
+    Right (TaskEntry _ mv) -> readMVar mv >>= either throwIO pure
+
 buildWorld :: [String] -> Value
-buildWorld argv = VRec "_world_"
-  [ ("argv", listToValue [VStr (TE.encodeUtf8 (T.pack a)) | a <- argv])
+buildWorld argv = world
+ where
+ world = VRec "_world_"
+  [ ("task", VRec "_task_"
+      [ ("spawn", ioFn "task.spawn" (spawnV world))
+      , ("await", ioFn "task.await" awaitV)
+      ])
+  , ("argv", listToValue [VStr (TE.encodeUtf8 (T.pack a)) | a <- argv])
   , ("getEnv", ioFn "getEnv" $ \n -> do
         name <- expectStr "getEnv" n
         r <- lookupEnv (pathOf name)
         pure (maybe mkNothing (mkJust . VStr . TE.encodeUtf8 . T.pack) r))
   , ("io", VRec "_io_"
-      [ ("println", ioFn "println" $ \v -> writeOut stdout v >> BS.hPut stdout "\n" >> pure (VInt 0))
+      [ ("println", ioFn "println" $ \v -> writeLine stdout v >> pure (VInt 0))
       , ("print", ioFn "print" $ \v -> writeOut stdout v >> pure (VInt 0))
       , ("readLine", ioFn "readLine" readLineV)
-      , ("eprintln", ioFn "eprintln" $ \v -> writeOut stderr v >> BS.hPut stderr "\n" >> pure (VInt 0))
+      , ("eprintln", ioFn "eprintln" $ \v -> writeLine stderr v >> pure (VInt 0))
       , ("eprint", ioFn "eprint" $ \v -> writeOut stderr v >> pure (VInt 0))
       , ("readAll", ioFn "readAll" $ \_ -> hFlush stdout >> VStr <$> BS.hGetContents stdin)
       ])
@@ -524,7 +582,8 @@ buildWorld argv = VRec "_world_"
       , ("sleep", ioFn "time.sleep" $ \v -> do
             secs <- expectSeconds "time.sleep" v
             hFlush stdout
-            sysSleep secs
+            -- (a delay rather than the C call: other tasks keep running)
+            when (secs > 0) $ threadDelay (round (secs * 1e6))
             pure (VInt 0))
       ])
   , ("random", VRec "_random_"

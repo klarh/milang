@@ -93,13 +93,52 @@ static void *mi_alloc(size_t size) {
   return p;
 }
 // Arena memory the caller fills in completely
+// Freed blocks of the usual size wait here to be used again, by any
+// thread: a fresh one from malloc is often freshly mapped memory (glibc
+// maps blocks this large itself, except on the main thread once it has
+// freed some), which is slow to fill
+#define MI_BLOCK_POOL_MAX 64
+#if defined(__GNUC__) || defined(__clang__)
+static MiArenaBlock *mi_block_pool = NULL;
+static int mi_block_pool_n = 0, mi_block_pool_lock = 0;
+static void mi_block_pool_acquire(void) {
+  while (__atomic_exchange_n(&mi_block_pool_lock, 1, __ATOMIC_ACQUIRE)) {}
+}
+static void mi_block_pool_release(void) { __atomic_store_n(&mi_block_pool_lock, 0, __ATOMIC_RELEASE); }
+static MiArenaBlock *mi_block_get(void) {
+  MiArenaBlock *b = NULL;
+  if (__atomic_load_n(&mi_block_pool_n, __ATOMIC_RELAXED)) {
+    mi_block_pool_acquire();
+    b = mi_block_pool;
+    if (b) { mi_block_pool = b->next; __atomic_sub_fetch(&mi_block_pool_n, 1, __ATOMIC_RELAXED); }
+    mi_block_pool_release();
+  }
+  return b ? b : (MiArenaBlock*)mi_safe_malloc(sizeof(MiArenaBlock) + MI_ARENA_BLOCK_SIZE);
+}
+static void mi_block_free(MiArenaBlock *b) {
+  if (b->cap == MI_ARENA_BLOCK_SIZE && __atomic_load_n(&mi_block_pool_n, __ATOMIC_RELAXED) < MI_BLOCK_POOL_MAX) {
+    mi_block_pool_acquire();
+    if (__atomic_load_n(&mi_block_pool_n, __ATOMIC_RELAXED) < MI_BLOCK_POOL_MAX) {
+      b->next = mi_block_pool; mi_block_pool = b; b = NULL;
+      __atomic_add_fetch(&mi_block_pool_n, 1, __ATOMIC_RELAXED);
+    }
+    mi_block_pool_release();
+  }
+  free(b);
+}
+#else
+static MiArenaBlock *mi_block_get(void) { return (MiArenaBlock*)mi_safe_malloc(sizeof(MiArenaBlock) + MI_ARENA_BLOCK_SIZE); }
+static void mi_block_free(MiArenaBlock *b) { free(b); }
+#endif
+
 static void *mi_alloc_raw(size_t size) {
   size = (size + 7) & ~7;
   MiArenaBlock *b = mi_arena.head;
   if (!b || b->used + size > b->cap) {
     size_t cap = MI_ARENA_BLOCK_SIZE;
     if (size > cap) cap = size;
-    b = (MiArenaBlock*)mi_safe_malloc(sizeof(MiArenaBlock) + cap);
+    b = cap == MI_ARENA_BLOCK_SIZE ? mi_block_get()
+        : (MiArenaBlock*)mi_safe_malloc(sizeof(MiArenaBlock) + cap);
     b->data = (char*)(b + 1); b->used = 0; b->cap = cap;
     b->next = mi_arena.head; mi_arena.head = b;
   }
@@ -124,7 +163,7 @@ static MiArenaMark mi_arena_mark(void) {
 static void mi_arena_reset(MiArenaMark m) {
   // Free blocks allocated after the mark
   while (mi_arena.head && mi_arena.head != m.block) {
-    MiArenaBlock *b = mi_arena.head; mi_arena.head = b->next; free(b);
+    MiArenaBlock *b = mi_arena.head; mi_arena.head = b->next; mi_block_free(b);
   }
   if (m.block) m.block->used = m.used;
 }
@@ -1034,10 +1073,10 @@ static void mi_gc_collect_arena(void) {
   }
   // Free old arena blocks
   mi_gc_old_count = 0;
-  while (old) { MiArenaBlock *n = old->next; free(old); old = n; }
+  while (old) { MiArenaBlock *n = old->next; mi_block_free(old); old = n; }
   // Dynamic threshold: next GC at max(base, 2x live data)
   mi_arena_gc_next = mi_arena_total * 2;
-  { size_t base = mi_frozen ? MI_PAR_GC_THRESHOLD : MI_ARENA_GC_THRESHOLD;
+  { size_t base = mi_par_depth ? MI_PAR_GC_THRESHOLD : MI_ARENA_GC_THRESHOLD;
     if (mi_arena_gc_next < base) mi_arena_gc_next = base; }
   if (mi_gc_stress) mi_arena_gc_next = mi_arena_total + mi_gc_stress;
   mi_arena_gc_running = 0;
@@ -1104,7 +1143,22 @@ static int mi_is_cons_list(MiVal v) {
     v = mi_force(v.as.rec.fields[1], NULL);
   }
 }
-static void mi_println_val(MiVal v) { mi_print_val(v); printf("\n"); }
+// (a line is one write: lines printed by tasks running at once don't mix)
+static void mi_fput_line(FILE *f, MiVal v) {
+  v = mi_force(v, NULL);
+  int len = 0, cap = 256; char *buf;
+  if (v.type == MI_STRING) {
+    len = v.as.str.len; buf = mi_safe_malloc((size_t)len + 1);
+    memcpy(buf, v.as.str.data, (size_t)len);
+  } else {
+    buf = mi_safe_malloc(cap); buf[0] = 0;
+    mi_format_val_buf(v, &buf, &len, &cap);
+    if (len + 1 >= cap) buf = mi_safe_realloc(buf, (size_t)len + 2);
+  }
+  buf[len++] = '\n';
+  fwrite(buf, 1, len, f); free(buf);
+}
+static void mi_println_val(MiVal v) { mi_fput_line(stdout, v); }
 
 // ── Application ──
 // Tail calls through function values (whose target is only known at run
@@ -1406,7 +1460,7 @@ static MiVal mi_builtin_print(MiVal v, void *e) { (void)e; MI_NO_PAR("print"); m
 static MiVal mi_builtin_println(MiVal v, void *e) { (void)e; MI_NO_PAR("println"); mi_println_val(v); return mi_int(0); }
 // stderr: flush stdout first so interleaved output keeps its order
 static MiVal mi_builtin_eprint(MiVal v, void *e) { (void)e; MI_NO_PAR("eprint"); fflush(stdout); mi_fput_val(stderr, v); return mi_int(0); }
-static MiVal mi_builtin_eprintln(MiVal v, void *e) { (void)e; MI_NO_PAR("eprintln"); fflush(stdout); mi_fput_val(stderr, v); fputc('\n', stderr); return mi_int(0); }
+static MiVal mi_builtin_eprintln(MiVal v, void *e) { (void)e; MI_NO_PAR("eprintln"); fflush(stdout); mi_fput_line(stderr, v); return mi_int(0); }
 
 // if: 3-arg curried
 struct mi_if_env2 { MiVal cond; MiVal then_val; };
@@ -1516,16 +1570,30 @@ typedef struct {
   MiParTask *task; int busy;
 } MiWorker;
 static MiWorker *mi_workers = NULL;
-static int mi_nworkers = 0;
-static pthread_once_t mi_workers_once = PTHREAD_ONCE_INIT;
-
-static void *mi_worker_main(void *arg) {
-  MiWorker *w = (MiWorker*)arg;
+// threads get a stack as large as the main thread's
+static size_t mi_thread_stack_size(void) {
+  size_t stack = 8u << 20;
+  struct rlimit rl;
+  if (getrlimit(RLIMIT_STACK, &rl) == 0) {
+    if (rl.rlim_cur == RLIM_INFINITY) stack = 1u << 30;
+    else if (rl.rlim_cur > stack) stack = rl.rlim_cur;
+  }
+  if (stack > (1u << 30)) stack = 1u << 30;
+  return stack;
+}
+static void mi_thread_signal_stack(void) {
 #if (defined(__unix__) || defined(__APPLE__)) && !defined(MI_NO_CRASH_HANDLER)
   // (the crash handler runs on this thread's own signal stack)
   stack_t ss; ss.ss_sp = mi_safe_malloc(65536); ss.ss_size = 65536; ss.ss_flags = 0;
   sigaltstack(&ss, NULL);
 #endif
+}
+static int mi_nworkers = 0;
+static pthread_once_t mi_workers_once = PTHREAD_ONCE_INIT;
+
+static void *mi_worker_main(void *arg) {
+  MiWorker *w = (MiWorker*)arg;
+  mi_thread_signal_stack();
   mi_heap_is_main = 0;
   for (;;) {
     pthread_mutex_lock(&w->mu);
@@ -1552,16 +1620,8 @@ static void mi_workers_start(void) {
   if (n < 1) n = 1;
   mi_nworkers = (int)n - 1;   // the calling thread works too
   if (mi_nworkers <= 0) { mi_nworkers = 0; return; }
-  // workers get a stack as large as the main thread's
-  size_t stack = 8u << 20;
-  struct rlimit rl;
-  if (getrlimit(RLIMIT_STACK, &rl) == 0) {
-    if (rl.rlim_cur == RLIM_INFINITY) stack = 1u << 30;
-    else if (rl.rlim_cur > stack) stack = rl.rlim_cur;
-  }
-  if (stack > (1u << 30)) stack = 1u << 30;
   pthread_attr_t attr; pthread_attr_init(&attr);
-  pthread_attr_setstacksize(&attr, stack);
+  pthread_attr_setstacksize(&attr, mi_thread_stack_size());
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
   mi_workers = mi_safe_calloc((size_t)mi_nworkers, sizeof(MiWorker));
   for (int i = 0; i < mi_nworkers; i++) {
@@ -1619,6 +1679,221 @@ static MiVal mi_builtin_par(MiVal a, void *env) {
   (void)env; MiVal *stored = mi_nenv_alloc(sizeof(MiVal)); *stored = a;
   return mi_native_env_n(mi_builtin_par2, stored, 1);
 }
+
+// ── Tasks: world.task.spawn and await ──
+// spawn f runs f world on a thread of its own, with the world's effects
+// allowed. The heap that spawns is sealed first: its memory becomes a
+// frozen segment that both it and the task read but neither collects
+// (data is never changed once built), and the spawner goes on in a fresh
+// heap. await waits for the task and adopts its heap; a segment becomes the
+// spawner's own memory again once every task spawned from it has been
+// awaited. A task is awaited once, by the task (or main) that spawned it.
+typedef struct MiSeg {
+  MiFrozen fz;              // (first: the thread's frozen chain links these)
+  MiHeapPkg pkg;
+  int live;                 // tasks spawned from it, not yet awaited
+  int heap_id;              // the id the heap had when it was sealed
+  struct MiSeg *down;       // this thread's next older segment
+} MiSeg;
+static MI_TLS MiSeg *mi_own_segs = NULL;
+static MI_TLS int64_t mi_task_self = 0;   // 0: main
+static MI_TLS MiVal mi_task_world;        // a task's world (main's is a global)
+typedef struct {
+  MiVal fn, world, result; MiHeapPkg pkg; MiFrozen *frozen; MiSeg *seg;
+  int64_t id, spawner; int done;
+#if !defined(_WIN32) && !defined(MI_NO_THREADS)
+  pthread_mutex_t mu; pthread_cond_t cv;
+#endif
+} MiTask;
+static MiTask **mi_tasks = NULL;
+static int64_t mi_tasks_cap = 0, mi_tasks_next = 1;
+#if !defined(_WIN32) && !defined(MI_NO_THREADS)
+static pthread_mutex_t mi_tasks_mu = PTHREAD_MUTEX_INITIALIZER;
+#define MI_TASKS_LOCK() pthread_mutex_lock(&mi_tasks_mu)
+#define MI_TASKS_UNLOCK() pthread_mutex_unlock(&mi_tasks_mu)
+#else
+#define MI_TASKS_LOCK() ((void)0)
+#define MI_TASKS_UNLOCK() ((void)0)
+#endif
+
+// Seal this heap: its memory becomes a frozen segment, and allocation goes
+// on in a fresh heap (with a new id, so collections leave the segment's
+// closure environments alone)
+static MiSeg *mi_heap_seal(void) {
+  MiSeg *g = mi_safe_calloc(1, sizeof(MiSeg));
+  g->pkg.arena = mi_arena.head; g->pkg.arena_total = mi_arena_total;
+  g->pkg.nenv_list = mi_nenv_list;
+  g->pkg.managed = mi_gc_managed_list; g->pkg.pending_final = mi_gc_pending_final;
+  g->heap_id = mi_heap_id;
+  g->fz.blocks = mi_arena.head; g->fz.up = mi_frozen;
+  g->down = mi_own_segs;
+  mi_own_segs = g; mi_frozen = &g->fz;
+  mi_arena.head = NULL; mi_arena_total = 0;
+  mi_nenv_list = NULL; mi_gc_managed_list = NULL; mi_gc_pending_final = NULL;
+  mi_heap_id = __atomic_add_fetch(&mi_heap_next_id, 1, __ATOMIC_RELAXED);
+  return g;
+}
+// Segments no task reads any more become this heap's own memory again: the
+// heap takes the segment's id back, and what it allocated since the seal
+// (usually little) joins the segment's memory (which is not walked)
+static void mi_heap_unseal(void) {
+  while (mi_own_segs && mi_own_segs->live == 0 && mi_frozen == &mi_own_segs->fz) {
+    MiSeg *g = mi_own_segs;
+    mi_frozen = g->fz.up; mi_own_segs = g->down;
+    int id = g->heap_id;
+    if (mi_arena.head) {
+      MiArenaBlock *b = mi_arena.head;
+      while (b->next) b = b->next;
+      b->next = g->pkg.arena;
+    } else mi_arena.head = g->pkg.arena;
+    mi_arena_total += g->pkg.arena_total;
+    if (mi_nenv_list) {
+      MiNenvNode *n = mi_nenv_list;
+      for (;;) { ((int*)n->raw)[1] = id; if (!n->next) break; n = n->next; }
+      n->next = g->pkg.nenv_list;
+    } else mi_nenv_list = g->pkg.nenv_list;
+    MiGcManaged **lists[2] = { &mi_gc_managed_list, &mi_gc_pending_final };
+    MiGcManaged *theirs[2] = { g->pkg.managed, g->pkg.pending_final };
+    for (int k = 0; k < 2; k++) {
+      if (*lists[k]) {
+        MiGcManaged *m = *lists[k];
+        for (;;) { m->owner = id; if (!m->gc_next) break; m = m->gc_next; }
+        m->gc_next = theirs[k];
+      } else *lists[k] = theirs[k];
+    }
+    mi_heap_id = id;
+    free(g);
+  }
+}
+static void mi_task_body(MiTask *t) {
+  MiHeapSave sv; mi_heap_enter(&sv);
+  mi_par_depth--;                         // (effects are allowed in a task)
+  mi_arena_gc_next = mi_gc_stress ? mi_gc_stress : MI_ARENA_GC_THRESHOLD;
+  mi_frozen = t->frozen;
+  int64_t self = mi_task_self; mi_task_self = t->id;
+  MiVal oldworld = mi_task_world; mi_task_world = t->world;
+  MiSeg *segs = mi_own_segs; mi_own_segs = NULL;
+  MiVal r = mi_force(mi_apply(t->fn, t->world), NULL);
+  int rc = mi_gc_root_count; mi_gc_root_push(&r);
+  // (segments this task sealed become its memory again, except ones a
+  // task it never awaited may still read: that one and all older ones stay
+  // where they are, for good; a collection meeting their data copies it)
+  mi_heap_unseal();
+  mi_own_segs = NULL;
+  mi_gc_root_count = rc;
+  mi_own_segs = segs; mi_task_self = self; mi_task_world = oldworld;
+  mi_par_depth++;
+  mi_heap_leave(&sv, &t->pkg);
+  t->result = r;
+}
+#if !defined(_WIN32) && !defined(MI_NO_THREADS)
+// Task threads are kept when their task is done, for the next one (a new
+// thread is slow to start allocating: its malloc arena starts cold)
+typedef struct MiTaskThread {
+  pthread_mutex_t mu; pthread_cond_t cv; MiTask *task;
+  struct MiTaskThread *next_idle;
+} MiTaskThread;
+static MiTaskThread *mi_idle_task_threads = NULL;
+static pthread_mutex_t mi_idle_mu = PTHREAD_MUTEX_INITIALIZER;
+static void *mi_task_main(void *arg) {
+  MiTaskThread *th = (MiTaskThread*)arg;
+  mi_thread_signal_stack();
+  mi_heap_is_main = 0;
+  for (;;) {
+    pthread_mutex_lock(&th->mu);
+    while (!th->task) pthread_cond_wait(&th->cv, &th->mu);
+    MiTask *t = th->task; th->task = NULL;
+    pthread_mutex_unlock(&th->mu);
+    mi_task_body(t);
+    // (idle before the task is marked done: its awaiter may spawn again)
+    pthread_mutex_lock(&mi_idle_mu);
+    th->next_idle = mi_idle_task_threads; mi_idle_task_threads = th;
+    pthread_mutex_unlock(&mi_idle_mu);
+    pthread_mutex_lock(&t->mu); t->done = 1; pthread_cond_signal(&t->cv); pthread_mutex_unlock(&t->mu);
+  }
+  return NULL;
+}
+static int mi_task_start(MiTask *t) {
+  pthread_mutex_lock(&mi_idle_mu);
+  MiTaskThread *th = mi_idle_task_threads;
+  if (th) mi_idle_task_threads = th->next_idle;
+  pthread_mutex_unlock(&mi_idle_mu);
+  if (!th) {
+    th = mi_safe_calloc(1, sizeof(MiTaskThread));
+    pthread_mutex_init(&th->mu, NULL); pthread_cond_init(&th->cv, NULL);
+    pthread_attr_t attr; pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, mi_thread_stack_size());
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t pt;
+    int ok = pthread_create(&pt, &attr, mi_task_main, th) == 0;
+    pthread_attr_destroy(&attr);
+    if (!ok) { free(th); return 0; }
+  }
+  pthread_mutex_lock(&th->mu); th->task = t; pthread_cond_signal(&th->cv); pthread_mutex_unlock(&th->mu);
+  return 1;
+}
+#endif
+static MiVal mi_task_spawn(MiVal f, MiVal world) {
+  MI_NO_PAR("task.spawn");
+  MiTask *t = mi_safe_calloc(1, sizeof(MiTask));
+  t->fn = f; t->world = world; t->spawner = mi_task_self;
+  // (everything the task can reach was built before now: it is sealed)
+  t->seg = mi_heap_seal(); t->seg->live++;
+  t->frozen = mi_frozen;
+  MI_TASKS_LOCK();
+  t->id = mi_tasks_next++;
+  if (t->id >= mi_tasks_cap) {
+    int64_t nc = mi_tasks_cap ? mi_tasks_cap * 2 : 64;
+    while (nc <= t->id) nc *= 2;
+    mi_tasks = mi_safe_realloc(mi_tasks, (size_t)nc * sizeof(MiTask*));
+    memset(mi_tasks + mi_tasks_cap, 0, (size_t)(nc - mi_tasks_cap) * sizeof(MiTask*));
+    mi_tasks_cap = nc;
+  }
+  mi_tasks[t->id] = t;
+  MI_TASKS_UNLOCK();
+  int started = 0;
+#if !defined(_WIN32) && !defined(MI_NO_THREADS)
+  pthread_mutex_init(&t->mu, NULL); pthread_cond_init(&t->cv, NULL);
+  started = mi_task_start(t);
+#endif
+  if (!started) { mi_task_body(t); t->done = 1; }   // (no threads: run it now)
+  static const char *names[] = { "id" };
+  MiVal fields[1]; fields[0] = mi_int(t->id);
+  return mi_make_rec_s("Task", 1, names, fields);
+}
+static MiVal mi_task_await(MiVal h) {
+  MI_NO_PAR("task.await");
+  h = mi_force(h, NULL);
+  if (h.type != MI_RECORD || strcmp(h.as.rec.tag, "Task") != 0 || h.as.rec.nfields != 1)
+    mi_errorf(NULL, "type error: task.await expects a Task, got %s", mi_type_name(h));
+  MiVal iv = mi_force(h.as.rec.fields[0], NULL);
+  if (iv.type != MI_INT) mi_error(NULL, "type error: task.await expects a Task");
+  MI_TASKS_LOCK();
+  MiTask *t = (iv.as.i > 0 && iv.as.i < mi_tasks_cap) ? mi_tasks[iv.as.i] : NULL;
+  if (t && t->spawner == mi_task_self) mi_tasks[iv.as.i] = NULL;
+  MI_TASKS_UNLOCK();
+  if (!t) mi_error(NULL, "task.await: no such task (or it was already awaited)");
+  if (t->spawner != mi_task_self)
+    mi_error(NULL, "task.await: a task can only be awaited by the task that spawned it");
+#if !defined(_WIN32) && !defined(MI_NO_THREADS)
+  pthread_mutex_lock(&t->mu);
+  while (!t->done) pthread_cond_wait(&t->cv, &t->mu);
+  pthread_mutex_unlock(&t->mu);
+  pthread_mutex_destroy(&t->mu); pthread_cond_destroy(&t->cv);
+#endif
+  mi_heap_adopt(&t->pkg);
+  MiVal r = t->result;
+  t->seg->live--;
+  free(t);
+  int rc = mi_gc_root_count; mi_gc_root_push(&r);
+  mi_heap_unseal();
+  mi_gc_root_count = rc;
+  return r;
+}
+static MiVal mi_world_task_spawn(MiVal f, void *env) {
+  return mi_task_spawn(f, mi_task_self ? mi_task_world : *(MiVal*)env);
+}
+static MiVal mi_world_task_await(MiVal h, void *env) { (void)env; return mi_task_await(h); }
 
 // ── Byte strings ──
 // Strings may contain any byte (including NUL), so searches and comparisons
@@ -2717,7 +2992,18 @@ static MiVal mi_build_world(int argc, char **argv) {
   rand_names[1] = "seed";  rand_fields[1] = mi_native(mi_world_random_seed);
   MiVal rand_rec = mi_make_record("_random_", rand_n, rand_names, rand_fields);
 
-  const int world_n = 7;
+  // (spawn hands the task the world: the record is built below, its address
+  // kept here)
+  MiVal *task_world = mi_safe_malloc(sizeof(MiVal));
+  *task_world = mi_int(0); mi_gc_register_global(task_world);
+  const int task_n = 2;
+  const char **task_names = mi_alloc(task_n * sizeof(const char*));
+  MiVal *task_fields = mi_alloc(task_n * sizeof(MiVal));
+  task_names[0] = "spawn"; task_fields[0] = mi_native_env(mi_world_task_spawn, task_world);
+  task_names[1] = "await"; task_fields[1] = mi_native(mi_world_task_await);
+  MiVal task_rec = mi_make_record("_task_", task_n, task_names, task_fields);
+
+  const int world_n = 8;
   const char **world_names = mi_alloc(world_n * sizeof(const char*));
   MiVal *world_fields = mi_alloc(world_n * sizeof(MiVal));
   world_names[5] = "time";    world_fields[5] = time_rec;
@@ -2727,6 +3013,8 @@ static MiVal mi_build_world(int argc, char **argv) {
   world_names[2] = "io";      world_fields[2] = io_rec;
   world_names[3] = "fs";      world_fields[3] = fs_rec;
   world_names[4] = "process"; world_fields[4] = proc_rec;
-  return mi_make_record("_world_", world_n, world_names, world_fields);
+  world_names[7] = "task";    world_fields[7] = task_rec;
+  *task_world = mi_make_record("_world_", world_n, world_names, world_fields);
+  return *task_world;
 }
 

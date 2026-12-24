@@ -1,0 +1,35 @@
+-- world.task: spawn and await
+sumList xs = fold (\a x -> a + x) 0 xs
+work xs k w = sumList (map (\x -> x * k) xs)
+
+-- a task spawning tasks of its own
+nested xs w =
+  a = w.task.spawn (work xs 2)
+  b = w.task.spawn (work xs 3)
+  w.task.await a + w.task.await b
+
+loopTasks n acc w = if (n == 0) acc \
+  (loopTasks (n - 1) (acc + w.task.await (w.task.spawn (work [n, n] 1))) w)
+
+adder k = \x -> x + k
+
+-- a task's own output
+greet name w =
+  w.io.println ("hello from " + name)
+  len name
+
+main world =
+  -- (sizes known only when it runs: otherwise the compiler does the sums)
+  k = len world.argv
+  xs = range 0 (k + 5000)
+  ts = map (\k -> world.task.spawn (work xs k)) (range 1 5)
+  busy = sumList (map (\x -> x + 1) (range 0 (k + 50000)))
+  world.io.println (map (\t -> world.task.await t) ts)
+  world.io.println busy
+  world.io.println (world.task.await (world.task.spawn (nested xs)))
+  world.io.println (loopTasks (k + 50) 0 world)
+  f = adder 5
+  world.io.println (world.task.await (world.task.spawn (\w -> map f [1, 2, 3])))
+  g = world.task.spawn (greet "a task")
+  world.io.println (world.task.await g)
+  world.io.println (world.task.spawn (\w -> 0))

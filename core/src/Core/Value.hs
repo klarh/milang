@@ -13,9 +13,12 @@ module Core.Value
   , listToValue
   , wrapSized
   , parDepth
+  , insidePar
   ) where
 
 import Control.Exception (Exception, throwIO, finally)
+import Control.Concurrent (ThreadId, myThreadId, yield)
+import qualified Data.Map.Strict as Map
 import System.IO.Unsafe (unsafePerformIO)
 import qualified Data.ByteString as BS
 import Data.IORef
@@ -46,7 +49,8 @@ data Value
   | VExt !Text !(Ptr ()) !(Ptr ())    -- ^ an opaque C runtime value (FFI):
                                       --   kind ("managed"), handle, raw pointer
 
-data Thunk = Pending (IO Value) | Forcing | Forced Value
+-- (Forcing: by which thread; another thread meeting it waits for the value)
+data Thunk = Pending (IO Value) | Forcing !ThreadId | Forced Value
 
 -- | A runtime error: the program stops with this message.
 newtype MiError = MiError Text deriving Show
@@ -64,21 +68,31 @@ class Monad m => PrimM m where
   withinPar :: m a -> m a
 
 instance PrimM IO where
-  forceV (VThunk ref) = do
+  forceV v0@(VThunk ref) = do
     st <- readIORef ref
     case st of
       Forced v -> pure v
-      Forcing -> throwIO (MiError "infinite loop: a lazy value depends on itself")
-      Pending act -> do
-        writeIORef ref Forcing
-        v <- act >>= forceV
-        writeIORef ref (Forced v)
-        pure v
+      _ -> do
+        me <- myThreadId
+        claim <- atomicModifyIORef' ref $ \s -> case s of
+          Pending act -> (Forcing me, Right act)
+          other -> (other, Left other)
+        case claim of
+          Right act -> do
+            v <- act >>= forceV
+            writeIORef ref (Forced v)
+            pure v
+          Left (Forced v) -> pure v
+          Left (Forcing t)
+            | t == me -> throwIO (MiError "infinite loop: a lazy value depends on itself")
+            | otherwise -> yield >> forceV v0   -- (another task is computing it)
+          Left (Pending _) -> forceV v0
   forceV v = pure v
   failV msg = throwIO (MiError msg)
   withinPar act = do
-    modifyIORef' parDepth (+ 1)
-    act `finally` modifyIORef' parDepth (subtract 1)
+    me <- myThreadId
+    atomicModifyIORef' parDepth (\m -> (Map.insertWith (+) me 1 m, ()))
+    act `finally` atomicModifyIORef' parDepth (\m -> (Map.update (\d -> if d <= 1 then Nothing else Just (d - 1)) me m, ()))
 
 -- | Constant folding: an error becomes an Error node; meeting something that
 -- isn't a known value (a lazy value) means the expression can't be folded.
@@ -101,10 +115,17 @@ instance PrimM Fold where
   failV = Fold . Left . FoldErr
   withinPar = id
 
--- | How many par halves are being evaluated (effects are refused inside).
-parDepth :: IORef Int
-parDepth = unsafePerformIO (newIORef 0)
+-- | How many par halves each thread is evaluating (effects are refused
+-- inside); tasks (world.task) are threads of their own.
+parDepth :: IORef (Map.Map ThreadId Int)
+parDepth = unsafePerformIO (newIORef Map.empty)
 {-# NOINLINE parDepth #-}
+
+-- | Whether this thread is inside a par half.
+insidePar :: IO Bool
+insidePar = do
+  m <- readIORef parDepth
+  if Map.null m then pure False else Map.member <$> myThreadId <*> pure m
 
 mkRecord :: Text -> [(Text, Value)] -> Value
 mkRecord = VRec

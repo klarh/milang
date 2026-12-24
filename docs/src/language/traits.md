@@ -26,6 +26,7 @@ greet world = world.io.println "hello"
 | `env` | `getEnv` |
 | `time` | `time.now`, `time.monotonic`, `time.sleep` |
 | `random` | `random.bytes`, `random.seed` |
+| `task` | `task.spawn`, `task.await` |
 
 Use `[]` (empty list) or define a name bound to `[]` to declare a function as pure:
 

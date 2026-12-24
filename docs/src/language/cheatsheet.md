@@ -184,6 +184,8 @@ main world =
   result = world.process.exec "ls" ["-l"]  -- run command: Ok stdout / Err msg
   ran = world.process.run (cmd = "ls"; args = ["-l"])  -- Ok (status; stdout; stderr)
   world.process.exit 1                  -- exit with code
+  t = world.task.spawn (\w -> work w)   -- run work at the same time: a Task
+  r = world.task.await t                -- wait for it: its result
   args = world.argv                     -- command-line args (list)
   val = world.getEnv "PATH"             -- Just value, or Nothing
   0

@@ -24,6 +24,7 @@ main world =
 | `world.process` | Process execution and exit |
 | `world.time` | Wall clock, monotonic clock, sleep |
 | `world.random` | Random bytes and seeds from the OS entropy source |
+| `world.task` | Tasks: functions of the world running at the same time |
 | `world.argv` | Command-line arguments (pure — no effect) |
 | `world.getEnv` | Read environment variables |
 
@@ -126,6 +127,39 @@ world.time.sleep 0.25              -- pause (seconds, Int or Float)
 ```
 
 Use `monotonic` to measure elapsed time and `now` for timestamps.
+
+## Tasks
+
+`world.task.spawn f` starts `f world` running at the same time as the rest
+of the program, and gives back a `Task`; `world.task.await t` waits for it
+and gives its result.
+
+```milang
+fetch name w =
+  w.io.println ("fetching " + name)
+  w.time.sleep 1
+  len name
+
+main world =
+  a = world.task.spawn (fetch "first")
+  b = world.task.spawn (fetch "second")
+  world.io.println (world.task.await a + world.task.await b)   -- after about 1 second, not 2
+```
+
+Unlike `par`, whose halves must be pure, a task may use the world's
+effects; output from tasks running at once comes out in some order, a line
+at a time. The task's function gets the world it is given, so a function
+can hand a task less than all of it (`world.task.spawn (\w -> work world.io)`).
+
+- A task is awaited once, by the task (or `main`) that spawned it.
+- An error in a task stops the program, as an error anywhere does.
+- Tasks still running when `main` returns are stopped.
+
+Compiled programs run each task on a thread of its own (threads are kept for
+later tasks); values are shared between tasks, never copied, since none of
+them can change. The interpreter runs tasks as lightweight threads of its
+own, with the same results. Where threads are not available (Windows, for
+now) a task runs to its end when it is spawned.
 
 ## Randomness
 

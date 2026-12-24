@@ -3242,6 +3242,8 @@ worldCapabilities =
   , (["process", "exec"],       Set.singleton "process")
   , (["process", "run"],        Set.singleton "process")
   , (["process", "exit"],       Set.singleton "process")
+  , (["task", "spawn"],         Set.singleton "task")
+  , (["task", "await"],         Set.singleton "task")
   , (["getEnv"],                Set.singleton "env")
   , (["argv"],                  Set.empty)
   ]
