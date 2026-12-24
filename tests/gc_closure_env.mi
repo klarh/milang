@@ -1,0 +1,8 @@
+-- A closure being applied stays reachable while it runs: map's step reads
+-- its accumulator from its environment after calling f, and f here
+-- allocates enough to collect (the accumulator used to be lost)
+main world =
+  n = (len world.argv) * 300000
+  big = map (\i -> [i, i + 1, i + 2]) (range 0 n)
+  world.io.println (len (map (\l -> map toString l) big))
+  world.io.println (len big)

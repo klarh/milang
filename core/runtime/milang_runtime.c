@@ -1014,11 +1014,15 @@ static MiVal mi_tailcall(MiVal f, MiVal arg) {
   return m;
 }
 static MiVal mi_apply(MiVal f, MiVal arg) {
+  // (the function stays a root while it runs: its closure environment is
+  // read after calls that may collect, so it must be kept up to date)
+  int rc = mi_gc_root_count;
+  mi_gc_root_push(&f);
   for (;;) {
     f = mi_force(f, NULL);
     if (f.type != MI_NATIVE) mi_error(NULL, "apply on non-function");
     MiVal r = f.as.native.fn(arg, f.as.native.env);
-    if (r.type != MI_TAILCALL) return r;
+    if (r.type != MI_TAILCALL) { mi_gc_root_count = rc; return r; }
     f = mi_tc_fn; arg = mi_tc_arg;
     mi_tc_fn = mi_int(0); mi_tc_arg = mi_int(0);
   }
@@ -1043,10 +1047,14 @@ static MiVal mi_force(MiVal v, void *unused) {
 static MiVal mi_force_slow(MiVal v) {
   // A thunk may evaluate to another thunk (e.g. `~acc` where acc is itself
   // lazy), so keep forcing until we reach a value.
+  // (a thunk stays a root while it runs, as a function does in mi_apply)
+  int rc = mi_gc_root_count;
+  MiVal t = mi_int(0);
+  mi_gc_root_push(&t);
   for (;;) {
-    if (v.type == MI_THUNK) v = v.as.native.fn(mi_int(0), v.as.native.env);
+    if (v.type == MI_THUNK) { t = v; v = v.as.native.fn(mi_int(0), v.as.native.env); }
     else if (v.type == MI_TAILCALL) v = mi_resolve(v);
-    else return v;
+    else { mi_gc_root_count = rc; return v; }
   }
 }
 
