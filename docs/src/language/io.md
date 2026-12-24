@@ -175,17 +175,20 @@ main world =
   world.task.await p
 ```
 
-- `world.task.channel 0` makes a channel (any number of tasks may send to
-  it and receive from it).
-- `world.task.send ch v` adds `v`; it does not wait.
+- `world.task.channel n` makes a channel holding at most `n` values;
+  `world.task.channel 0` makes one with no limit. Any number of tasks may
+  send to it and receive from it.
+- `world.task.send ch v` adds `v`, first waiting for room if the channel is
+  full.
 - `world.task.recv ch` waits for a value: `Just v`, or `Nothing` once the
   channel is closed and every value sent has been received.
 - `world.task.close ch` closes it; sending to a closed channel is an error.
 
 A value sent may be anything, functions and lazy values included (a lazy
 value is evaluated by whoever uses it), except a C pointer with a finalizer.
-A channel holds any number of values, so a task that sends much faster than
-another receives can use a lot of memory.
+A channel with no limit lets a task that sends faster than another
+receives run ahead, holding everything it sent; a limit makes it wait
+instead.
 
 Compiled programs run each task on a thread of its own (threads are kept for
 later tasks). A task reads the values it was spawned with where they are;
@@ -194,8 +197,9 @@ sending task's memory goes on changing as it collects garbage). The
 interpreter shares values both ways, since none can change. The interpreter runs tasks as lightweight threads of its
 own, with the same results. Where threads are not available (Windows, for
 now) a task runs to its end when it is spawned, so a task receiving from a
-channel finds only what was sent before it was spawned (an empty channel is
-an error there, rather than a wait that could never end).
+channel finds only what was sent before it was spawned (an empty channel, or a
+full one to send to, is an error there, rather than a wait that could
+never end).
 
 ## Randomness
 

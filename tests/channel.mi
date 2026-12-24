@@ -28,6 +28,14 @@ collect ch k acc w = if (k == 0) acc \
 
 adder k = \x -> x + k
 
+-- a pipeline stage: f of each value from inp, sent on to out
+stage inp out f w = (w.task.recv inp) ->
+  Nothing = w.task.close out
+  Just v = pass inp out f v w
+pass inp out f v w =
+  w.task.send out (f v)
+  stage inp out f w
+
 unpack box lazyBox w =
   f = default (\x -> x) (w.task.recv box)
   ls = default [] (w.task.recv box)
@@ -41,6 +49,15 @@ main world =
   p = world.task.spawn (produce ch (range 0 (k + 1000)))
   world.io.println (consume ch 0 world)
   world.task.await p
+  -- channels holding one value each: the producer waits for the stage,
+  -- and the stage for main
+  a = world.task.channel 1
+  b = world.task.channel 1
+  sq = world.task.spawn (stage a b (\x -> x * x))
+  pa = world.task.spawn (produce a (range 0 (k + 1000)))
+  world.io.println (consume b 0 world)
+  world.task.await sq
+  world.task.await pa
   -- a pool of four workers
   jobs = world.task.channel 0
   results = world.task.channel 0

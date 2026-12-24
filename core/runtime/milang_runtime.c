@@ -141,7 +141,7 @@ static void *mi_alloc_raw(size_t size) {
   if (!b || b->used + size > b->cap) {
     size_t cap = MI_ARENA_BLOCK_SIZE;
     if (mi_arena_small) {
-      cap = b ? b->cap * 2 : 1024;
+      cap = b ? b->cap * 2 : 256;
       if (cap > MI_ARENA_BLOCK_SIZE) cap = MI_ARENA_BLOCK_SIZE;
     }
     if (size > cap) cap = size;
@@ -1540,12 +1540,15 @@ static void mi_heap_leave(MiHeapSave *sv, MiHeapPkg *out) {
 // closure environments and managed pointers become this heap's own.
 static void mi_heap_adopt(MiHeapPkg *p) {
   if (p->arena) {
-    // (behind this heap's current block, which allocation goes on filling)
+    // (behind this heap's current block, which allocation goes on filling;
+    // counted whole, so that many small heaps adopted bring a collection
+    // as soon as the memory they hold calls for one)
     MiArenaBlock *tail = p->arena;
-    while (tail->next) tail = tail->next;
+    size_t held = tail->cap;
+    while (tail->next) { tail = tail->next; held += tail->cap; }
     if (mi_arena.head) { tail->next = mi_arena.head->next; mi_arena.head->next = p->arena; }
     else mi_arena.head = p->arena;
-    mi_arena_total += p->arena_total;
+    mi_arena_total += held > p->arena_total ? held : p->arena_total;
   }
   if (p->nenv_list) {
     MiNenvNode *n = p->nenv_list;
@@ -1988,16 +1991,20 @@ static MiVal mi_val_send_copy(MiVal v, MiCopyMap *m) {
 typedef struct MiMsg { MiVal v; MiHeapPkg pkg; struct MiMsg *next; } MiMsg;
 typedef struct {
   MiMsg *head, *tail; int closed;
+  int64_t cap, count;       // cap 0: no limit
 #if !defined(_WIN32) && !defined(MI_NO_THREADS)
-  pthread_mutex_t mu; pthread_cond_t cv;
+  pthread_mutex_t mu; pthread_cond_t cv;   // cv: a value (or close) arrived
+  pthread_cond_t space;                    // space: a value was taken (or close)
 #endif
 } MiChan;
 static MiChan **mi_chans = NULL;
 static int64_t mi_chans_cap = 0, mi_chans_next = 1;
-static MiVal mi_chan_new(void) {
+static MiVal mi_chan_new(int64_t cap) {
   MiChan *c = mi_safe_calloc(1, sizeof(MiChan));
+  c->cap = cap;
 #if !defined(_WIN32) && !defined(MI_NO_THREADS)
   pthread_mutex_init(&c->mu, NULL); pthread_cond_init(&c->cv, NULL);
+  pthread_cond_init(&c->space, NULL);
 #endif
   MI_TASKS_LOCK();
   int64_t id = mi_chans_next++;
@@ -2045,10 +2052,19 @@ static MiVal mi_chan_send(MiVal h, MiVal v) {
   mi_arena_small = 0;
   mi_heap_leave(&sv, &msg->pkg);
   MI_CHAN_LOCK(c);
+  // (a full channel: wait for room)
+#if !defined(_WIN32) && !defined(MI_NO_THREADS)
+  while (c->cap && c->count >= c->cap && !c->closed) pthread_cond_wait(&c->space, &c->mu);
+#else
+  if (c->cap && c->count >= c->cap && !c->closed) {
+    MI_CHAN_UNLOCK(c);
+    mi_error(NULL, "task.send: the channel is full, and without threads nothing else can receive from it");
+  }
+#endif
   int closed = c->closed;
   if (!closed) {
     if (c->tail) c->tail->next = msg; else c->head = msg;
-    c->tail = msg;
+    c->tail = msg; c->count++;
 #if !defined(_WIN32) && !defined(MI_NO_THREADS)
     pthread_cond_signal(&c->cv);
 #endif
@@ -2067,7 +2083,12 @@ static MiVal mi_chan_recv(MiVal h) {
   if (!c->head && !c->closed) mi_error(NULL, "task.recv: the channel is empty, and without threads nothing else can send to it");
 #endif
   MiMsg *msg = c->head;
-  if (msg) { c->head = msg->next; if (!c->head) c->tail = NULL; }
+  if (msg) {
+    c->head = msg->next; if (!c->head) c->tail = NULL; c->count--;
+#if !defined(_WIN32) && !defined(MI_NO_THREADS)
+    if (c->cap) pthread_cond_signal(&c->space);
+#endif
+  }
   MI_CHAN_UNLOCK(c);
   if (!msg) return mi_nothing();
   mi_heap_adopt(&msg->pkg);
@@ -2082,11 +2103,19 @@ static MiVal mi_chan_close(MiVal h) {
   c->closed = 1;
 #if !defined(_WIN32) && !defined(MI_NO_THREADS)
   pthread_cond_broadcast(&c->cv);
+  pthread_cond_broadcast(&c->space);
 #endif
   MI_CHAN_UNLOCK(c);
   return mi_int(0);
 }
-static MiVal mi_world_task_channel(MiVal u, void *env) { (void)u; (void)env; MI_NO_PAR("task.channel"); return mi_chan_new(); }
+static int64_t mi_expect_index(MiVal v, const char *fn);
+// channel n: at most n values waiting (send waits while it is full); 0: no limit
+static MiVal mi_world_task_channel(MiVal n, void *env) {
+  (void)env; MI_NO_PAR("task.channel");
+  int64_t cap = mi_expect_index(n, "task.channel");
+  if (cap < 0) mi_error(NULL, "task.channel: the capacity must be 0 (no limit) or more");
+  return mi_chan_new(cap);
+}
 static MiVal mi_world_task_send2(MiVal v, void *env) { return mi_chan_send(*(MiVal*)env, v); }
 static MiVal mi_world_task_send(MiVal h, void *env) {
   (void)env; MiVal *stored = mi_nenv_alloc(sizeof(MiVal)); *stored = h;

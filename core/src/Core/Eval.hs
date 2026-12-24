@@ -511,17 +511,21 @@ awaitV h0 = do
     Left True -> failV "task.await: a task can only be awaited by the task that spawned it"
     Right (TaskEntry _ mv) -> readMVar mv >>= either throwIO pure
 
--- | Channels (world.task.channel): a queue of values, and whether it is
--- closed. (Values are shared, never copied: none of them can change.)
-type Chan = TVar (Seq.Seq Value, Bool)
+-- | Channels (world.task.channel): its capacity (0: no limit), and a queue
+-- of values and whether it is closed. (Values are shared, never copied:
+-- none of them can change.)
+data Chan = Chan !Int !(TVar (Seq.Seq Value, Bool))
 chanTable :: IORef (Int, Map.Map Int Chan)
 chanTable = unsafePerformIO (newIORef (0, Map.empty))
 {-# NOINLINE chanTable #-}
 
 chanNewV :: Value -> IO Value
-chanNewV _ = do
+chanNewV capV = do
+  cap <- expectCount "task.channel" capV
+  when (cap < 0) $ failV "task.channel: the capacity must be 0 (no limit) or more"
   tv <- newTVarIO (Seq.empty, False)
-  n <- atomicModifyIORef' chanTable (\(k, m) -> ((k + 1, Map.insert (k + 1) tv m), k + 1))
+  let ch = Chan cap tv
+  n <- atomicModifyIORef' chanTable (\(k, m) -> ((k + 1, Map.insert (k + 1) ch m), k + 1))
   pure (VRec "Channel" [("id", VInt (fromIntegral n))])
 
 chanOf :: Text -> Value -> IO Chan
@@ -537,15 +541,17 @@ chanOf fn h0 = do
 
 chanSendV :: Value -> Value -> IO Value
 chanSendV h v = do
-  tv <- chanOf "task.send" h
+  Chan cap tv <- chanOf "task.send" h
   ok <- atomically $ do
     (q, closed) <- readTVar tv
-    if closed then pure False else writeTVar tv (q Seq.|> v, closed) >> pure True
+    if closed then pure False
+    else if cap > 0 && Seq.length q >= cap then retry   -- (full: wait for room)
+    else writeTVar tv (q Seq.|> v, closed) >> pure True
   if ok then pure (VInt 0) else failV "task.send: the channel is closed"
 
 chanRecvV :: Value -> IO Value
 chanRecvV h = do
-  tv <- chanOf "task.recv" h
+  Chan _ tv <- chanOf "task.recv" h
   r <- atomically $ do
     (q, closed) <- readTVar tv
     case Seq.viewl q of
@@ -555,7 +561,7 @@ chanRecvV h = do
 
 chanCloseV :: Value -> IO Value
 chanCloseV h = do
-  tv <- chanOf "task.close" h
+  Chan _ tv <- chanOf "task.close" h
   atomically (modifyTVar' tv (\(q, _) -> (q, True)))
   pure (VInt 0)
 
