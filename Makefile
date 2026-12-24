@@ -33,6 +33,7 @@ clean:
 test:
 	$(PYTHON) tests/run.py -m ${MILANG} --docs docs/src $(if $(CC),--cc $(CC),)
 	$(PYTHON) tests/doc_check.py -m ${MILANG}
+	$(PYTHON) tests/fmt_check.py -m ${MILANG}
 
 # The compiled tests with a collection after every 4 KB allocated, under
 # AddressSanitizer: a value the collector cannot reach is then read after

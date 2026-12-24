@@ -43,6 +43,7 @@ import Core.Remote (fetchRemote, hashFile, hashBytes, isURL, urlDirName, resolve
 import Core.Version (version)
 import Core.IR (exprToJSON)
 import Core.Doc (renderDoc)
+import Core.Format (formatSource, sameProgram)
 import Core.TestRunner (TestOpts(..), cmdTest)
 
 -- | Link info accumulated during import resolution
@@ -86,6 +87,7 @@ data Command
   | CmdReduce ReduceOpts
   | CmdPin PinOpts
   | CmdDoc DocOpts
+  | CmdFmt FmtOpts
   | CmdTest TestOpts
   | CmdRepl
 
@@ -119,6 +121,12 @@ data ReduceOpts = ReduceOpts
 
 data PinOpts = PinOpts
   { pinFile :: FilePath }
+
+data FmtOpts = FmtOpts
+  { fmtFiles :: [FilePath]
+  , fmtWrite :: Bool
+  , fmtCheck :: Bool
+  }
 
 data DocOpts = DocOpts
   { docFile    :: FilePath
@@ -168,6 +176,8 @@ commandParser = hsubparser
        (progDesc "Add sha256 hashes to URL imports"))
   <> command "doc" (info docParser
        (progDesc "Write Markdown reference docs for a module (:? docs, or the -- comments above each binding)"))
+  <> command "fmt" (info fmtParser
+       (progDesc "Format .mi files: indentation and spacing (comments and line breaks are kept)"))
   <> command "test" (info testParser
        (progDesc "Run a project's tests: test_*.mi files, and NAME.mi with NAME.expected or NAME.mi.errors"))
   <> command "repl" (info (pure CmdRepl <**> helper)
@@ -234,6 +244,12 @@ docParser = fmap CmdDoc $ DocOpts
         <> help "Write the Markdown here (default: stdout)"))
   <*> switch (long "private" <> help "Also document names starting with _")
 
+fmtParser :: Parser Command
+fmtParser = fmap CmdFmt $ FmtOpts
+  <$> some (argument str (metavar "FILE..." <> help "Milang source files"))
+  <*> switch (long "write" <> short 'w' <> help "Rewrite the files in place (default: print to stdout)")
+  <*> switch (long "check" <> help "Print the names of files that are not formatted; exit 1 if there are any")
+
 pinParser :: Parser Command
 pinParser = fmap CmdPin $ PinOpts
   <$> argument str (metavar "FILE" <> help "Milang source file")
@@ -276,6 +292,7 @@ main = do
     CmdReduce opts  -> cmdReduce cc nc opts
     CmdPin opts     -> cmdPin cc nc opts
     CmdDoc opts     -> cmdDoc opts
+    CmdFmt opts     -> cmdFmt opts
     CmdTest opts    -> cmdTest opts { testGlobal = concat
                          [ ["--no-cache" | nc], ["--no-ffi" | optNoFfi gopts]
                          , ["--no-remote-ffi" | optNoRemoteFfi gopts]
@@ -296,6 +313,34 @@ cmdDoc opts = do
       let title = T.pack (takeBaseName file)
           md = renderDoc title (docPrivate opts) src prog
       maybe (TIO.putStr md) (\out -> TIO.writeFile out md) (docOutput opts)
+
+-- | milang fmt: reformat each file, after checking that the result parses
+-- to the same program (otherwise the file is left alone, with an error).
+cmdFmt :: FmtOpts -> IO ()
+cmdFmt opts = do
+  results <- mapM one (fmtFiles opts)
+  if or results then exitFailure else pure ()
+  where
+    -- True when the file counts against the exit status
+    one file = do
+      src <- TIO.readFile file
+      case parseProgram file src of
+        Left err -> do
+          hPutStrLn stderr (errorBundlePretty err)
+          pure True
+        Right prog -> do
+          let out = formatSource src
+          case parseProgram file out of
+            Right prog' | sameProgram prog prog' ->
+              if fmtCheck opts then
+                if out /= src then putStrLn file >> pure True else pure False
+              else if fmtWrite opts then do
+                if out /= src then TIO.writeFile file out else pure ()
+                pure False
+              else TIO.putStr out >> pure False
+            _ -> do
+              hPutStrLn stderr (file ++ ": not formatted: the result would parse differently (please report this)")
+              pure True
 
 -- | Which C FFI imports are allowed (--no-ffi / --no-remote-ffi). Set once
 -- in main, before any import is resolved.

@@ -1,0 +1,24 @@
+-- a messy file
+
+classify n = n ->
+  0 = "zero"
+  _ | n < 0 = "negative"
+    | n > 0 = "positive"   -- trailing
+
+total xs =
+  step a x =
+    y = x * 2
+    a + y
+  fold step 0 xs
+banner = "a  multi
+   line   string"
+/* block
+      comment */
+pairs = [(1, 2), (3, 4)]
+long = if (len pairs > 1) \
+          "many" \
+          "few"
+main world =
+  world.io.println (classify (total [1, 2, 3]))
+  world.io.println banner
+  world.io.println long

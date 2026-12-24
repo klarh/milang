@@ -15,9 +15,35 @@ This page collects practical tips for building Milang programs and the documenta
   - `milang reduce --no-prelude file.mi` — reduce without prelude injection (formerly `raw-reduce`)
   - `milang reduce --json file.mi` — output structured JSON IR for use in external backends
   - `milang doc file.mi -o file.md` — Markdown reference docs from `:?` annotations and `--` comments
+  - `milang fmt -w file.mi ...` — format files in place (see below)
   - `milang pin file.mi` — add sha256 pins to URL imports
   - `milang --no-ffi run file.mi` / `milang --no-remote-ffi run file.mi` — refuse C FFI imports everywhere / in remote modules
   - `milang repl` — interactive REPL
+
+## Formatting
+
+`milang fmt` tidies whitespace and leaves everything else alone: your line
+breaks, comments and string literals stay as they are.
+
+```bash
+milang fmt file.mi           # print the formatted file
+milang fmt -w *.mi           # rewrite the files in place
+milang fmt --check *.mi      # list the files that are not formatted (exit 1 if any)
+```
+
+- Each block is indented two spaces past the line that opens it. A line
+  that continues a statement (after a trailing `\`, or inside brackets
+  left open) keeps its offset from the statement's first line, so aligned
+  lists stay aligned.
+- Runs of spaces become one; a comma is followed by one space; there are
+  no spaces just inside `(` `[` and `)` `]`, and none at the ends of lines.
+  The gap before a comment at the end of a line is kept, so comments
+  aligned in a column stay aligned.
+- At most one blank line in a row, and the file ends with a newline.
+
+Before writing anything, `fmt` parses the result and checks that it is the
+same program as before; if it is not (a bug in `fmt`), the file is left
+alone and an error is printed.
 
 ## Running tests
 
