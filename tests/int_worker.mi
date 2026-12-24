@@ -1,0 +1,35 @@
+-- Integer functions run unboxed when their arguments are plain integers;
+-- anything that does not fit (bignums, floats, errors) gives the same
+-- result as the boxed code
+fib n = if (n < 2) n (fib (n - 1) + fib (n - 2))
+pow2 n = if (n == 0) 1 (2 * pow2 (n - 1))
+divs a b = (a / b, a % b)
+dv a b = a / b
+md a b = a % b
+gcd a b = if (b == 0) a (gcd b (a % b))
+ack m n = if (m == 0) (n + 1) (if (n == 0) (ack (m - 1) 1) (ack (m - 1) (ack m (n - 1))))
+sumTo n acc = if (n == 0) acc (sumTo (n - 1) (acc + n))
+kind n = n -> 0 = 10; 1 = 20; _ = n * 3
+only n = n -> 0 = 1; 1 = 2
+tri n =
+  h = n / 2
+  t = h * (h + 1)
+  if (n < 1) 0 (t + tri (n - 1))
+add a b = a + b
+
+main world =
+  k = len world.argv - 1
+  out = world.io.println
+  out (fib (20 + k))
+  out [pow2 (10 + k), pow2 (62 + k), pow2 (64 + k), pow2 (100 + k)]
+  out (pow2 (3 + k))
+  out [dv (7 + k) 2, dv (0 - 7 + k) 2, dv (7 + k) (0 - 2), dv (0 - 7 + k) (0 - 2)]
+  out [md (7 + k) 3, md (0 - 7 + k) 3, md (7 + k) (0 - 3), md (0 - 7 + k) (0 - 3)]
+  out [dv (0 - 9223372036854775807 - 1 + k) (0 - 1), md (5 + k) (0 - 1)]
+  out (gcd (1071 + k) 462)
+  out (ack (2 + k) 3)
+  out (sumTo (3000000 + k) 0)
+  out [kind (0 + k), kind (1 + k), kind (7 + k)]
+  out (tri (100 + k))
+  out [add (1 + k) 2, add (1.5 * (k + 1)) 2, add (9223372036854775807 + k) 1]
+  out (only (1 + k))

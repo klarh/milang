@@ -1,0 +1,4 @@
+-- A value no alternative matches is an error, also when the last
+-- alternative is a literal (compiled code used to take it anyway)
+only n = n -> 0 = 1; 1 = 2
+main world = world.io.println (only (len world.argv + 4))

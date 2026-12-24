@@ -45,6 +45,8 @@ static void *mi_safe_realloc(void *ptr, size_t size) {
 // record it: a collection leaves other heaps' ones alone), and whether it
 // is the program's main heap, the only one whose collections move the
 // top-level values.
+// Set by an unboxed integer worker that cannot finish (see NativeCodegen)
+static MI_TLS int mi_int_fail = 0;
 static MI_TLS int mi_heap_id = 1;
 static MI_TLS int mi_heap_is_main = 1;
 static int mi_heap_next_id = 1;

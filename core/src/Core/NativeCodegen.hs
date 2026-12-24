@@ -910,8 +910,9 @@ patternToC st scrutVar (PList pats mRest) = do
 
 -- | Build a ternary chain from condition/body pairs
 buildTernaryChain :: [(String, String)] -> String
-buildTernaryChain [] = "(fprintf(stderr, \"runtime error: no matching pattern\\n\"), exit(1), mi_int(0))"
-buildTernaryChain [(_, body)] = body  -- last alt (should be wildcard)
+buildTernaryChain [] = "(mi_error(NULL, \"match: no matching pattern\"), mi_int(0))"
+-- (the last alternative still has to match, unless it always does)
+buildTernaryChain [("1", body)] = body
 buildTernaryChain ((cond, body) : rest) =
   "(" ++ cond ++ ") ? " ++ body ++ " : " ++ buildTernaryChain rest
 
@@ -1089,6 +1090,11 @@ emitFlatFn st name allParams innerBody = do
     then nTailBodyToC bodyScope name (length allParams) paramCVars label innerBody
     else nExprToC bodyScope { ncgTail = True } innerBody
 
+  -- An unboxed copy of an integer function, tried first (see emitIntWorker)
+  workerGuard <- if null capturedNames && isIntWorkerBody name (length allParams) (Set.fromList allParams) innerBody
+    then emitIntWorker st flatFnName name allParams paramCVars innerBody
+    else pure ""
+
   -- Emit flat function
   let envSetup = if null capturedNames
         then "  (void)_env_raw;\n"
@@ -1105,7 +1111,7 @@ emitFlatFn st name allParams innerBody = do
   if isSelfRec
     then addTopDef st $ unlines
       [ "static MiVal " ++ flatFnName ++ "(" ++ paramDecls ++ ", void *_env_raw) {"
-      , envSetup ++ labelDecl ++ "  MiVal _flat_res = " ++ bodyC ++ ";"
+      , envSetup ++ workerGuard ++ labelDecl ++ "  MiVal _flat_res = " ++ bodyC ++ ";"
       , rootPop ++ "  return _flat_res;"
       , "}"
       , ""
@@ -1118,12 +1124,161 @@ emitFlatFn st name allParams innerBody = do
           rootRestore = "  mi_gc_root_count = _sr;\n"
       addTopDef st $ unlines
         [ "static MiVal " ++ flatFnName ++ "(" ++ paramDecls ++ ", void *_env_raw) {"
-        , envSetup ++ rootSave ++ rootPushNR ++ "  MiVal _flat_res = " ++ bodyC ++ ";"
+        , envSetup ++ workerGuard ++ rootSave ++ rootPushNR ++ "  MiVal _flat_res = " ++ bodyC ++ ";"
         , rootRestore ++ "  return _flat_res;"
         , "}"
         , ""
         ]
   pure capturedNames
+
+-- ── Unboxed integer workers ───────────────────────────────────────
+--
+-- A function whose body only does integer arithmetic on its parameters,
+-- tests them, and calls itself (fib, ackermann, gcd, ...) also gets a copy
+-- over plain int64_t: no MiVal boxes, GC roots or arena. The boxed function
+-- calls it when every argument is an MI_INT. When a value stops fitting in
+-- an int64 (or a division would fail, or no case alternative matches) the
+-- worker sets mi_int_fail and returns; the boxed function then evaluates
+-- the call itself, which gives the program's own result (bignums, the
+-- error). Such a body is pure, so running it again has no other effect.
+-- After one failure the function stops trying its worker, so a program
+-- that needs bignums does not keep redoing work.
+
+isIntWorkerBody :: Text -> Int -> Set.Set Text -> Expr -> Bool
+isIntWorkerBody self nparams = go
+  where
+    go _ (IntLit n) = n >= toInteger (minBound :: Int64) && n <= toInteger (maxBound :: Int64)
+    go ints (Name n) = Set.member n ints
+    go ints (BinOp op l r) = op `elem` intOps && go ints l && go ints r
+    go ints (Case scrut alts)
+      | Just (c, t, e) <- matchTruthiness scrut alts = go ints c && go ints t && go ints e
+      | otherwise = go ints scrut && not (null alts) && all (altOk ints) alts
+    go ints (With body bs) =
+      let rbs = filter (not . skipBinding) bs
+          step (ok, is) b = (ok && bindDomain b == Value && null (bindParams b)
+                                 && go is (bindBody b), Set.insert (bindName b) is)
+          (allOk, ints') = foldl step (True, ints) rbs
+      in allOk && go ints' body
+    go ints e
+      | Just args <- matchCallChain self e, length args == nparams, nparams > 0 = all (go ints) args
+    go _ _ = False
+    altOk ints (Alt (PLit (IntLit _)) Nothing b) = go ints b
+    altOk ints (Alt PWild Nothing b) = go ints b
+    altOk _ _ = False
+
+intOps :: [Text]
+intOps = ["+","-","*","/","%","==","/=","<",">","<=",">="]
+
+-- | Emit the worker of a flat function; returns the code its boxed
+-- function starts with, to call it.
+emitIntWorker :: NCGState -> String -> Text -> [Text] -> [String] -> Expr -> IO String
+emitIntWorker st flatFnName self params paramCVars body = do
+  let wname = flatFnName ++ "_w"
+      offVar = flatFnName ++ "_w_off"
+      wparams = ["_w" ++ show i | i <- [0 .. length params - 1]]
+      locals0 = Map.fromList (zip params wparams)
+      nparams = length params
+      failC = "goto _w_fail"
+      callW args = wname ++ "(" ++ intercalate ", " args ++ ")"
+      -- an int64_t expression
+      ex _ (IntLit n) = pure (cIntLit n)
+      ex ls (Name n) = pure (Map.findWithDefault (error "worker: unbound name") n ls)
+      ex ls (BinOp op l r) = do
+        lc <- ex ls l
+        rc <- ex ls r
+        if op `elem` ["==","/=","<",">","<=",">="]
+          then pure ("(int64_t)(" ++ lc ++ " " ++ intCOp op ++ " " ++ rc ++ ")")
+          else case lookup op [("+","add"),("-","sub"),("*","mul")] of
+            Just bop -> pure ("({ int64_t _r; if (__builtin_" ++ bop ++ "_overflow(" ++ lc ++ ", " ++ rc ++
+                              ", &_r)) " ++ failC ++ "; _r; })")
+            Nothing -> do
+              cid <- freshId st
+              let dv = "_dv" ++ show cid
+              pure ("({ int64_t " ++ dv ++ " = " ++ rc ++ "; if (" ++ dv ++ " == 0 || " ++ dv ++
+                    " == -1) " ++ failC ++ "; (" ++ lc ++ ") " ++ intCOp op ++ " " ++ dv ++ "; })")
+      ex ls (Case scrut alts)
+        | Just (c, t, e) <- matchTruthiness scrut alts = do
+            cc <- ex ls c; tc <- ex ls t; ec <- ex ls e
+            pure ("(" ++ cc ++ " ? " ++ tc ++ " : " ++ ec ++ ")")
+        | otherwise = do
+            cid <- freshId st
+            let sv = "_ws" ++ show cid
+            sc <- ex ls scrut
+            arms <- mapM (\(Alt pat _ b) -> do
+                      bc <- ex ls b
+                      pure (case pat of
+                              PLit (IntLit n) -> "(" ++ sv ++ " == " ++ cIntLit n ++ ") ? " ++ bc ++ " : "
+                              _ -> "1 ? " ++ bc ++ " : ")) alts
+            pure ("({ int64_t " ++ sv ++ " = " ++ sc ++ "; " ++ concat arms ++
+                  "({ " ++ failC ++ "; (int64_t)0; }); })")
+      ex ls (With b bs) = do
+        (decls, ls') <- bindings ls (filter (not . skipBinding) bs)
+        bc <- ex ls' b
+        pure ("({ " ++ decls ++ bc ++ "; })")
+      ex ls e
+        | Just args <- matchCallChain self e = do
+            acs <- mapM (ex ls) args
+            pure ("({ int64_t _c = " ++ callW acs ++ "; if (__builtin_expect(mi_int_fail, 0)) " ++
+                  failC ++ "; _c; })")
+      ex _ _ = error "worker: unsupported expression"
+      bindings ls [] = pure ("", ls)
+      bindings ls (b:rest) = do
+        cid <- freshId st
+        let v = "_wl" ++ show cid
+        c <- ex ls (bindBody b)
+        (more, ls') <- bindings (Map.insert (bindName b) v ls) rest
+        pure ("int64_t " ++ v ++ " = " ++ c ++ "; " ++ more, ls')
+      -- statements for an expression in tail position
+      tl ls e
+        | Just args <- matchCallChain self e, length args == nparams = do
+            acs <- mapM (ex ls) args
+            cid <- freshId st
+            let tmps = ["_wt" ++ show cid ++ "_" ++ show i | i <- [0 .. nparams - 1]]
+            pure ("{ " ++ concat ["int64_t " ++ t ++ " = " ++ a ++ "; " | (t, a) <- zip tmps acs] ++
+                  concat [w ++ " = " ++ t ++ "; " | (w, t) <- zip wparams tmps] ++ "goto _w_top; }")
+      tl ls (Case scrut alts)
+        | Just (c, t, e) <- matchTruthiness scrut alts = do
+            cc <- ex ls c; ts <- tl ls t; es <- tl ls e
+            pure ("if (" ++ cc ++ ") " ++ ts ++ " else " ++ es)
+        | otherwise = do
+            cid <- freshId st
+            let sv = "_ws" ++ show cid
+            sc <- ex ls scrut
+            -- (alternatives after a wildcard are never reached)
+            let (lits, rest) = break (\(Alt pat _ _) -> pat == PWild) alts
+            arms <- mapM (\(Alt pat _ b) -> do
+                      bs <- tl ls b
+                      pure (case pat of
+                              PLit (IntLit n) -> "if (" ++ sv ++ " == " ++ cIntLit n ++ ") " ++ bs ++ " else "
+                              _ -> "")) lits
+            final <- case rest of
+              (Alt _ _ wb : _) -> tl ls wb
+              [] -> pure (failC ++ ";")
+            pure ("{ int64_t " ++ sv ++ " = " ++ sc ++ "; " ++ concat arms ++ final ++ " }")
+      tl ls (With b bs) = do
+        (decls, ls') <- bindings ls (filter (not . skipBinding) bs)
+        bs' <- tl ls' b
+        pure ("{ " ++ decls ++ bs' ++ " }")
+      tl ls e = do
+        c <- ex ls e
+        pure ("return " ++ c ++ ";")
+  bodyS <- tl locals0 body
+  addTopDef st $ unlines
+    [ "static int " ++ offVar ++ " = 0;"
+    , "static int64_t " ++ wname ++ "(" ++ intercalate ", " ["int64_t " ++ w | w <- wparams] ++ ") {"
+    , "  _w_top: __attribute__((unused));"
+    , "  " ++ bodyS
+    , "  _w_fail: __attribute__((unused));"
+    , "  mi_int_fail = 1; return 0;"
+    , "}"
+    , ""
+    ]
+  let guardC = intercalate " && " [cv ++ ".type == MI_INT" | cv <- paramCVars]
+  pure $ "  if (!__atomic_load_n(&" ++ offVar ++ ", __ATOMIC_RELAXED) && " ++ guardC ++ ") {\n" ++
+         "    int64_t _wr = " ++ callW [cv ++ ".as.i" | cv <- paramCVars] ++ ";\n" ++
+         "    if (!mi_int_fail) return mi_int(_wr);\n" ++
+         "    mi_int_fail = 0; __atomic_store_n(&" ++ offVar ++ ", 1, __ATOMIC_RELAXED);\n" ++
+         "  }\n"
 
 -- | The closure value of a binding that has a flat function: curried
 -- lambdas whose innermost body is the saturated call, which compiles to a
@@ -1199,8 +1354,8 @@ isIntBody ints funcName nparams = go
       , length args == nparams = all (isKnownInt ints) args
     go e = isKnownInt ints e
 
-    isIntAlt (Alt (PLit (IntLit _)) _ _) = True
-    isIntAlt (Alt PWild _ _) = True
+    isIntAlt (Alt (PLit (IntLit _)) Nothing _) = True
+    isIntAlt (Alt PWild Nothing _) = True
     isIntAlt _ = False
 
 -- | Emit an expression as an int64_t value (no MiVal boxing).
