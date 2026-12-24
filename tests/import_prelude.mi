@@ -16,4 +16,3 @@ main world =
   world.io.println (toString result2)
   world.io.println (toString (p.len result3))
   0
-

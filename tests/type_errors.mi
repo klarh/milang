@@ -12,8 +12,8 @@ area s = s -> Circle = 3 * s.radius * s.radius; Rect = s.width * s.height
 bad2 := area "not a shape"
 
 /* Prelude function type violations */
-bad3 := fold 42 0 [1,2,3]
-bad4 := map "not_fn" [1,2,3]
+bad3 := fold 42 0 [1, 2, 3]
+bad4 := map "not_fn" [1, 2, 3]
 bad5 := head 99
 bad6 := tail "x"
 
@@ -29,7 +29,7 @@ p = (x = "wrong"; y = 3)
 /* Valid code — no errors expected here */
 ok1 = double 5
 ok2 = area (Circle 10)
-ok3 = fold (+) 0 [1,2,3]
-ok4 = head [1,2,3]
-ok5 = map (\x -> x * 2) [1,2,3]
+ok3 = fold (+) 0 [1, 2, 3]
+ok4 = head [1, 2, 3]
+ok5 = map (\x -> x * 2) [1, 2, 3]
 main = ok1
