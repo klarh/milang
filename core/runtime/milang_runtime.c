@@ -58,6 +58,11 @@ static MI_TLS int mi_par_depth = 0;
 // ── Arena allocator ──
 #define MI_ARENA_BLOCK_SIZE (1024 * 1024)
 #define MI_ARENA_GC_THRESHOLD (64 * 1024 * 1024)
+// (a half of par collects sooner: many run at once, and their collections
+// leave the waiting heaps' data alone, so they are cheap)
+#ifndef MI_PAR_GC_THRESHOLD
+#define MI_PAR_GC_THRESHOLD (8 * 1024 * 1024)
+#endif
 typedef struct MiArenaBlock { char *data; size_t used; size_t cap; struct MiArenaBlock *next; } MiArenaBlock;
 typedef struct { MiArenaBlock *head; } MiArena;
 static MI_TLS MiArena mi_arena = {0};
@@ -102,6 +107,12 @@ static void *mi_alloc_raw(size_t size) {
   mi_arena_total += size;
   return p;
 }
+
+// The heaps waiting for the current one (it is a half of `par`): their
+// blocks do not change until it is done, so its collections leave data in
+// them where it is (see mi_val_to_arena)
+typedef struct MiFrozen { MiArenaBlock *blocks; struct MiFrozen *up; } MiFrozen;
+static MI_TLS MiFrozen *mi_frozen = NULL;
 
 // ── Arena mark/reset for TCO loops ──
 typedef struct { MiArenaBlock *block; size_t used; } MiArenaMark;
@@ -766,19 +777,33 @@ static void mi_val_free_deep(MiVal v) {
 // once copied, so that data reached several times is copied once. Arrays
 // anywhere else (static data, a waiting heap's arena) are copied without
 // being written to.
-typedef struct { char *lo, *hi; } MiGcRange;
+typedef struct { char *lo, *hi; int own; } MiGcRange;
 static MI_TLS MiGcRange *mi_gc_old = NULL;
 static MI_TLS int mi_gc_old_count = 0, mi_gc_old_cap = 0;
-static int mi_gc_is_old(const void *p) {
+// 1: in the blocks being collected; 2: in a waiting heap's (left alone);
+// 0: anywhere else
+static int mi_gc_where(const void *p) {
   const char *c = (const char*)p;
   int lo = 0, hi = mi_gc_old_count - 1;
   while (lo <= hi) {
     int mid = (lo + hi) >> 1;
     if (c < mi_gc_old[mid].lo) hi = mid - 1;
     else if (c >= mi_gc_old[mid].hi) lo = mid + 1;
-    else return 1;
+    else return mi_gc_old[mid].own ? 1 : 2;
   }
   return 0;
+}
+static void mi_gc_add_ranges(MiArenaBlock *b, int own) {
+  for (; b; b = b->next) {
+    if (mi_gc_old_count == mi_gc_old_cap) {
+      mi_gc_old_cap = mi_gc_old_cap ? mi_gc_old_cap * 2 : 256;
+      mi_gc_old = (MiGcRange*)mi_safe_realloc(mi_gc_old, mi_gc_old_cap * sizeof(MiGcRange));
+    }
+    mi_gc_old[mi_gc_old_count].lo = b->data;
+    mi_gc_old[mi_gc_old_count].hi = b->data + b->used;
+    mi_gc_old[mi_gc_old_count].own = own;
+    mi_gc_old_count++;
+  }
 }
 static int mi_gc_range_cmp(const void *a, const void *b) {
   const char *x = ((const MiGcRange*)a)->lo, *y = ((const MiGcRange*)b)->lo;
@@ -787,7 +812,9 @@ static int mi_gc_range_cmp(const void *a, const void *b) {
 
 static MiVal mi_val_to_arena(MiVal v) {
   switch (v.type) {
-  case MI_STRING: return mi_stringn(v.as.str.data, v.as.str.len);
+  case MI_STRING:
+    if (mi_gc_old_count && mi_gc_where(v.as.str.data) == 2) return v;
+    return mi_stringn(v.as.str.data, v.as.str.len);
   case MI_RECORD: {
     MiVal root;
     MiVal *dst = &root;
@@ -797,7 +824,11 @@ static MiVal mi_val_to_arena(MiVal v) {
       int n = cur.as.rec.nfields;
       if (n == 0) { *dst = r; break; }
       MiVal *of = cur.as.rec.fields;
-      int old = mi_gc_is_old(of);
+      int where = mi_gc_where(of);
+      // a waiting heap's data stays where it is (it cannot point into this
+      // heap: it was made before)
+      if (where == 2) { *dst = r; break; }
+      int old = where == 1;
       if (old && of[0].type == MI_FORWARD) {
         // copied already: share the copy
         r.as.rec.fields = of[0].as.rec.fields;
@@ -954,15 +985,8 @@ static void mi_gc_collect_arena(void) {
   mi_arena.head = NULL;
   mi_arena_total = 0;
   mi_gc_old_count = 0;
-  for (MiArenaBlock *b = old; b; b = b->next) {
-    if (mi_gc_old_count == mi_gc_old_cap) {
-      mi_gc_old_cap = mi_gc_old_cap ? mi_gc_old_cap * 2 : 256;
-      mi_gc_old = (MiGcRange*)mi_safe_realloc(mi_gc_old, mi_gc_old_cap * sizeof(MiGcRange));
-    }
-    mi_gc_old[mi_gc_old_count].lo = b->data;
-    mi_gc_old[mi_gc_old_count].hi = b->data + b->used;
-    mi_gc_old_count++;
-  }
+  mi_gc_add_ranges(old, 1);
+  for (MiFrozen *fz = mi_frozen; fz; fz = fz->up) mi_gc_add_ranges(fz->blocks, 0);
   qsort(mi_gc_old, mi_gc_old_count, sizeof(MiGcRange), mi_gc_range_cmp);
   // Copy global and pinned roots (the main heap's: a `par` half only reads
   // them, and they stay where they are until it is done)
@@ -1013,7 +1037,8 @@ static void mi_gc_collect_arena(void) {
   while (old) { MiArenaBlock *n = old->next; free(old); old = n; }
   // Dynamic threshold: next GC at max(base, 2x live data)
   mi_arena_gc_next = mi_arena_total * 2;
-  if (mi_arena_gc_next < MI_ARENA_GC_THRESHOLD) mi_arena_gc_next = MI_ARENA_GC_THRESHOLD;
+  { size_t base = mi_frozen ? MI_PAR_GC_THRESHOLD : MI_ARENA_GC_THRESHOLD;
+    if (mi_arena_gc_next < base) mi_arena_gc_next = base; }
   if (mi_gc_stress) mi_arena_gc_next = mi_arena_total + mi_gc_stress;
   mi_arena_gc_running = 0;
   mi_gc_run_finalizers();
@@ -1420,6 +1445,7 @@ typedef struct {
   MiNenvNode *nenv_list;
   MiGcManaged *managed, *pending_final;
   int heap_id, is_main, root_base, epoch;
+  MiFrozen *frozen;
 } MiHeapSave;
 
 static void mi_heap_enter(MiHeapSave *sv) {
@@ -1427,9 +1453,9 @@ static void mi_heap_enter(MiHeapSave *sv) {
   sv->nenv_list = mi_nenv_list;
   sv->managed = mi_gc_managed_list; sv->pending_final = mi_gc_pending_final;
   sv->heap_id = mi_heap_id; sv->is_main = mi_heap_is_main;
-  sv->root_base = mi_gc_root_base; sv->epoch = mi_gc_epoch;
+  sv->root_base = mi_gc_root_base; sv->epoch = mi_gc_epoch; sv->frozen = mi_frozen;
   mi_arena.head = NULL; mi_arena_total = 0;
-  mi_arena_gc_next = mi_gc_stress ? mi_gc_stress : MI_ARENA_GC_THRESHOLD;
+  mi_arena_gc_next = mi_gc_stress ? mi_gc_stress : MI_PAR_GC_THRESHOLD;
   mi_nenv_list = NULL;
   mi_gc_managed_list = NULL; mi_gc_pending_final = NULL;
   mi_heap_id = __atomic_add_fetch(&mi_heap_next_id, 1, __ATOMIC_RELAXED);
@@ -1445,7 +1471,7 @@ static void mi_heap_leave(MiHeapSave *sv, MiHeapPkg *out) {
   mi_nenv_list = sv->nenv_list;
   mi_gc_managed_list = sv->managed; mi_gc_pending_final = sv->pending_final;
   mi_heap_id = sv->heap_id; mi_heap_is_main = sv->is_main;
-  mi_gc_root_base = sv->root_base; mi_gc_epoch = sv->epoch;
+  mi_gc_root_base = sv->root_base; mi_gc_epoch = sv->epoch; mi_frozen = sv->frozen;
   mi_par_depth--;
 }
 // The current heap takes over a finished half's memory: its arena blocks,
@@ -1482,7 +1508,7 @@ static MiVal mi_pair(MiVal a, MiVal b) {
 #include <pthread.h>
 #include <sys/resource.h>
 typedef struct {
-  MiVal thunk, result; MiHeapPkg heap;
+  MiVal thunk, result; MiHeapPkg heap; MiFrozen *frozen;
   int done; pthread_mutex_t mu; pthread_cond_t cv;
 } MiParTask;
 typedef struct {
@@ -1508,6 +1534,7 @@ static void *mi_worker_main(void *arg) {
     pthread_mutex_unlock(&w->mu);
     // a fresh heap for the task (this thread's own state is empty between tasks)
     MiHeapSave sv; mi_heap_enter(&sv);
+    mi_frozen = t->frozen;
     MiVal r = mi_force(t->thunk, NULL);
     mi_heap_leave(&sv, &t->heap);
     t->result = r;
@@ -1559,10 +1586,13 @@ static MiVal mi_par(MiVal a, MiVal b) {
   MiWorker *w = mi_claim_worker();
   if (w) {
     MiParTask t; memset(&t, 0, sizeof t);
-    t.thunk = a;
+    // this heap waits, unchanged, while the halves run
+    MiFrozen fz = { mi_arena.head, mi_frozen };
+    t.thunk = a; t.frozen = &fz;
     pthread_mutex_init(&t.mu, NULL); pthread_cond_init(&t.cv, NULL);
     pthread_mutex_lock(&w->mu); w->task = &t; pthread_cond_signal(&w->cv); pthread_mutex_unlock(&w->mu);
     MiHeapSave sv; mi_heap_enter(&sv);
+    mi_frozen = &fz;
     MiVal rb = mi_force(b, NULL);
     MiHeapPkg pb; mi_heap_leave(&sv, &pb);
     pthread_mutex_lock(&t.mu);
