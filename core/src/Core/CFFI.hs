@@ -247,7 +247,7 @@ buildOutRecord outs =
       names = concatMap (\(i, _) -> "\"out" ++ show i ++ "\", ") outs
   in "({\n    MiVal *_fields = mi_alloc(" ++ show n ++ " * sizeof(MiVal));\n" ++
      "    static const char *_names[] = {" ++ names ++ "};\n" ++ fields ++
-     "    MiVal _r; _r.type = MI_RECORD; _r.as.rec.tag = \"Result\";" ++
+     "    MiVal _r; _r.type = MI_RECORD; _r.as.rec.fixed_names = 0; _r.as.rec.tag = \"Result\";" ++
      " _r.as.rec.names = _names; _r.as.rec.fields = _fields;" ++
      " _r.as.rec.nfields = " ++ show n ++ "; _r;\n  })"
 
@@ -267,7 +267,7 @@ buildOutRecordWithValue retVal outs =
   in "MiVal *_fields = mi_alloc(" ++ show n ++ " * sizeof(MiVal));\n" ++
      "  static const char *_names[] = {" ++ names ++ "};\n" ++
      retField ++ outFields ++
-     "  MiVal _r; _r.type = MI_RECORD; _r.as.rec.tag = \"Result\";" ++
+     "  MiVal _r; _r.type = MI_RECORD; _r.as.rec.fixed_names = 0; _r.as.rec.tag = \"Result\";" ++
      " _r.as.rec.names = _names; _r.as.rec.fields = _fields;" ++
      " _r.as.rec.nfields = " ++ show n ++ "; _r;"
 

@@ -35,6 +35,7 @@ data NCGState = NCGState
   , ncgUnboxed    :: Set.Set Text      -- names stored as bare C primitives (int64_t/double), not MiVal
   , ncgEnvPatches :: IORef [(String, String, String)]  -- deferred env patches: (envTypeName, fieldName, valueExpr)
   , ncgTags     :: IORef (Set.Set String) -- interned record tag strings
+  , ncgShapes   :: IORef (Map.Map [String] Int) -- static field-name arrays
   , ncgFlatFns  :: IORef (Map.Map Text (String, Int))  -- milang name → (flatFnCName, arity)
   , ncgCFuns    :: IORef (Map.Map String String)  -- C function signature → its wrapper's closure
   , ncgCurrentFlatFn :: Maybe Text     -- name of function whose flat body we're compiling
@@ -52,6 +53,7 @@ newNCGState = do
   incs <- newIORef []
   patches <- newIORef []
   tags <- newIORef Set.empty
+  shapes <- newIORef Map.empty
   flatFns <- newIORef Map.empty
   cfuns <- newIORef Map.empty
   pure NCGState
@@ -66,6 +68,7 @@ newNCGState = do
     , ncgUnboxed = Set.empty
     , ncgEnvPatches = patches
     , ncgTags = tags
+    , ncgShapes = shapes
     , ncgFlatFns = flatFns
     , ncgCFuns = cfuns
     , ncgCurrentFlatFn = Nothing
@@ -103,12 +106,29 @@ internTag st tag = do
   modifyIORef (ncgTags st) (Set.insert tag)
   pure $ "_mi_tag_" ++ sanitizeName (T.pack tag)
 
--- | Emit static tag string declarations for all interned tags.
+-- | Intern a record's field names: the C name of a static array of them,
+-- shared by every record of that shape (mi_make_rec_s).
+internShape :: NCGState -> [String] -> IO String
+internShape st names = do
+  m <- readIORef (ncgShapes st)
+  k <- case Map.lookup names m of
+    Just k -> pure k
+    Nothing -> do
+      let k = Map.size m
+      writeIORef (ncgShapes st) (Map.insert names k m)
+      pure k
+  pure ("_mi_names_" ++ show k)
+
+-- | Emit static tag string declarations for all interned tags, and the
+-- static field-name arrays.
 emitTagDecls :: NCGState -> IO [String]
 emitTagDecls st = do
   tags <- readIORef (ncgTags st)
-  pure [ "static const char " ++ "_mi_tag_" ++ sanitizeName (T.pack t) ++ "[] = " ++ cStringLit t ++ ";"
-       | t <- Set.toList tags ]
+  shapes <- readIORef (ncgShapes st)
+  pure $ [ "static const char " ++ "_mi_tag_" ++ sanitizeName (T.pack t) ++ "[] = " ++ cStringLit t ++ ";"
+         | t <- Set.toList tags ]
+      ++ [ "static const char *_mi_names_" ++ show k ++ "[] = {" ++ intercalate ", " (map cStringLit ns) ++ "};"
+         | (ns, k) <- Map.toList shapes ]
 
 -- | Get the set of names known to be float
 knownFloatSet :: NCGState -> Set.Set Text
@@ -541,16 +561,16 @@ nExprToC0 st (Record tag bindings) = do
                 [ "MiVal " ++ tv ++ " = " ++ val ++ "; " ++
                   "mi_gc_root_push(&" ++ tv ++ "); "
                 | (tv, (_, val)) <- zip tmpVars fieldExprs ]
-              namesArr = "(const char*[]){" ++ intercalate ", " [cStringLit nm | (nm, _) <- fieldExprs] ++ "}"
               fieldsArr = "(MiVal[]){" ++ intercalate ", " tmpVars ++ "}"
+          namesArr <- internShape st (map fst fieldExprs)
           pure $ "({ " ++ stmts ++
                  "mi_gc_root_count -= " ++ show n ++ "; " ++
-                 "mi_make_rec(" ++ tagVar ++ ", " ++ show n ++
+                 "mi_make_rec_s(" ++ tagVar ++ ", " ++ show n ++
                  ", " ++ namesArr ++ ", " ++ fieldsArr ++ "); })"
         else do
-          let namesArr = "(const char*[]){" ++ intercalate ", " [cStringLit nm | (nm, _) <- fieldExprs] ++ "}"
-              fieldsArr = "(MiVal[]){" ++ intercalate ", " [val | (_, val) <- fieldExprs] ++ "}"
-          pure $ "mi_make_rec(" ++ tagVar ++ ", " ++ show n ++
+          namesArr <- internShape st (map fst fieldExprs)
+          let fieldsArr = "(MiVal[]){" ++ intercalate ", " [val | (_, val) <- fieldExprs] ++ "}"
+          pure $ "mi_make_rec_s(" ++ tagVar ++ ", " ++ show n ++
                  ", " ++ namesArr ++ ", " ++ fieldsArr ++ ")"
 
 nExprToC0 st (FieldAccess e field) = do
@@ -835,7 +855,7 @@ nAltToC st scrutVar (Alt pat guard body) = do
 tagMatchCond :: String -> String -> String
 tagMatchCond scrutVar tagVar =
   scrutVar ++ ".type == MI_RECORD && (" ++ scrutVar ++ ".as.rec.tag == " ++ tagVar ++
-  " || strcmp(" ++ scrutVar ++ ".as.rec.tag, " ++ tagVar ++ ") == 0)"
+  " || (" ++ scrutVar ++ ".as.rec.tag[0] == " ++ tagVar ++ "[0] && strcmp(" ++ scrutVar ++ ".as.rec.tag, " ++ tagVar ++ ") == 0))"
 
 -- | Convert a pattern to a C condition expression + list of variable bindings.
 -- Uses interned tags for pointer comparison instead of strcmp.
@@ -1056,7 +1076,9 @@ emitFlatFn st name allParams innerBody = do
       ]
 
   -- Check if body is self-recursive
-  let isSelfRec = Set.member name bodyFvs
+  -- (the loop is only needed for a self-call in tail position: fib n calls
+  -- itself twice but never as its result, and needs no loop setup)
+  let isSelfRec = Set.member name bodyFvs && hasSelfTailCall name (length allParams) innerBody
 
   -- Emit forward declaration so thunks generated during body compilation
   -- can reference this flat function (they're emitted before the definition)
@@ -1524,6 +1546,16 @@ allTailCalls funcName nparams body = tailCheck body
 -- | Compile a loop body with tail calls as gotos.
 -- In tail position, self-calls update loop vars and goto the label.
 -- In non-tail position, falls through to normal nExprToC.
+-- | Whether the body calls the function (saturated) in a tail position, as
+-- nTailBodyToC turns into a loop.
+hasSelfTailCall :: Text -> Int -> Expr -> Bool
+hasSelfTailCall name nparams = go
+  where
+    go e | Just args <- matchCallChain name e, length args == nparams = True
+    go (Case _ alts) = any (\(Alt _ _ b) -> go b) alts
+    go (With b _) = go b
+    go _ = False
+
 nTailBodyToC :: NCGState -> Text -> Int -> [String] -> String -> Expr -> IO String
 nTailBodyToC st funcName nparams paramVars label expr
   -- Tail call: deep-copy args, reset arena, copy to arena, goto
@@ -1639,7 +1671,7 @@ emitBindings st0 bindings = do
         bodyFvs = exprFreeVars bodyExpr
         otherBindings = Set.delete (bindName b) bindingNames
         hasMutualRefs = not (Set.null (Set.intersection bodyFvs otherBindings))
-    if length allParams >= 2 && bindDomain b /= Lazy && not hasMutualRefs
+    if length allParams >= 1 && bindDomain b /= Lazy && not hasMutualRefs
       then do caps <- emitFlatFn st (bindName b) allParams innerBody
               pure [(bindName b, caps)]
       else pure []
@@ -1932,7 +1964,7 @@ nativeNamespaceToC st hidden allBindings = do
     let bodyExpr = if null (bindParams b) then bindBody b
                    else foldr Lam (bindBody b) (bindParams b)
         (allParams, _innerBody) = unwrapLams bodyExpr
-    if length allParams >= 2 && bindDomain b /= Lazy
+    if length allParams >= 1 && bindDomain b /= Lazy
       then do caps <- emitFlatFn st' (bindName b) allParams _innerBody
               pure [(bindName b, caps)]
       else pure []

@@ -1,0 +1,8 @@
+-- A module's public functions use its private helpers freely
+lib = import "lib/private_mod.mi"
+{answer; bumpAll} = import "lib/private_mod.mi"
+main world =
+  world.io.println lib.answer
+  world.io.println answer
+  world.io.println (bumpAll [1, 2, 3])
+  world.io.println (lib.bumpAll [10])

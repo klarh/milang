@@ -39,6 +39,13 @@ int milang_stat(const char *path, int64_t *size, int *kind, double *mtime) {
   return milang_sys_stat(path, size, kind, mtime);
 }
 int milang_mkdirs(const char *path) { return milang_sys_mkdirs(path); }
+/* process.run for the interpreter: see milang_sys_run. */
+int milang_run(char *const *argv, const char *cwd, char *const *env,
+               const char *in, size_t inlen,
+               char **out, size_t *outlen, char **err, size_t *errlen,
+               int *status, const char **msg) {
+  return milang_sys_run(argv, cwd, env, in, inlen, out, outlen, err, errlen, status, msg);
+}
 /* Directory listing: names joined with NUL bytes, total length in *len.
  * Returns NULL on error; the caller frees with free(). */
 char *milang_list_dir(const char *path, int *len) {

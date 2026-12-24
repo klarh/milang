@@ -4,14 +4,15 @@
 -- cbits/milang_prim.c), so compiled and interpreted programs agree.
 module Core.Sys
   ( sysTimeNow, sysTimeMonotonic, sysSleep
-  , sysRandomBytes, sysStat, sysMkdirs, sysListDir
+  , sysRandomBytes, sysStat, sysMkdirs, sysListDir, sysRun
   ) where
 
 import qualified Data.ByteString as BS
 import Data.Int (Int64)
-import Foreign.C.String (CString)
-import Foreign.C.Types (CDouble(..), CInt(..))
+import Foreign.C.String (CString, peekCString)
+import Foreign.C.Types (CDouble(..), CInt(..), CSize(..))
 import Foreign.Marshal.Alloc (alloca, allocaBytes, free)
+import Foreign.Marshal.Array (withArray0)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (peek)
 import Data.Word (Word8)
@@ -23,6 +24,9 @@ foreign import ccall unsafe "milang_random_bytes" c_random_bytes :: Ptr Word8 ->
 foreign import ccall unsafe "milang_stat" c_stat :: CString -> Ptr Int64 -> Ptr CInt -> Ptr CDouble -> IO CInt
 foreign import ccall unsafe "milang_mkdirs" c_mkdirs :: CString -> IO CInt
 foreign import ccall unsafe "milang_list_dir" c_list_dir :: CString -> Ptr CInt -> IO CString
+foreign import ccall safe "milang_run" c_run
+  :: Ptr CString -> CString -> Ptr CString -> CString -> CSize
+  -> Ptr CString -> Ptr CSize -> Ptr CString -> Ptr CSize -> Ptr CInt -> Ptr CString -> IO CInt
 
 sysTimeNow :: IO Double
 sysTimeNow = realToFrac <$> c_time_now
@@ -60,3 +64,36 @@ sysListDir path = BS.useAsCString path $ \cs -> alloca $ \pLen -> do
     bytes <- BS.packCStringLen (out, fromIntegral len)  -- copies now, before free
     free out
     pure (Just (filter (not . BS.null) (BS.split 0 bytes)))
+
+-- | Run a program directly (no shell): argv (program first), working
+-- directory, extra "NAME=value" environment entries and standard input.
+-- Right (status, stdout, stderr) once it ran, or Left why it could not start.
+sysRun :: [BS.ByteString] -> Maybe BS.ByteString -> Maybe [BS.ByteString] -> BS.ByteString
+       -> IO (Either String (Int, BS.ByteString, BS.ByteString))
+sysRun argv cwd env input =
+  withCStrings argv $ \pArgv ->
+  maybeCString cwd $ \pCwd ->
+  maybeCStrings env $ \pEnv ->
+  BS.useAsCStringLen input $ \(pIn, inLen) ->
+  alloca $ \pOut -> alloca $ \pOutLen -> alloca $ \pErr -> alloca $ \pErrLen ->
+  alloca $ \pStatus -> alloca $ \pMsg -> do
+    r <- c_run pArgv pCwd pEnv pIn (fromIntegral inLen) pOut pOutLen pErr pErrLen pStatus pMsg
+    if r /= 0 then Left <$> (peek pMsg >>= peekCString) else do
+      out <- takeBuf pOut pOutLen
+      err <- takeBuf pErr pErrLen
+      status <- peek pStatus
+      pure (Right (fromIntegral status, out, err))
+  where
+    takeBuf p pl = do
+      buf <- peek p
+      len <- peek pl
+      bytes <- BS.packCStringLen (buf, fromIntegral len)
+      free buf
+      pure bytes
+    withCStrings ss k = go ss []
+      where go [] acc = withArray0 nullPtr (reverse acc) k
+            go (x:xs) acc = BS.useAsCString x $ \c -> go xs (c : acc)
+    maybeCString Nothing k = k nullPtr
+    maybeCString (Just s) k = BS.useAsCString s k
+    maybeCStrings Nothing k = k nullPtr
+    maybeCStrings (Just ss) k = withCStrings ss k

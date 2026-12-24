@@ -2,7 +2,7 @@
 module Core.Reduce
   ( reduce, reduceProgram, reduceWithEnv, Env, emptyEnv, builtinEnv
   , Warning(..), warnings
-  , exprFreeVars, patVars, exprSize, isIfCase
+  , exprFreeVars, patVars, exprSize, isIfCase, isPrivateName
   , envInsert, envMap, envLookup
   , substExpr
   , nativeBuiltinNames
@@ -17,7 +17,7 @@ import qualified Data.Set as Set
 import Data.Graph (stronglyConnComp, SCC(..))
 import Data.List (isPrefixOf, foldl')
 import Text.Read (readMaybe)
-import Data.Char (isDigit, isUpper, ord)
+import Data.Char (isAlpha, isDigit, isUpper, ord)
 import Data.Text.Encoding (encodeUtf8, decodeUtf8')
 import Data.Bits (xor)
 
@@ -44,6 +44,10 @@ data Env = Env
   , envTraits :: !(Map.Map Text Expr) -- trait annotations (:~ domain)
   , envWarns  :: ![Warning]           -- accumulated warnings/errors
   , envRecUnrolls :: !(Map.Map Text Int)  -- per-function recursive unroll count
+  , envInlined :: !Bool                 -- reducing an inlined copy of a function
+                                        -- body (checked where it is defined)
+  , envSpine :: Maybe Text              -- the function being unrolled over a
+                                        -- list of known length, if any
   , envFVCache :: Set.Set Text          -- free vars of values ever inserted (a
                                         -- superset of those of envMap's values;
                                         -- lazy, for capture checks)
@@ -56,7 +60,7 @@ data Warning
   deriving (Show)
 
 emptyEnv :: Env
-emptyEnv = Env Map.empty Set.empty Set.empty Set.empty Map.empty Map.empty [] Map.empty Set.empty
+emptyEnv = Env Map.empty Set.empty Set.empty Set.empty Map.empty Map.empty [] Map.empty False Nothing Set.empty
 
 -- | Initial env with Builtin entries for all builtin names.
 -- When the prelude is evaluated, its definitions override these entries.
@@ -141,6 +145,35 @@ maxRecArgSize = 64
 -- budget since the recursion is bounded by the (finite) input data.
 maxSpliceUnrolls :: Int
 maxSpliceUnrolls = 64
+
+-- | The parameters a function's body matches on directly (x -> ...).
+matchedParams :: Expr -> Set.Set Text
+matchedParams fn = go (snd (collectLams fn))
+  where
+    go (Case (Name p) _) = Set.singleton p
+    go (With b _) = go b
+    go _ = Set.empty
+
+-- | Size limit of a recursive function unrolled over a list of known length
+-- (fold, reverse, concat and the like are well below it).
+maxSpineFnSize :: Int
+maxSpineFnSize = 120
+
+-- | Length limit of such a list.
+maxSpineLen :: Int
+maxSpineLen = 4
+
+-- | A short list whose spine (Cons cells ending in Nil) is known at compile
+-- time, whatever its elements. The empty list counts only when asked
+-- (within an unrolling it already started: the last step of fold f z [x]).
+knownSpine :: Bool -> Expr -> Bool
+knownSpine allowNil = go (0 :: Int)
+  where
+    go 0 (With r _) = go 0 r
+    go k (Record "Nil" _) = k > 0 || allowNil
+    go k (Record "Cons" bs) | k < maxSpineLen =
+      maybe False (go (k + 1)) (lookup "tail" [ (bindName b, bindBody b) | b <- bs ])
+    go _ _ = False
 
 -- | Check whether an expression tree contains Splice nodes.
 -- Splices inside Quote are excluded — they are resolved by the Quote
@@ -450,7 +483,19 @@ reduceD d env (App f x) =
                 effMaxUnrolls = if hasSplice then maxSpliceUnrolls
                                              else maxRecUnrolls
                 closedCall = foldl App (Name n) args'
-                canUnroll = all isConcrete args' && d >= minRecDepth
+                concreteArgs = all isConcrete args'
+                -- A list whose length is known (its elements need not be:
+                -- concat [x] acc, fold f z [a, b]) also drives the
+                -- recursion to its end; such an unrolling is kept only if
+                -- it does end (see below).
+                -- (only small functions: speculating on a big one, whose
+                -- body has recursive calls of its own, multiplies the work)
+                spineArgs = not concreteArgs && exprSize fn <= maxSpineFnSize
+                              && maybe True (== n) (envSpine env)
+                              && any (\(p, a) -> knownSpine (unrolls > 0) a && p `Set.member` matchedParams fn)
+                                     (zip (fst (collectLams fn)) args')
+                              && not (any (hasEffect env) args')
+                canUnroll = (concreteArgs || spineArgs) && d >= minRecDepth
                               && unrolls < effMaxUnrolls
                               && (hasSplice || argSz <= maxRecArgSize)
             in case (if all isConcrete args' && not hasSplice then evalConstCall env closedCall else Nothing) of
@@ -476,7 +521,9 @@ reduceD d env (App f x) =
                         env' = (foldl (\e (p, a) -> envInsert p a e) env
                                       (zip applyParams' applyArgs))
                                  { envRecUnrolls = Map.insertWith (+) n 1
-                                                     (envRecUnrolls env) }
+                                                     (envRecUnrolls env)
+                                 , envSpine = if spineArgs then Just n else envSpine env
+                                 , envInlined = True }
                         d' = d - nApply
                         result = if nApply < length args'
                            then let base = reduceD d' env' body'
@@ -492,6 +539,8 @@ reduceD d env (App f x) =
                     -- residual call: the same run-time work in more code.
                     -- Splice functions must always unroll.
                     in if hasSplice || isConcrete result
+                            || (spineArgs && not (n `Set.member` exprFreeVars result)
+                                && exprSize result <= 4 * exprSize closedCall + 64)
                          then result
                          else foldl App (Name n) args'
                else if hasSplice && unrolls >= effMaxUnrolls
@@ -558,11 +607,9 @@ reduceD d env (Lam p b)
     in Lam ("#" <> fresh) (reduceD d env' b')
   -- Regular params: alpha-rename if the param could be captured
   | otherwise =
-    let bodyFVs = Set.delete p (exprFreeVars b)
-        envCapturesP = any (\fv -> case envLookup fv env of
-          Just v  -> p `Set.member` exprFreeVars v
-          Nothing -> False) (Set.toList bodyFVs)
-        needsRename = p `Map.member` envMap env || envCapturesP
+    -- (p free in a value in env: envFVCache holds the free variables of
+    -- every value in env, so this needs no walk over the body's names)
+    let needsRename = p `Map.member` envMap env || p `Set.member` envFVCache env
     in if needsRename
        then let allNames = Set.union (Map.keysSet (envMap env)) (exprAllVars b)
                 fresh = freshName p allNames
@@ -635,7 +682,9 @@ reduceD d env (Namespace bindings) =
 reduceD d env (Case scrut alts) =
   let scrut' = forceThunk d env (reduceD d env scrut)
   in if isResidual scrut'
-     then case scrut of
+     then case knownCase d env scrut' alts of
+      Just r -> r
+      Nothing -> case scrut of
        -- When the scrutinee is a name from env and ANY alt body references it,
        -- shadow the name with a fresh binding to prevent double evaluation.
        -- For non-let-bound names (e.g. lambda params bound to FFI calls),
@@ -762,8 +811,16 @@ evalBindings d env bindings =
       -- Type and trait checking integrated into the unified reducer
       -- Use original bindings (not expanded) for type checking to avoid
       -- expandUnion constructor bindings overriding detectUnion arity-0 types
-      typeWarns  = typeCheckBindings env2 bindings
-      traitWarns = traitCheckBindings env2 expanded
+      -- (an inlined copy of a function body was checked where the function
+      -- is defined: checking every copy again repeats the work per call)
+      -- (nor does a block the compiler made, or one of the prelude and the
+      -- bundled std modules: no binding from the program's own files)
+      fromProgram b = case bindPos b of
+        Just pos -> not ("<" `isPrefixOf` srcFile pos)
+        Nothing -> False
+      unchecked = envInlined env || not (any fromProgram bindings)
+      typeWarns  = if unchecked then [] else typeCheckBindings env2 bindings
+      traitWarns = if unchecked then [] else traitCheckBindings env2 expanded
       env3 = foldl (\e w -> envAddWarning w e) env2 (typeWarns ++ traitWarns)
   in env3
 
@@ -1193,6 +1250,11 @@ reduceFieldAccess (Record _ bs) field =
     readMaybeInt t = case reads (T.unpack t) of
       [(n, "")] -> Just n
       _ -> Nothing
+reduceFieldAccess (Namespace bs) field
+  -- a module's _-prefixed bindings are its own: not readable from outside
+  -- (its functions reach them by name, never through a field)
+  | isPrivateName field, any ((== field) . bindName) bs =
+      Error (field <> " is private to its module (names starting with _ are not exported)")
 reduceFieldAccess (Namespace bs) field =
   let valueBs = [b | b <- bs, bindDomain b == Value || bindDomain b == Lazy]
   in case [(wrapLambda (bindParams b) (bindBody b)) | b <- valueBs, bindName b == field] of
@@ -1228,6 +1290,12 @@ reduceFieldAccess (App (App (App sf r) (StringLit f)) v) field
     atomic (App (App (App sf' x) (StringLit _)) y) = isSetField sf' && atomic x && atomic y
     atomic x = isConcrete x
 reduceFieldAccess e field = FieldAccess e field
+
+-- | A module-private name: _ then a letter (_0, _1 are tuple positions).
+isPrivateName :: Text -> Bool
+isPrivateName n = case T.uncons n of
+  Just ('_', rest) -> maybe False (\(c, _) -> isAlpha c) (T.uncons rest)
+  _ -> False
 
 -- | Compute transitive closure of namespace binding dependencies.
 -- Given a set of directly needed names and the full set of namespace names,
@@ -1323,6 +1391,106 @@ reduceCase d env scrut (Alt pat mGuard body : rest) =
             IntLit 0 -> reduceCase d env scrut rest
             IntLit _ -> reduceD d env' body'
             _        -> reduceCase d env scrut rest
+
+-- | Resolve a match on a value that is only partly known: a constructor
+-- whose fields are not all known (Cons x Nil with x unknown), or a match
+-- whose branches all give known constructors (case of case: default d
+-- (head xs) becomes one match on xs). Nothing when it must stay a runtime
+-- match. Fields that run effects are never dropped or duplicated.
+knownCase :: Int -> Env -> Expr -> [Alt] -> Maybe Expr
+knownCase d env scrut alts = case scrut of
+  Record _ bs | not (any (hasEffect env . bindBody) bs) -> pick alts
+  -- a constructor under let bindings (from an earlier known match)
+  With inner@(Record _ _) lets
+    | all (\b -> bindDomain b == Value && not (hasEffect env (bindBody b))) lets
+    , let names = Set.fromList (map bindName lets)
+    , Set.null (Set.intersection names (Set.union (altsFreeVars alts) (envFVCache env)))
+    , not (any (\n -> Map.member n (envMap env)) (Set.toList names))
+    -> let env' = foldl (\e b -> (envInsert (bindName b) (Name (bindName b)) e)
+                                   { envLetBound = Set.insert (bindName b) (envLetBound e) }) env lets
+       in (\r -> With r lets) <$> knownCase d env' inner alts
+  Case inner innerAlts
+    | length innerAlts <= 8
+    , all (\(Alt _ _ b) -> isKnownShape b) innerAlts
+    , let pvs = Set.unions [ patVars p | Alt p _ _ <- innerAlts ]
+    , Set.null (Set.intersection pvs (Set.union (altsFreeVars alts) (envFVCache env)))
+    -> do
+      alts' <- mapM (\(Alt p g b) ->
+                 let envP = Set.foldl' (flip envDelete) env (patVars p)
+                 in Alt p g <$> knownCase d envP b alts) innerAlts
+      pure (Case inner alts')
+  _ -> Nothing
+  where
+    pick [] = Nothing
+    pick (Alt p g body : rest) = case matchKnown p scrut of
+      KNo -> pick rest
+      KYes | Nothing <- g, Just binds <- matchPat p scrut -> Just (bindFields binds body)
+      _ -> Nothing
+    -- The pattern's variables get fresh names; a known field is substituted,
+    -- any other is let-bound (a name the reducer leaves in place must be
+    -- bound at run time).
+    bindFields binds body =
+      let taken0 = Set.unions [ Map.keysSet (envMap env), envFVCache env, exprAllVars body
+                              , Set.unions (map (exprAllVars . snd) binds) ]
+          (named, _) = foldl (\(acc, taken) (n, v) ->
+                          let f = freshName n taken
+                          in (acc ++ [(n, f, v)], Set.insert f taken)) ([], taken0) binds
+          body' = foldl (\e (n, f, _) -> substExpr n (Name f) e) body named
+          env' = foldl (\e (_, f, v) ->
+                   if substitutable v
+                     then (envInsert f v e) { envLetBound = Set.delete f (envLetBound e) }
+                     else (envInsert f (Name f) e) { envLetBound = Set.insert f (envLetBound e) })
+                   env named
+          result = reduceD d env' body'
+          lets = [ Binding Value f [] v Nothing
+                 | (_, f, v) <- named, not (substitutable v), f `Set.member` exprFreeVars result ]
+      in if null lets then result else With result lets
+    substitutable v = isConcrete v || case v of { Name _ -> True; _ -> False }
+    isKnownShape e = case e of
+      Record _ _ -> True
+      With r@(Record _ _) _ -> isKnownShape r
+      Case _ as -> all (\(Alt _ _ b) -> isKnownShape b) as
+      _ -> not (isResidual e)
+    altsFreeVars as = Set.unions
+      [ Set.difference (Set.union (exprFreeVars b) (maybe Set.empty exprFreeVars g)) (patVars p)
+      | Alt p g b <- as ]
+
+data KnownMatch = KYes | KNo | KUnknown
+
+-- | Whether a pattern matches a partly known value: certainly, certainly
+-- not, or only known at runtime.
+matchKnown :: Pat -> Expr -> KnownMatch
+matchKnown PWild _ = KYes
+matchKnown (PVar _) _ = KYes
+matchKnown (PRec tag fields) (Record rtag bs)
+  | T.null tag || tag == rtag = allOf
+      [ case [ bindBody b | b <- bs, bindName b == fname ] of
+          (v:_) -> matchKnown fp v
+          [] -> case T.stripPrefix "_" fname >>= readMaybe . T.unpack of
+            Just idx | (idx :: Int) >= 0, idx < length bs -> matchKnown fp (bindBody (bs !! idx))
+            _ -> KNo
+      | (fname, fp) <- fields ]
+  | otherwise = KNo
+matchKnown (PList [] Nothing) (Record t _) = if t == "Nil" then KYes else KNo
+matchKnown (PList (p:ps) r) (Record "Cons" bs) =
+  case ([ bindBody b | b <- bs, bindName b == "head" ], [ bindBody b | b <- bs, bindName b == "tail" ]) of
+    (h:_, t:_) -> allOf [matchKnown p h, matchKnown (PList ps r) t]
+    _ -> KNo
+matchKnown (PList (_:_) _) (Record _ _) = KNo
+matchKnown (PList [] (Just _)) _ = KYes
+matchKnown p e
+  | isResidual e = KUnknown
+  | otherwise = maybe KNo (const KYes) (matchPat p e)
+
+allOf :: [KnownMatch] -> KnownMatch
+allOf ms
+  | any isNo ms = KNo
+  | all isYes ms = KYes
+  | otherwise = KUnknown
+  where isNo KNo = True
+        isNo _ = False
+        isYes KYes = True
+        isYes _ = False
 
 matchPat :: Pat -> Expr -> Maybe [(Text, Expr)]
 matchPat PWild _ = Just []
@@ -1642,11 +1810,14 @@ expandSpreads bs = concatMap expand bs
             -- Internal bindings with unique prefixed names (only for renameable)
             internalBs = concatMap (mkInternal ren nsNames) ns
             -- Alias bindings: concat = Name "_S123_concat"
+            -- (a module's private names are not spread into scope; the
+            -- prelude's are, since the compiler's rewrites name them)
             aliasBs = [Binding (bindDomain d) (bindName d) []
                          (Name (prefix <> bindName d)) (bindPos d)
                       | d <- ns
                       , bindDomain d `elem` [Value, Lazy]
-                      , shouldRename (bindName d)]
+                      , shouldRename (bindName d)
+                      , expr == Name "_prelude" || not (isPrivateName (bindName d))]
             -- Bindings that are NOT renamed: types/constructors + non-value
             passThroughBs = [d | d <- ns
                             , bindDomain d `notElem` [Value, Lazy]
@@ -3035,6 +3206,7 @@ worldCapabilities =
   , (["random", "bytes"],       Set.singleton "random")
   , (["random", "seed"],        Set.singleton "random")
   , (["process", "exec"],       Set.singleton "process")
+  , (["process", "run"],        Set.singleton "process")
   , (["process", "exit"],       Set.singleton "process")
   , (["getEnv"],                Set.singleton "env")
   , (["argv"],                  Set.empty)
@@ -3325,24 +3497,22 @@ formatEffects es
 -- | Apply a lambda by binding its parameter to the argument (the general
 -- case of reduceApp).
 reduceAppLam :: Int -> Env -> Text -> Expr -> Expr -> Expr
-reduceAppLam d env p body arg =
-  let d' = d - 1
+reduceAppLam d env0 p body arg =
+  let env = env0 { envInlined = True }
+      d' = d - 1
       argFVs = exprFreeVars arg
       -- When the arg is a CFunction call, bind it via With so the Name handler's
       -- isCFunctionCall guard doesn't produce a dangling Name reference.
       needsLetBind = isCFunctionCall arg && not (isPureTrait p env)
-      -- Check if overwriting p in env would capture vars in env-stored lambdas
-      bodyFVs = exprFreeVars body
-      envCapturesP = any (\fv -> case envLookup fv env of
-        Just v  -> p `Set.member` exprFreeVars v
-        Nothing -> False) (Set.toList bodyFVs)
       -- Check if p appears free in any env value.  Adding p to the env
       -- would silently re-bind those occurrences (dynamic scope leak).
       -- Example: env has  a_0 → Name "a"  from an earlier alpha-rename.
       -- If we now insert  a → acc  without renaming, lookups of a_0 chain
       -- through Name "a" and land on acc instead of the outer free variable.
       envValsCaptureP = p `Set.member` envFVCache env
-      needsRename = p `Set.member` argFVs || envCapturesP || envValsCaptureP
+      -- (this also covers the values of the body's free names: envFVCache
+      -- includes the free variables of every value in env)
+      needsRename = envValsCaptureP || p `Set.member` argFVs
   in if needsRename
      -- Param name collides — alpha-rename to avoid capture
      then let allNames = Set.unions [argFVs, exprAllVars body, Map.keysSet (envMap env)]

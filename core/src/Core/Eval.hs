@@ -537,6 +537,7 @@ buildWorld argv = VRec "_world_"
       ])
   , ("process", VRec "_process_"
       [ ("exec", ioFn2 "process.exec" execV)
+      , ("run", ioFn "process.run" runV)
       , ("exit", ioFn "process.exit" $ \c -> do
             v <- forceV c
             code <- case v of
@@ -605,6 +606,38 @@ execV c a = do
     quoteArg s
       | isWin = BS.concat [" \"", BS.intercalate "\\\"" (BC.split '"' s), "\""]
       | otherwise = BS.concat [" '", BS.intercalate "'\\''" (BC.split '\'' s), "'"]
+    listItems v0 = do
+      v <- forceV v0
+      case v of
+        VRec "Cons" ((_, h) : (_, t) : _) -> (h :) <$> listItems t
+        _ -> pure []
+
+-- | run (cmd = ...; args = [...]; stdin = ...; cwd = ...; env = ["K=v"]):
+-- the program run directly, no shell (runtime/milang_sys.c does the work
+-- for both backends).
+runV :: Value -> IO Value
+runV spec0 = do
+  spec <- forceV spec0
+  fields <- case spec of
+    VRec _ fs -> pure fs
+    _ -> failV ("type error: process.run expects a record (cmd = ...; args = [...]), got " <> typeName spec)
+  let field n = traverse forceV (lookup n fields)
+      str what v = expectStr ("process.run " <> what) v
+      strs what v = listItems v >>= mapM (str what)
+  cmd <- field "cmd" >>= maybe (failV "process.run: the record needs a cmd field") (str "cmd")
+  args <- field "args" >>= maybe (pure []) (strs "args")
+  input <- field "stdin" >>= maybe (pure BS.empty) (str "stdin")
+  cwd <- field "cwd" >>= traverse (str "cwd")
+  env <- field "env" >>= traverse (strs "env")
+  forM_ (concat env) $ \e -> unless (BC.elem '=' e) $
+    failV ("process.run: env entries are \"NAME=value\", got \"" <> TE.decodeUtf8With TEE.lenientDecode e <> "\"")
+  hFlush stdout
+  r <- sysRun (cmd : args) cwd env input
+  pure $ case r of
+    Left msg -> mkErr (BC.pack msg <> ": " <> cmd)
+    Right (status, out, err) -> mkOk (VRec ""
+      [ ("status", VInt (fromIntegral status)), ("stdout", VStr out), ("stderr", VStr err) ])
+  where
     listItems v0 = do
       v <- forceV v0
       case v of

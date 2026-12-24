@@ -1,6 +1,6 @@
 # Imports & Modules
 
-Every `.mi` file is a module. Importing a module evaluates it and returns a record containing all of its top-level bindings. You bind that record to a name and access its members with dot notation — no special export lists or visibility modifiers.
+Every `.mi` file is a module. Importing a module evaluates it and returns a record containing its top-level bindings (all but the [private](#visibility) `_`-prefixed ones). You bind that record to a name and access its members with dot notation — no special export lists or visibility modifiers.
 
 ## Local Imports
 
@@ -105,4 +105,18 @@ If two modules both import the same third module, it is loaded and evaluated onl
 
 ## Visibility
 
-All top-level bindings in a `.mi` file are exported — there is no private/public distinction. If you want to signal that a binding is an internal helper, use a naming convention such as an underscore prefix (`_helper`), but the compiler does not enforce this.
+A module exports its top-level bindings, except those whose names start
+with an underscore and a letter (`_helper`), which are private to it. The
+module's own functions use them freely, but reading one from outside, as
+`m._helper` or through `{_helper} = import "m.mi"`, is a compile error:
+
+```milang
+-- lib.mi
+_scale = 10
+scaled x = x * _scale     -- exported; uses the private _scale
+
+-- main.mi
+lib = import "lib.mi"
+a = lib.scaled 4          -- 40
+b = lib._scale            -- error: lib._scale is private to its module
+```

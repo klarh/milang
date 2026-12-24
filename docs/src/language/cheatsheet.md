@@ -182,6 +182,7 @@ main world =
   exists = world.fs.read.exists "f"     -- check file exists (1 or 0)
   world.fs.write.remove "f"             -- delete file
   result = world.process.exec "ls" ["-l"]  -- run command: Ok stdout / Err msg
+  ran = world.process.run (cmd = "ls"; args = ["-l"])  -- Ok (status; stdout; stderr)
   world.process.exit 1                  -- exit with code
   args = world.argv                     -- command-line args (list)
   val = world.getEnv "PATH"             -- Just value, or Nothing

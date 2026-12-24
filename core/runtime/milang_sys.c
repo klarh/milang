@@ -27,6 +27,11 @@ BOOLEAN NTAPI SystemFunction036(PVOID buffer, ULONG len);
 #include <unistd.h>
 #include <dirent.h>
 #include <stdio.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
+extern char **environ;
 #endif
 
 /* Seconds since the Unix epoch (wall clock). */
@@ -199,4 +204,135 @@ static int milang_sys_fmath2(int op, double x, double y, double *out) {
   default: return -1;
   }
   return 0;
+}
+
+/* Run a program directly (no shell): argv[0] is looked up on PATH and the
+ * arguments reach it exactly as given. in/inlen is written to its standard
+ * input; its standard output and error are collected into malloc'd buffers
+ * (*out, *err, caller frees). cwd (or NULL) is its working directory and env
+ * (NULL-terminated "NAME=value" strings, or NULL) is added to the inherited
+ * environment, replacing variables of the same names. Returns 0 with
+ * *status set to the exit code (128 + n when killed by signal n), or -1
+ * with a static message in *msg when the program could not be started. */
+typedef struct { char *buf; size_t len, cap; } milang_sys_buf;
+static void milang_sys_buf_add(milang_sys_buf *b, const char *s, size_t n) {
+  if (b->len + n + 1 > b->cap) {
+    while (b->len + n + 1 > b->cap) b->cap = b->cap ? b->cap * 2 : 4096;
+    b->buf = (char *)realloc(b->buf, b->cap);
+  }
+  memcpy(b->buf + b->len, s, n); b->len += n; b->buf[b->len] = 0;
+}
+static int milang_sys_run(char *const *argv, const char *cwd, char *const *env,
+                          const char *in, size_t inlen,
+                          char **out, size_t *outlen, char **err, size_t *errlen,
+                          int *status, const char **msg) {
+  *out = NULL; *err = NULL; *outlen = 0; *errlen = 0; *status = -1;
+#ifdef _WIN32
+  (void)argv; (void)cwd; (void)env; (void)in; (void)inlen;
+  *msg = "process.run is not supported on Windows yet";
+  return -1;
+#else
+  int pin[2], pout[2], perr[2], pfail[2];
+  if (pipe(pin) != 0) { *msg = "cannot create pipe"; return -1; }
+  if (pipe(pout) != 0) { close(pin[0]); close(pin[1]); *msg = "cannot create pipe"; return -1; }
+  if (pipe(perr) != 0) {
+    close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]);
+    *msg = "cannot create pipe"; return -1;
+  }
+  if (pipe(pfail) != 0) {
+    close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]); close(perr[0]); close(perr[1]);
+    *msg = "cannot create pipe"; return -1;
+  }
+  fcntl(pfail[1], F_SETFD, FD_CLOEXEC);
+  /* the child's environment, built here: between fork and exec the child
+   * may only make async-signal-safe calls (the parent can have threads) */
+  char **cenv = NULL;
+  if (env) {
+    size_t ne = 0, nx = 0;
+    while (environ[ne]) ne++;
+    while (env[nx]) nx++;
+    cenv = (char **)malloc((ne + nx + 1) * sizeof(char *));
+    size_t k = 0;
+    for (size_t i = 0; i < ne; i++) {
+      const char *eq = strchr(environ[i], '=');
+      size_t nl = eq ? (size_t)(eq - environ[i]) : strlen(environ[i]);
+      int replaced = 0;
+      for (size_t j = 0; j < nx && !replaced; j++)
+        replaced = strncmp(env[j], environ[i], nl) == 0 && env[j][nl] == '=';
+      if (!replaced) cenv[k++] = environ[i];
+    }
+    for (size_t j = 0; j < nx; j++) cenv[k++] = env[j];
+    cenv[k] = NULL;
+  }
+  fflush(stdout); fflush(stderr);
+  pid_t pid = fork();
+  if (pid < 0) {
+    close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]);
+    close(perr[0]); close(perr[1]); close(pfail[0]); close(pfail[1]);
+    free(cenv);
+    *msg = "cannot fork"; return -1;
+  }
+  if (pid == 0) {
+    dup2(pin[0], 0); dup2(pout[1], 1); dup2(perr[1], 2);
+    close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]);
+    close(perr[0]); close(perr[1]); close(pfail[0]);
+    int code = 0;
+    if (cwd && chdir(cwd) != 0) code = 1;
+    if (!code && cenv) environ = cenv;
+    if (!code) { execvp(argv[0], argv); code = 2; }
+    (void)!write(pfail[1], &code, sizeof code);
+    _exit(127);
+  }
+  close(pin[0]); close(pout[1]); close(perr[1]); close(pfail[1]);
+  free(cenv);
+  /* writing to a program that exited must not kill us with SIGPIPE */
+  struct sigaction ign, old;
+  memset(&ign, 0, sizeof ign); ign.sa_handler = SIG_IGN; sigemptyset(&ign.sa_mask);
+  sigaction(SIGPIPE, &ign, &old);
+  milang_sys_buf ob = {0}, eb = {0};
+  size_t written = 0;
+  int fin = pin[1], fo = pout[0], fe = perr[0];
+  if (inlen == 0) { close(fin); fin = -1; }
+  while (fin >= 0 || fo >= 0 || fe >= 0) {
+    struct pollfd fds[3]; int n = 0;
+    if (fin >= 0) { fds[n].fd = fin; fds[n].events = POLLOUT; n++; }
+    if (fo >= 0) { fds[n].fd = fo; fds[n].events = POLLIN; n++; }
+    if (fe >= 0) { fds[n].fd = fe; fds[n].events = POLLIN; n++; }
+    if (poll(fds, (nfds_t)n, -1) < 0) { if (errno == EINTR) continue; break; }
+    for (int i = 0; i < n; i++) {
+      if (!fds[i].revents) continue;
+      if (fds[i].fd == fin) {
+        ssize_t w = write(fin, in + written, inlen - written);
+        if (w > 0) written += (size_t)w;
+        if (w < 0 && errno != EINTR && errno != EAGAIN) written = inlen;
+        if (written >= inlen) { close(fin); fin = -1; }
+      } else {
+        char tmp[65536];
+        ssize_t r = read(fds[i].fd, tmp, sizeof tmp);
+        if (r > 0) milang_sys_buf_add(fds[i].fd == fo ? &ob : &eb, tmp, (size_t)r);
+        else if (r == 0 || (errno != EINTR && errno != EAGAIN)) {
+          close(fds[i].fd);
+          if (fds[i].fd == fo) fo = -1; else fe = -1;
+        }
+      }
+    }
+  }
+  if (fin >= 0) close(fin);
+  sigaction(SIGPIPE, &old, NULL);
+  int failcode = 0;
+  ssize_t fr = read(pfail[0], &failcode, sizeof failcode);
+  close(pfail[0]);
+  int ws = 0;
+  while (waitpid(pid, &ws, 0) < 0 && errno == EINTR) {}
+  if (fr == (ssize_t)sizeof failcode) {
+    free(ob.buf); free(eb.buf);
+    *msg = failcode == 1 ? "cannot change to the working directory" : "cannot run the program (not found?)";
+    return -1;
+  }
+  *status = WIFEXITED(ws) ? WEXITSTATUS(ws) : WIFSIGNALED(ws) ? 128 + WTERMSIG(ws) : -1;
+  if (!ob.buf) milang_sys_buf_add(&ob, "", 0);
+  if (!eb.buf) milang_sys_buf_add(&eb, "", 0);
+  *out = ob.buf; *outlen = ob.len; *err = eb.buf; *errlen = eb.len;
+  return 0;
+#endif
 }

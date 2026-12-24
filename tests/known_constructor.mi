@@ -1,0 +1,18 @@
+/* Matches on partly known values resolve at compile time, and the
+   pattern's variables never pick up same-named top-level bindings */
+h = 100
+v = 200
+t = 300
+
+pushFront s b = concat [s % 10] b
+firstOr s = default 0 (head [s % 10])
+second xs = default 0 (head (default [] (tail xs)))
+swap p = p -> (a, b) = (b, a)
+
+main world =
+  world.io.println (toString (pushFront 3 [1]))
+  world.io.println (toString (firstOr 47))
+  world.io.println (toString (second [5, 6, 7]))
+  world.io.println (toString (second [5]))
+  world.io.println (toString (swap (1, h)))
+  world.io.println (toString (fold (\a x -> a + x) v [t, 1]))

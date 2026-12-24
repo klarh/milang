@@ -1,0 +1,5 @@
+-- A module with private helpers: _-prefixed bindings are not exported
+_secret = 41
+_bump x = x + 1
+answer = _bump _secret
+bumpAll xs = map _bump xs

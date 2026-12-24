@@ -1,0 +1,6 @@
+-- Reading a module's _-prefixed bindings from outside is an error
+lib = import "lib/private_mod.mi"
+{_bump} = import "lib/private_mod.mi"
+main world =
+  world.io.println lib._secret
+  world.io.println (_bump 1)

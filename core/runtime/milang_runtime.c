@@ -39,7 +39,14 @@ static size_t mi_arena_total = 0;
 static size_t mi_arena_gc_next = MI_ARENA_GC_THRESHOLD;
 static int mi_arena_gc_running = 0;
 
+static void *mi_alloc_raw(size_t size);
 static void *mi_alloc(size_t size) {
+  void *p = mi_alloc_raw(size);
+  memset(p, 0, (size + 7) & ~7);
+  return p;
+}
+// Arena memory the caller fills in completely
+static void *mi_alloc_raw(size_t size) {
   size = (size + 7) & ~7;
   MiArenaBlock *b = mi_arena.head;
   if (!b || b->used + size > b->cap) {
@@ -51,7 +58,6 @@ static void *mi_alloc(size_t size) {
   }
   void *p = b->data + b->used; b->used += size;
   mi_arena_total += size;
-  memset(p, 0, size);
   return p;
 }
 
@@ -83,7 +89,8 @@ struct MiVal {
     double f;
     float f32;
     struct { char *data; int len; } str;
-    struct { const char *tag; const char **names; MiVal *fields; int nfields; } rec;
+    // fixed_names: names is a static array (shared, never copied or freed)
+    struct { const char *tag; const char **names; MiVal *fields; int nfields; int fixed_names; } rec;
     // MI_NATIVE: a function; MI_THUNK: a lazy value, computed by calling
     // fn (with any argument) each time it is forced
     struct { MiVal (*fn)(MiVal, void*); void *env; int env_nfields; } native;
@@ -438,7 +445,7 @@ static const char *mi_maybe_str(MiVal v) {
 }
 // Struct-by-value helpers
 static MiVal mi_struct_to_record(int n, const char *names[], MiVal fields[]) {
-  MiVal r; r.type = MI_RECORD; r.as.rec.tag = "";
+  MiVal r; r.type = MI_RECORD; r.as.rec.fixed_names = 0; r.as.rec.tag = "";
   r.as.rec.nfields = n;
   r.as.rec.names = mi_alloc(n * sizeof(const char*));
   r.as.rec.fields = mi_alloc(n * sizeof(MiVal));
@@ -447,7 +454,7 @@ static MiVal mi_struct_to_record(int n, const char *names[], MiVal fields[]) {
 }
 // General-purpose record constructor with tag (used by native codegen)
 static MiVal mi_make_rec(const char *tag, int n, const char *names[], MiVal fields[]) {
-  MiVal r; r.type = MI_RECORD; r.as.rec.tag = tag;
+  MiVal r; r.type = MI_RECORD; r.as.rec.fixed_names = 0; r.as.rec.tag = tag;
   r.as.rec.nfields = n;
   if (n == 0) { r.as.rec.names = NULL; r.as.rec.fields = NULL; return r; }
   r.as.rec.names = mi_alloc(n * sizeof(const char*));
@@ -455,9 +462,24 @@ static MiVal mi_make_rec(const char *tag, int n, const char *names[], MiVal fiel
   for (int i = 0; i < n; i++) { r.as.rec.names[i] = names[i]; r.as.rec.fields[i] = fields[i]; }
   return r;
 }
+// Record whose names array is static (generated code): only the fields
+// are allocated
+// (not inlined: it is called at every record built, and inlining it there
+// multiplies the C compiler's work for little gain)
+static __attribute__((noinline)) MiVal mi_make_rec_s(const char *tag, int n, const char **names, MiVal fields[]) {
+  MiVal r; r.type = MI_RECORD; r.as.rec.tag = tag;
+  r.as.rec.nfields = n; r.as.rec.fixed_names = 1; r.as.rec.names = names;
+  r.as.rec.fields = mi_alloc_raw(n * sizeof(MiVal));
+  memcpy(r.as.rec.fields, fields, n * sizeof(MiVal));
+  return r;
+}
+static const char *mi_names_cons[] = {"head", "tail"};
+static const char *mi_names_val[] = {"val"};
+static const char *mi_names_value[] = {"value"};
+static const char *mi_names_msg[] = {"msg"};
 // Auto-constructor for capitalized names (e.g. Just, Nil, Cons)
 static MiVal mi_auto_ctor(const char *name) {
-  MiVal r; r.type = MI_RECORD; r.as.rec.tag = name;
+  MiVal r; r.type = MI_RECORD; r.as.rec.fixed_names = 0; r.as.rec.tag = name;
   r.as.rec.nfields = 0; r.as.rec.names = NULL; r.as.rec.fields = NULL;
   return r;
 }
@@ -467,22 +489,17 @@ static MiVal mi_struct_field(MiVal rec, const char *name) {
   fprintf(stderr, "struct field not found: %s\n", name); exit(1);
 }
 static MiVal mi_nil(void) {
-  MiVal r; r.type = MI_RECORD; r.as.rec.tag = "Nil"; r.as.rec.nfields = 0; r.as.rec.names = NULL; r.as.rec.fields = NULL; return r;
+  MiVal r; r.type = MI_RECORD; r.as.rec.fixed_names = 0; r.as.rec.tag = "Nil"; r.as.rec.nfields = 0; r.as.rec.names = NULL; r.as.rec.fields = NULL; return r;
 }
 static MiVal mi_cons(MiVal head, MiVal tail) {
-  MiVal r; r.type = MI_RECORD; r.as.rec.tag = "Cons"; r.as.rec.nfields = 2;
-  r.as.rec.names = mi_alloc(2 * sizeof(const char*)); r.as.rec.names[0] = "head"; r.as.rec.names[1] = "tail";
-  r.as.rec.fields = mi_alloc(2 * sizeof(MiVal)); r.as.rec.fields[0] = head; r.as.rec.fields[1] = tail;
-  return r;
+  MiVal f[2] = {head, tail};
+  return mi_make_rec_s("Cons", 2, mi_names_cons, f);
 }
 static MiVal mi_nothing(void) {
-  MiVal r; r.type = MI_RECORD; r.as.rec.tag = "Nothing"; r.as.rec.nfields = 0; r.as.rec.names = NULL; r.as.rec.fields = NULL; return r;
+  MiVal r; r.type = MI_RECORD; r.as.rec.fixed_names = 0; r.as.rec.tag = "Nothing"; r.as.rec.nfields = 0; r.as.rec.names = NULL; r.as.rec.fields = NULL; return r;
 }
 static MiVal mi_just(MiVal val) {
-  MiVal r; r.type = MI_RECORD; r.as.rec.tag = "Just"; r.as.rec.nfields = 1;
-  r.as.rec.names = mi_alloc(sizeof(const char*)); r.as.rec.names[0] = "val";
-  r.as.rec.fields = mi_alloc(sizeof(MiVal)); r.as.rec.fields[0] = val;
-  return r;
+  return mi_make_rec_s("Just", 1, mi_names_val, &val);
 }
 static MiVal mi_nullable_ptr(void *p) { if (p == NULL) return mi_nothing(); return mi_just(mi_pointer(p)); }
 static MiVal mi_nullable_ptr_t(void *p, const char *ctype) { if (p == NULL) return mi_nothing(); return mi_just(mi_pointer_t(p, ctype)); }
@@ -636,9 +653,11 @@ static MiVal mi_val_deep_copy(MiVal v) {
       MiVal r = cur;
       int n = cur.as.rec.nfields;
       if (n == 0) { *dst = r; break; }
-      r.as.rec.names = (const char**)mi_safe_malloc(n * sizeof(const char*));
+      if (!cur.as.rec.fixed_names) {
+        r.as.rec.names = (const char**)mi_safe_malloc(n * sizeof(const char*));
+        memcpy((void*)r.as.rec.names, cur.as.rec.names, n * sizeof(const char*));
+      }
       r.as.rec.fields = (MiVal*)mi_safe_malloc(n * sizeof(MiVal));
-      memcpy((void*)r.as.rec.names, cur.as.rec.names, n * sizeof(const char*));
       for (int i = 0; i < n - 1; i++)
         r.as.rec.fields[i] = mi_val_deep_copy(cur.as.rec.fields[i]);
       *dst = r;
@@ -688,11 +707,13 @@ static void mi_val_free_deep(MiVal v) {
       for (int i = 0; i < n - 1; i++) mi_val_free_deep(cur.as.rec.fields[i]);
       if (n > 0) {
         MiVal tail = cur.as.rec.fields[n - 1];
-        free((void*)cur.as.rec.names); free(cur.as.rec.fields);
+        if (!cur.as.rec.fixed_names) free((void*)cur.as.rec.names);
+        free(cur.as.rec.fields);
         if (tail.type == MI_RECORD) { cur = tail; continue; }
         mi_val_free_deep(tail);
       } else {
-        free((void*)cur.as.rec.names); free(cur.as.rec.fields);
+        if (!cur.as.rec.fixed_names) free((void*)cur.as.rec.names);
+        free(cur.as.rec.fields);
       }
       return;
     }
@@ -722,9 +743,11 @@ static MiVal mi_val_to_arena(MiVal v) {
       MiVal r = cur;
       int n = cur.as.rec.nfields;
       if (n == 0) { *dst = r; break; }
-      r.as.rec.names = mi_alloc(n * sizeof(const char*));
-      r.as.rec.fields = mi_alloc(n * sizeof(MiVal));
-      memcpy((void*)r.as.rec.names, cur.as.rec.names, n * sizeof(const char*));
+      if (!cur.as.rec.fixed_names) {
+        r.as.rec.names = mi_alloc_raw(n * sizeof(const char*));
+        memcpy((void*)r.as.rec.names, cur.as.rec.names, n * sizeof(const char*));
+      }
+      r.as.rec.fields = mi_alloc_raw(n * sizeof(MiVal));
       for (int i = 0; i < n - 1; i++)
         r.as.rec.fields[i] = mi_val_to_arena(cur.as.rec.fields[i]);
       *dst = r;
@@ -779,7 +802,7 @@ static MiVal **mi_gc_roots = NULL;
 static int mi_gc_root_count = 0;
 static int mi_gc_root_cap = 0;
 static void mi_gc_root_push(MiVal *v) {
-  if (mi_gc_root_count >= mi_gc_root_cap) {
+  if (__builtin_expect(mi_gc_root_count >= mi_gc_root_cap, 0)) {
     mi_gc_root_cap = mi_gc_root_cap ? mi_gc_root_cap * 2 : MI_ROOT_INIT_CAP;
     mi_gc_roots = (MiVal**)mi_safe_realloc(mi_gc_roots, mi_gc_root_cap * sizeof(MiVal*));
   }
@@ -943,7 +966,7 @@ static MiVal mi_field(MiVal rec, const char *name) { return mi_field_loc(rec, na
 
 static MiVal mi_apply(MiVal f, MiVal arg);
 static MiVal mi_force(MiVal v, void *unused);
-static int64_t mi_truthy(MiVal v);
+static inline int64_t mi_truthy(MiVal v);
 
 // ── Printing ──
 static int mi_is_cons_list(MiVal v);
@@ -1011,8 +1034,13 @@ static inline MiVal mi_resolve(MiVal v) {
 // ── Force thunk ──
 static inline MiVal mi_whnf(MiVal v) { return (v.type == MI_THUNK || v.type == MI_TAILCALL) ? mi_force(v, NULL) : v; }
 
+static MiVal mi_force_slow(MiVal v);
 static MiVal mi_force(MiVal v, void *unused) {
   (void)unused;
+  if (__builtin_expect(v.type != MI_THUNK && v.type != MI_TAILCALL, 1)) return v;
+  return mi_force_slow(v);
+}
+static MiVal mi_force_slow(MiVal v) {
   // A thunk may evaluate to another thunk (e.g. `~acc` where acc is itself
   // lazy), so keep forcing until we reach a value.
   for (;;) {
@@ -1238,7 +1266,8 @@ static MiVal mi_binop(const char *op, MiVal a, MiVal b) {
 }
 
 // ── Built-ins ──
-static int64_t mi_truthy(MiVal v) {
+static inline int64_t mi_truthy(MiVal v) {
+  if (__builtin_expect(v.type == MI_INT, 1)) return v.as.i != 0;
   switch (v.type) {
     case MI_INT:    return v.as.i != 0;
     case MI_SIZED_INT: return v.as.sized.is_big ? !mi_bn_is_zero(v.as.sized.big) : v.as.sized.i != 0;
@@ -1246,9 +1275,10 @@ static int64_t mi_truthy(MiVal v) {
     case MI_FLOAT32: return v.as.f32 != 0.0f;
     case MI_STRING: return v.as.str.len != 0;
     case MI_RECORD:
-      if (strcmp(v.as.rec.tag, "False") == 0 && v.as.rec.nfields == 0) return 0;
-      if (strcmp(v.as.rec.tag, "Nil") == 0 && v.as.rec.nfields == 0) return 0;
-      if (strcmp(v.as.rec.tag, "Nothing") == 0 && v.as.rec.nfields == 0) return 0;
+      if (v.as.rec.nfields != 0) return 1;
+      if (strcmp(v.as.rec.tag, "False") == 0) return 0;
+      if (strcmp(v.as.rec.tag, "Nil") == 0) return 0;
+      if (strcmp(v.as.rec.tag, "Nothing") == 0) return 0;
       return 1;
     default: return 1;
   }
@@ -1897,7 +1927,7 @@ struct mi_setField_env { MiVal rec; };
 struct mi_setField_env2 { MiVal rec; MiVal name; };
 static MiVal mi_builtin_setField3(MiVal val, void *env) {
   struct mi_setField_env2 *e = (struct mi_setField_env2 *)env;
-  MiVal r; r.type = MI_RECORD; r.as.rec.tag = e->rec.as.rec.tag;
+  MiVal r; r.type = MI_RECORD; r.as.rec.fixed_names = 0; r.as.rec.tag = e->rec.as.rec.tag;
   int n = e->rec.as.rec.nfields;
   int found = 0;
   for (int i = 0; i < n; i++) if (strcmp(e->rec.as.rec.names[i], e->name.as.str.data) == 0) found = 1;
@@ -1947,18 +1977,11 @@ static MiVal mi_builtin_gc_manage(MiVal ptr, void *env) {
 
 // ── World / IO ──
 static MiVal mi_ok(MiVal v) {
-  MiVal r; r.type = MI_RECORD; r.as.rec.tag = "Ok";
-  r.as.rec.nfields = 1;
-  r.as.rec.names = mi_alloc(sizeof(const char*)); r.as.rec.names[0] = "value";
-  r.as.rec.fields = mi_alloc(sizeof(MiVal)); r.as.rec.fields[0] = v;
-  return r;
+  return mi_make_rec_s("Ok", 1, mi_names_value, &v);
 }
 static MiVal mi_err(const char *msg) {
-  MiVal r; r.type = MI_RECORD; r.as.rec.tag = "Err";
-  r.as.rec.nfields = 1;
-  r.as.rec.names = mi_alloc(sizeof(const char*)); r.as.rec.names[0] = "msg";
-  r.as.rec.fields = mi_alloc(sizeof(MiVal)); r.as.rec.fields[0] = mi_string(msg);
-  return r;
+  MiVal m = mi_string(msg);
+  return mi_make_rec_s("Err", 1, mi_names_msg, &m);
 }
 
 static MiVal mi_world_readFile(MiVal path, void *env) {
@@ -2122,6 +2145,79 @@ static MiVal mi_world_exec(MiVal cmd, void *env) {
   e->cmd = mi_expect_string(cmd, "process.exec"); return mi_native_env_n(mi_world_exec2, e, (int)(sizeof(*e) / sizeof(MiVal)));
 }
 
+// run (cmd = "git"; args = [...]; stdin = ""; cwd = "."; env = ["K=v"]):
+// the program run directly (no shell), every field but cmd optional.
+// Ok (status; stdout; stderr) once it ran (whatever its status), or
+// Err message when it could not be started.
+static int mi_rec_find(MiVal rec, const char *name, MiVal *out) {
+  for (int i = 0; i < rec.as.rec.nfields; i++)
+    if (strcmp(rec.as.rec.names[i], name) == 0) { *out = mi_force(rec.as.rec.fields[i], NULL); return 1; }
+  return 0;
+}
+static MiVal mi_world_run(MiVal spec, void *env) {
+  (void)env;
+  // (forcing a lazy field can run code that collects the arena: keep the
+  // record rooted while reading it, and copy every string out at once)
+  int rc = mi_gc_root_count;
+  spec = mi_force(spec, NULL);
+  mi_gc_root_push(&spec);
+  if (spec.type != MI_RECORD) mi_errorf(NULL, "type error: process.run expects a record (cmd = ...; args = [...]), got %s", mi_type_name(spec));
+  MiVal v = mi_int(0), cur = mi_int(0);
+  mi_gc_root_push(&v); mi_gc_root_push(&cur);
+  if (!mi_rec_find(spec, "cmd", &v)) mi_errorf(NULL, "process.run: the record needs a cmd field");
+  char *cmd = strdup(mi_expect_string(v, "process.run cmd").as.str.data);
+  int argc = 1, cap = 8;
+  char **argv = mi_safe_malloc(cap * sizeof(char *));
+  argv[0] = cmd;
+  if (mi_rec_find(spec, "args", &cur)) {
+    while (mi_is_tag(cur, "Cons")) {
+      char *a = strdup(mi_expect_string(cur.as.rec.fields[0], "process.run args").as.str.data);
+      if (argc + 2 > cap) { cap *= 2; argv = mi_safe_realloc(argv, cap * sizeof(char *)); }
+      argv[argc++] = a;
+      cur = mi_force(cur.as.rec.fields[1], NULL);
+    }
+  }
+  argv[argc] = NULL;
+  char *in = NULL; size_t inlen = 0;
+  if (mi_rec_find(spec, "stdin", &v)) {
+    v = mi_expect_string(v, "process.run stdin");
+    inlen = (size_t)v.as.str.len; in = mi_safe_malloc(inlen + 1); memcpy(in, v.as.str.data, inlen);
+  }
+  char *cwd = NULL;
+  if (mi_rec_find(spec, "cwd", &v)) cwd = strdup(mi_expect_string(v, "process.run cwd").as.str.data);
+  char **envs = NULL;
+  if (mi_rec_find(spec, "env", &cur)) {
+    int n = 0, ecap = 8;
+    envs = mi_safe_malloc(ecap * sizeof(char *));
+    while (mi_is_tag(cur, "Cons")) {
+      char *e = strdup(mi_expect_string(cur.as.rec.fields[0], "process.run env").as.str.data);
+      if (!strchr(e, '=')) mi_errorf(NULL, "process.run: env entries are \"NAME=value\", got \"%s\"", e);
+      if (n + 2 > ecap) { ecap *= 2; envs = mi_safe_realloc(envs, ecap * sizeof(char *)); }
+      envs[n++] = e;
+      cur = mi_force(cur.as.rec.fields[1], NULL);
+    }
+    envs[n] = NULL;
+  }
+  mi_gc_root_count = rc;
+  char *out, *err; size_t outlen, errlen; int status; const char *msg = NULL;
+  int r = milang_sys_run(argv, cwd, envs, in ? in : "", inlen, &out, &outlen, &err, &errlen, &status, &msg);
+  char buf[1024];
+  if (r != 0) snprintf(buf, sizeof(buf), "%s: %s", msg, cmd);
+  for (int i = 0; i < argc; i++) free(argv[i]);
+  free(argv); free(in); free(cwd);
+  if (envs) { for (char **e = envs; *e; e++) free(*e); free(envs); }
+  if (r != 0) return mi_err(buf);
+  const char **names = mi_alloc(3 * sizeof(const char*));
+  MiVal *fields = mi_alloc(3 * sizeof(MiVal));
+  names[0] = "status"; fields[0] = mi_int(status);
+  names[1] = "stdout"; fields[1] = mi_stringn(out, (int)outlen);
+  names[2] = "stderr"; fields[2] = mi_stringn(err, (int)errlen);
+  free(out); free(err);
+  MiVal res; res.type = MI_RECORD; res.as.rec.fixed_names = 0; res.as.rec.tag = ""; res.as.rec.nfields = 3;
+  res.as.rec.names = names; res.as.rec.fields = fields;
+  return mi_ok(res);
+}
+
 static MiVal mi_world_exit(MiVal code, void *env) {
   (void)env;
   int64_t c = mi_expect_index(code, "process.exit");
@@ -2192,7 +2288,7 @@ static MiVal mi_world_stat(MiVal path, void *env) {
   names[1] = "isFile"; fields[1] = mi_int(kind == 1);
   names[2] = "isDir";  fields[2] = mi_int(kind == 2);
   names[3] = "mtime";  fields[3] = mi_float(mtime);
-  MiVal r; r.type = MI_RECORD; r.as.rec.tag = ""; r.as.rec.nfields = 4;
+  MiVal r; r.type = MI_RECORD; r.as.rec.fixed_names = 0; r.as.rec.tag = ""; r.as.rec.nfields = 4;
   r.as.rec.names = names; r.as.rec.fields = fields;
   return mi_ok(r);
 }
@@ -2219,7 +2315,7 @@ static MiVal mi_world_readAll(MiVal unit, void *env) {
 }
 
 static MiVal mi_make_record(const char *tag, int n, const char **names, MiVal *fields) {
-  MiVal r; r.type = MI_RECORD; r.as.rec.tag = tag;
+  MiVal r; r.type = MI_RECORD; r.as.rec.fixed_names = 0; r.as.rec.tag = tag;
   r.as.rec.nfields = n; r.as.rec.names = names; r.as.rec.fields = fields;
   return r;
 }
@@ -2264,11 +2360,12 @@ static MiVal mi_build_world(int argc, char **argv) {
   fs_names[1] = "write"; fs_fields[1] = fsw_rec;
   MiVal fs_rec = mi_make_record("_fs_", fs_n, fs_names, fs_fields);
 
-  const int proc_n = 2;
+  const int proc_n = 3;
   const char **proc_names = mi_alloc(proc_n * sizeof(const char*));
   MiVal *proc_fields = mi_alloc(proc_n * sizeof(MiVal));
   proc_names[0] = "exec"; proc_fields[0] = mi_native(mi_world_exec);
   proc_names[1] = "exit"; proc_fields[1] = mi_native(mi_world_exit);
+  proc_names[2] = "run";  proc_fields[2] = mi_native(mi_world_run);
   MiVal proc_rec = mi_make_record("_process_", proc_n, proc_names, proc_fields);
 
   const int time_n = 3;

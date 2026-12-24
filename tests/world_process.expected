@@ -5,3 +5,14 @@ Ok (value = hello from exec
 Ok (value = it's; $HOME `x` *
 )
 Err (msg = Command exited with status 1)
+Ok (value = (status = 3; stdout = out
+; stderr = err
+))
+Ok (value = (status = 0; stdout = HELLO
+; stderr = ))
+Ok (value = (status = 0; stdout = /
+hi there
+; stderr = ))
+Ok (value = (status = 0; stdout = $HOME; *
+; stderr = ))
+Err (msg = cannot run the program (not found?): milang-no-such-program)

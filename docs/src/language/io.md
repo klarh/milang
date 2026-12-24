@@ -83,6 +83,7 @@ showFile io fs path = (fs.file path) -> Ok {value} = io.println value; Err {msg}
 
 ```milang
 output = world.process.exec "ls" ["-la", "my dir"]  -- Ok stdout / Err msg
+result = world.process.run (cmd = "git"; args = ["status"])
 world.process.exit 1                                -- exit immediately with a status code
 ```
 
@@ -90,6 +91,31 @@ world.process.exit 1                                -- exit immediately with a s
 literally (quoted, so spaces, `$` and `;` in arguments are not
 interpreted). It returns `Ok` with the command's standard output, or
 `Err` if the command exits with a non-zero status.
+
+`run` gives full control. It takes one record, in which only `cmd` is
+required:
+
+| Field | Meaning |
+|-------|---------|
+| `cmd` | The program, looked up on `PATH` (no shell is involved) |
+| `args` | List of arguments, passed exactly as given |
+| `stdin` | String written to the program's standard input |
+| `cwd` | Working directory to run it in |
+| `env` | List of `"NAME=value"` strings added to the environment |
+
+It returns `Ok (status; stdout; stderr)` once the program has run,
+whatever its exit status (a program killed by signal *n* has status
+128 + *n*), or `Err msg` when it could not be started at all:
+
+```milang
+countLines world text =
+  (world.process.run (cmd = "wc"; args = ["-l"]; stdin = text)) ->
+    Ok {status = 0; stdout} = Ok stdout
+    Ok {status; stderr} = Err ("wc failed (" + toString status + "): " + stderr)
+    Err {msg} = Err msg
+```
+
+`run` is not yet available on Windows, where it returns `Err`.
 
 ## Time
 

@@ -31,7 +31,7 @@ import Core.Syntax
 import Core.Parser (parseProgram, parseProgramWith, parseExpr)
 import Core.Lexer (Assoc(..), OpTable)
 import Text.Megaparsec (errorBundlePretty)
-import Core.Reduce (reduce, reduceProgram, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, patVars, substExpr)
+import Core.Reduce (reduce, reduceProgram, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, patVars, substExpr, isPrivateName)
 import Core.Eval (runInterpreted)
 import Core.FFIBridge (ffiHooks)
 import Core.Optimize (optimize)
@@ -400,7 +400,8 @@ loadAndReduce cc noCache file = do
       -- (a module's undefined names are reported at the module; they would
       -- show up again in the code using it)
       modErrs = moduleUnboundErrors file resolved
-      msgs = dedupByLine (map fmtWarn userWarns ++ (if null modErrs then unboundNameErrors reduced else modErrs))
+      msgs = dedupByLine (map fmtWarn userWarns ++ privateAccessErrors resolved
+                          ++ (if null modErrs then unboundNameErrors reduced else modErrs))
   mapM_ (\(pos, msg) -> hPutStrLn stderr $ "error: " ++ fmtLoc file pos ++ ": " ++ msg) msgs
   if not (null msgs)
     then do
@@ -448,6 +449,28 @@ unboundNameErrors (Namespace bs) = go Set.empty perBinding
       Splice _ -> True
       _ -> any hasMeta (exprChildren e)
 unboundNameErrors _ = []
+
+-- | Reads of an imported module's private (_-prefixed) bindings: m._x, or
+-- {_x} = import "m.mi". Checked before reduction, in the program and in
+-- each module, so the error points at the binding that reads it.
+privateAccessErrors :: Expr -> [(Maybe SrcPos, String)]
+privateAccessErrors (Namespace bs) =
+  [ (bindPos b, T.unpack (bindName b) ++ ": "
+                ++ (if "_destruct_" `T.isPrefixOf` m then "" else T.unpack m ++ ".") ++ T.unpack f
+                ++ " is private to its module (names starting with _ are not exported)")
+  | b <- bs, bindDomain b `elem` [Value, Lazy]
+  , (m, f) <- reads (bindBody b) ]
+  ++ concat [ privateAccessErrors ns | b <- bs, ns@(Namespace _) <- [bindBody b] ]
+  where
+    modules = Map.fromList [ (bindName b, Set.fromList (map bindName ns))
+                           | b <- bs, Namespace ns <- [bindBody b] ]
+    reads e = case e of
+      FieldAccess (Name m) f
+        | isPrivateName f, Just names <- Map.lookup m modules, f `Set.member` names -> [(m, f)]
+      Namespace _ -> []
+      Quote _ -> []
+      _ -> concatMap reads (exprChildren e)
+privateAccessErrors _ = []
 
 -- | Names an imported module uses that it doesn't bind (or the prelude).
 -- A module is a namespace inside the importing code, so such a name would
@@ -542,8 +565,9 @@ dedupByLine msgs =
   let lineKey (Just p)  = Just (srcFile p, srcLine p)
       lineKey Nothing   = Nothing
       -- Group by source line, dedup messages within each group
-      grouped = Map.fromListWith (\new old -> old ++ "; " ++ new)
-                  [(lineKey pos, msg) | (pos, msg) <- msgs]
+      grouped = Map.map (intercalate "; " . reverse)
+                  (Map.fromListWith (\new old -> if head new `elem` old then old else new ++ old)
+                     [(lineKey pos, [msg]) | (pos, msg) <- msgs])
       -- Reconstruct with original positions
       posMap = Map.fromList [(lineKey pos, pos) | (pos, _) <- msgs]
   in [(Map.findWithDefault Nothing k posMap, msg) | (k, msg) <- Map.toList grouped]

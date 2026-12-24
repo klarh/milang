@@ -34,7 +34,7 @@ BR_EXPORT MiVal *br_float32(float f) { return br_box(mi_float32(f)); }
 BR_EXPORT MiVal *br_str(const char *s, int n) { return br_box(mi_stringn(s, n)); }
 BR_EXPORT MiVal *br_ptr(void *p) { return br_box(mi_pointer(p)); }
 BR_EXPORT MiVal *br_rec(const char *tag, int n) {
-  MiVal r; r.type = MI_RECORD; r.as.rec.tag = br_strdup(tag); r.as.rec.nfields = n;
+  MiVal r; r.type = MI_RECORD; r.as.rec.fixed_names = 0; r.as.rec.tag = br_strdup(tag); r.as.rec.nfields = n;
   r.as.rec.names = n ? (const char**)mi_alloc(n * sizeof(const char*)) : NULL;
   r.as.rec.fields = n ? (MiVal*)mi_alloc(n * sizeof(MiVal)) : NULL;
   return br_box(r);

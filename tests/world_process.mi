@@ -1,4 +1,4 @@
--- Test world.getEnv and world.process.exec
+-- Test world.getEnv, world.process.exec and world.process.run
 main world =
   -- getEnv: Just the value, Nothing when unset
   home = world.getEnv "HOME"
@@ -8,3 +8,9 @@ main world =
   world.io.println (world.process.exec "echo" ["hello from exec"])
   world.io.println (world.process.exec "echo" ["it's; $HOME `x` *"])
   world.io.println (world.process.exec "false" [])
+  -- run: no shell; status, stdout and stderr; stdin, cwd and env
+  world.io.println (world.process.run (cmd = "sh"; args = ["-c", "echo out; echo err >&2; exit 3"]))
+  world.io.println (world.process.run (cmd = "tr"; args = ["a-z", "A-Z"]; stdin = "hello\n"))
+  world.io.println (world.process.run (cmd = "sh"; args = ["-c", "pwd; echo \"$GREETING\""]; cwd = "/"; env = ["GREETING=hi there"]))
+  world.io.println (world.process.run (cmd = "echo"; args = ["$HOME;", "*"]))
+  world.io.println (world.process.run (cmd = "milang-no-such-program"))

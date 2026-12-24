@@ -1,0 +1,2 @@
+main: lib._secret is private to its module
+_bump: _bump is private to its module
