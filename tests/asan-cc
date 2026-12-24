@@ -1,0 +1,8 @@
+#!/bin/sh
+# A C compiler that builds programs with AddressSanitizer (make test-stress).
+# Only compilations get the extra flags: the C-import scanner's
+# preprocessor runs (-E) would otherwise report the define as a constant.
+for a in "$@"; do
+  [ "$a" = "-E" ] && exec "${STRESS_CC:-cc}" "$@"
+done
+exec "${STRESS_CC:-cc}" -fsanitize=address -fno-omit-frame-pointer -g -DMI_NO_CRASH_HANDLER "$@"

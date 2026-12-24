@@ -62,6 +62,19 @@ static MI_TLS MiArena mi_arena = {0};
 static MI_TLS size_t mi_arena_total = 0;
 static MI_TLS size_t mi_arena_gc_next = MI_ARENA_GC_THRESHOLD;
 static MI_TLS int mi_arena_gc_running = 0;
+// MILANG_GC_STRESS=n: collect after every n bytes allocated (for testing
+// that every live value is reachable from a root)
+static size_t mi_gc_stress = 0;
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((constructor)) static void mi_gc_stress_init(void) {
+  const char *s = getenv("MILANG_GC_STRESS");
+  if (s && *s) {
+    mi_gc_stress = (size_t)strtoull(s, NULL, 10);
+    if (mi_gc_stress == 0) mi_gc_stress = 1;
+    mi_arena_gc_next = mi_gc_stress;
+  }
+}
+#endif
 
 static void *mi_alloc_raw(size_t size);
 static void *mi_alloc(size_t size) {
@@ -969,6 +982,7 @@ static void mi_gc_collect_arena(void) {
   // Dynamic threshold: next GC at max(base, 2x live data)
   mi_arena_gc_next = mi_arena_total * 2;
   if (mi_arena_gc_next < MI_ARENA_GC_THRESHOLD) mi_arena_gc_next = MI_ARENA_GC_THRESHOLD;
+  if (mi_gc_stress) mi_arena_gc_next = mi_arena_total + mi_gc_stress;
   mi_arena_gc_running = 0;
   mi_gc_run_finalizers();
 }
@@ -1377,7 +1391,8 @@ static void mi_heap_enter(MiHeapSave *sv) {
   sv->managed = mi_gc_managed_list; sv->pending_final = mi_gc_pending_final;
   sv->heap_id = mi_heap_id; sv->is_main = mi_heap_is_main;
   sv->root_base = mi_gc_root_base; sv->epoch = mi_gc_epoch;
-  mi_arena.head = NULL; mi_arena_total = 0; mi_arena_gc_next = MI_ARENA_GC_THRESHOLD;
+  mi_arena.head = NULL; mi_arena_total = 0;
+  mi_arena_gc_next = mi_gc_stress ? mi_gc_stress : MI_ARENA_GC_THRESHOLD;
   mi_nenv_list = NULL; mi_nenv_deferred = NULL;
   mi_gc_managed_list = NULL; mi_gc_pending_final = NULL;
   mi_heap_id = __atomic_add_fetch(&mi_heap_next_id, 1, __ATOMIC_RELAXED);

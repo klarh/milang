@@ -55,6 +55,10 @@ parser.add_argument(
 parser.add_argument(
     "-k", "--filter", default=None, help="Only run tests whose name contains this"
 )
+parser.add_argument(
+    "--exclude", action="append", default=[],
+    help="Skip tests whose name contains this (may be repeated)",
+)
 
 FENCE_RE = re.compile(r"```milang,run\s*\n(.*?)```", re.DOTALL)
 
@@ -145,7 +149,7 @@ def collect_doc_examples(doc_dir, tmp_dir):
     return sorted(examples)
 
 
-def main(n_workers, milang, timeout, test_dir, cc, mode, docs, update, filter):
+def main(n_workers, milang, timeout, test_dir, cc, mode, docs, update, filter, exclude):
     milang = os.path.abspath(milang)
     modes = ["native", "interpret"] if mode == "both" else [mode]
     if update and "native" not in modes:
@@ -153,7 +157,8 @@ def main(n_workers, milang, timeout, test_dir, cc, mode, docs, update, filter):
 
     tests = []
     for item in sorted(os.listdir(test_dir)):
-        if item.endswith(".mi") and (not filter or filter in item):
+        if (item.endswith(".mi") and (not filter or filter in item)
+                and not any(x in item for x in exclude)):
             tests.append((item, os.path.join(test_dir, item)))
 
     with tempfile.TemporaryDirectory() as tmp_dir:

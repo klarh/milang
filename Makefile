@@ -1,4 +1,4 @@
-.PHONY: all clean test test-remote docs docs-serve docs-publish
+.PHONY: all clean test test-stress test-remote docs docs-serve docs-publish
 
 MILANG:=milang
 PYTHON:=python
@@ -33,6 +33,14 @@ clean:
 test:
 	$(PYTHON) tests/run.py -m ${MILANG} --docs docs/src $(if $(CC),--cc $(CC),)
 	$(PYTHON) tests/doc_check.py -m ${MILANG}
+
+# The compiled tests with a collection after every 4 KB allocated, under
+# AddressSanitizer: a value the collector cannot reach is then read after
+# it was freed, and reported. (The tests that build hundreds of megabytes on
+# purpose are left out: collecting that every 4 KB takes hours.)
+test-stress:
+	MILANG_GC_STRESS=4096 ASAN_OPTIONS=detect_leaks=0 $(PYTHON) tests/run.py -m ${MILANG} --mode native --cc $(CURDIR)/tests/asan-cc --timeout 600 \
+	  --exclude gc_builtin_partial --exclude gc_closure_env --exclude par.mi
 
 # Remote (URL) import checks; serves modules from a local HTTP server and needs curl.
 test-remote:
