@@ -1,7 +1,7 @@
--- std/math: floating-point math (the C library's libm).
---   {sqrt; sin; pi} = import "std/math"
+-- std/math: abs, neg, min, max, and floating-point math (the C library's libm).
+--   {abs; max; sqrt; pi} = import "std/math"
 --
--- These are compiler primitives, not FFI: they fold at compile time when
+-- The floating-point functions are compiler primitives, not FFI: they fold at compile time when
 -- their arguments are known, give the same results in every mode, and work
 -- under --no-ffi. Arguments may be Ints or Floats; results are Floats.
 
@@ -83,3 +83,14 @@ degrees r = r * 180.0 / pi
 degrees :: Num : Float
 radians d = d * pi / 180.0
 radians :: Num : Float
+
+-- ── Numbers ──
+
+abs x = if (x < 0) (0 - x) x
+abs :: a : a
+neg x = 0 - x
+neg :: Num : Num
+min a b = if (a < b) a b
+min :: a : a : a
+max a b = if (a > b) a b
+max :: a : a : a

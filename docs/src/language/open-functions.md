@@ -73,19 +73,20 @@ main world =
   world.io.println (toString (Pair "hello" True))
 ```
 
-### `eq`
+### Your own open functions
 
-`eq` is the extensible equality function. The prelude default falls through
-to structural `==`. The `contains` function uses `eq`, so extending `eq`
-automatically affects list membership checks:
+Any function can be open, not just the prelude's. Here `eq` starts as
+structural `==`, and a second definition adds a case for cards (equal when
+their ranks are), falling back to the first for everything else:
 
 ```milang,run
 Card = {Card rank suit}
+eq a b = a == b
 eq a b = a -> Card = a.rank == b.rank
 
 main world =
   world.io.println (toString (eq (Card 10 "H") (Card 10 "S")))
-  world.io.println (toString (contains [Card 10 "H", Card 5 "D"] (Card 10 "S")))
+  world.io.println (toString (eq 3 4))
 ```
 
 ## Scope Chaining

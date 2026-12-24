@@ -2,6 +2,7 @@
 -- table, continuations) run in constant stack, natively as in the
 -- interpreter; and a recursive function stored in a list keeps if's
 -- branches lazy.
+{drop} = import "std/list"
 stepA n = if (n == 0) 65 (dispatch (n % 3) (n - 1))
 stepB n = if (n == 0) 66 (dispatch (n % 2) (n - 1))
 table = [stepA, stepB]

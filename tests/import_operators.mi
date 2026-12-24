@@ -1,0 +1,10 @@
+{(<+>); (|:); (>-<) = (%%); plus = (<+>)} = import "lib/ops.mi"
+{tight} = import "lib/uses_ops.mi"
+
+main world =
+  world.io.println (toString (2 * 3 <+> 4))
+  world.io.println (toString ("a" |: "b" |: "c"))
+  world.io.println (toString (10 >-< 3 >-< 2))
+  world.io.println (toString (plus 1 2))
+  world.io.println (toString (fold (<+>) 0 [1, 2, 3]))
+  world.io.println (toString tight)

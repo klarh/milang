@@ -1,7 +1,7 @@
 -- Test: user can override prelude functions without breaking prelude internals.
 -- Shadow protection via unique naming ensures push/sortBy still use the
 -- original concat internally, even though the user redefines it.
-{sortBy} = import "std/list"
+{sortBy; push} = import "std/list"
 concat a b = len a + len b
 
 main world =

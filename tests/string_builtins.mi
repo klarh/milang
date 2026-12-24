@@ -1,4 +1,5 @@
 -- Test string builtins: slice, split, trim, toUpper, toLower, toInt, toFloat
+{at} = import "std/list"
 
 main world =
   io = world.io

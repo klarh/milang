@@ -28,7 +28,8 @@ import Data.Aeson.Encode.Pretty (encodePretty)
 import Options.Applicative
 
 import Core.Syntax
-import Core.Parser (parseProgram, parseExpr)
+import Core.Parser (parseProgram, parseProgramWith, parseExpr)
+import Core.Lexer (Assoc(..), OpTable)
 import Text.Megaparsec (errorBundlePretty)
 import Core.Reduce (reduce, reduceProgram, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, patVars, substExpr)
 import Core.Eval (runInterpreted)
@@ -396,7 +397,10 @@ loadAndReduce cc noCache file = do
       fmtWarn (TraitWarning pos name msg) =
         (pos, T.unpack name <> ": " <> T.unpack msg)
       fmtWarn (GeneralWarning pos msg) = (pos, T.unpack msg)
-      msgs = dedupByLine (map fmtWarn userWarns ++ unboundNameErrors reduced)
+      -- (a module's undefined names are reported at the module; they would
+      -- show up again in the code using it)
+      modErrs = moduleUnboundErrors file resolved
+      msgs = dedupByLine (map fmtWarn userWarns ++ (if null modErrs then unboundNameErrors reduced else modErrs))
   mapM_ (\(pos, msg) -> hPutStrLn stderr $ "error: " ++ fmtLoc file pos ++ ": " ++ msg) msgs
   if not (null msgs)
     then do
@@ -444,6 +448,43 @@ unboundNameErrors (Namespace bs) = go Set.empty perBinding
       Splice _ -> True
       _ -> any hasMeta (exprChildren e)
 unboundNameErrors _ = []
+
+-- | Names an imported module uses that it doesn't bind (or the prelude).
+-- A module is a namespace inside the importing code, so such a name would
+-- otherwise mean whatever the importer binds under it; checked before
+-- reduction, module by module (a namespace whose bindings come from a
+-- different file than the code around it).
+moduleUnboundErrors :: FilePath -> Expr -> [(Maybe SrcPos, String)]
+moduleUnboundErrors topFile = go topFile
+  where
+    known = Set.unions [ Map.keysSet (envMap builtinEnv), builtinNames, nativeBuiltinNames
+                       , runtimeBuiltinNames, Set.fromList ["world"]
+                       , Set.fromList [bindName b | b <- preludeBindings] ]
+    fileOf bs = case [srcFile p | b <- bs, Just p <- [bindPos b], not ("<prelude>" `isPrefixOf` srcFile p)] of
+      (f : _) -> Just f
+      [] -> Nothing
+    go cur e = case e of
+      Namespace bs | Just f <- fileOf bs, f /= cur ->
+        let own = Set.fromList (map bindName bs)
+            errs = [ (bindPos b, T.unpack (bindName b) ++ ": undefined name" ++ plural names
+                                 ++ ": " ++ T.unpack (T.intercalate ", " names))
+                   | b <- bs, bindDomain b `elem` [Value, Lazy]
+                   , maybe False ((== f) . srcFile) (bindPos b)
+                   , not (hasMeta (bindBody b))
+                   , let names = filter isCheckable . Set.toList $
+                           unboundIn (Set.union own known) Set.empty (foldr Lam (bindBody b) (bindParams b))
+                   , not (null names) ]
+        in errs ++ concatMap (go f) (exprChildren e)
+      _ -> concatMap (go cur) (exprChildren e)
+    isCheckable n = case T.uncons n of
+      Just (c, _) -> not (c >= 'A' && c <= 'Z') && not ("__" `T.isPrefixOf` n) && n /= "_"
+      Nothing -> False
+    plural [_] = ""
+    plural _ = "s"
+    hasMeta e = case e of
+      Quote _ -> True
+      Splice _ -> True
+      _ -> any hasMeta (exprChildren e)
 
 -- | The names an expression uses that no enclosing binding provides.  A
 -- binding without parameters that uses its own name outside a lambda means
@@ -570,7 +611,7 @@ hasCircularRef _              = False
 -- Circular imports are replaced with Name references to top-level module bindings.
 resolveImports :: String -> Bool -> String -> Expr -> IO (Expr, LinkInfo)
 resolveImports cc noCache file expr = do
-  result <- resolveAndPin cc noCache False file expr
+  result <- resolveAndPin cc noCache False True file expr
   case result of
     Left err -> do
       hPutStrLn stderr err
@@ -580,8 +621,10 @@ resolveImports cc noCache file expr = do
 -- | Like resolveImports but also returns the Merkle hash map (URL → hash).
 -- When allowUnpinned is True (used by `milang pin`), URL imports without a
 -- sha256 are accepted so that their hashes can be computed.
-resolveAndPin :: String -> Bool -> Bool -> String -> Expr -> IO (Either String (Expr, LinkInfo, Map.Map String String))
-resolveAndPin cc noCache allowUnpinned file expr = do
+-- When refix is True, expr is the file's parsed program, and it is parsed
+-- again if it imports operators with their own fixities (refixImports).
+resolveAndPin :: String -> Bool -> Bool -> Bool -> String -> Expr -> IO (Either String (Expr, LinkInfo, Map.Map String String))
+resolveAndPin cc noCache allowUnpinned refix file expr = do
   cache      <- newIORef Map.empty
   inProgress <- newIORef Set.empty
   circRefs   <- newIORef Set.empty
@@ -592,7 +635,11 @@ resolveAndPin cc noCache allowUnpinned file expr = do
   children   <- newIORef []
   let ctx = ResCtx cache inProgress circRefs linkRef merkle hashErrs otherErrs children
                    noCache allowUnpinned cc
-  resolved <- resolveExpr ctx (takeDirectory file) expr
+  resolved0 <- resolveExpr ctx (takeDirectory file) expr
+  refixed <- if refix && not (Map.null (importedFixities resolved0))
+    then TIO.readFile file >>= \src -> refixImports ctx (takeDirectory file) file src resolved0
+    else pure (Right resolved0)
+  resolved <- either (\e -> recordImportError ctx e >> pure resolved0) pure refixed
   -- Check for hash verification and other import errors
   errs <- readIORef hashErrs
   others <- nub . reverse <$> readIORef otherErrs
@@ -634,6 +681,91 @@ resolveAndPin cc noCache allowUnpinned file expr = do
 moduleRefName :: FilePath -> T.Text
 moduleRefName path = "__mod_" <> T.pack (map sanitize path) <> "__"
   where sanitize '/' = '_'; sanitize '.' = '_'; sanitize '-' = '_'; sanitize c = c
+
+-- | Parse a program and resolve its imports. Operators destructured from
+-- an import, as in {(<+>)} = import "ops", take their precedence and
+-- associativity from that module's :! declarations; since those are only
+-- known once the import is resolved, a file importing such operators is
+-- parsed a second time with them (the file's own :! declarations win).
+-- The second resolution hits the import cache; it gets its own link-info
+-- and Merkle-children refs so nothing is counted twice.
+parseAndResolve :: ResCtx -> FilePath -> String -> T.Text -> IO (Either String Expr)
+parseAndResolve ctx dir name src = case parseProgram name src of
+  Left err -> pure (Left (errorBundlePretty err))
+  Right ast -> fmap exportFixities <$> (resolveExpr ctx dir ast >>= refixImports ctx dir name src)
+
+-- | A module passes on the fixities of the operators it imports: each
+-- top-level name it picks out of an import with a :! declaration gets one of
+-- its own (unless it declares one itself), so the fixity survives any
+-- number of re-imports and renames.
+exportFixities :: Expr -> Expr
+exportFixities (Namespace bs) = Namespace (bs ++ extra)
+  where
+    own = Set.fromList [ bindName b | b <- bs, bindDomain b == Parse ]
+    pos = Map.fromList [ (bindName b, bindPos b) | b <- bs ]
+    extra = [ Binding Parse n [] (fixityRecord fx) (Map.findWithDefault Nothing n pos)
+            | (n, fx) <- scopeFixities bs, not (Set.member n own) ]
+    fixityRecord (prec, assoc) = Record ""
+      [ Binding Value "prec" [] (IntLit (fromIntegral prec)) Nothing
+      , Binding Value "assoc" [] (Name (if assoc == RightAssoc then "Right" else "Left")) Nothing ]
+exportFixities e = e
+
+-- | The second step of parseAndResolve, for an already resolved program.
+refixImports :: ResCtx -> FilePath -> String -> T.Text -> Expr -> IO (Either String Expr)
+refixImports ctx dir name src resolved
+  | Map.null fixities = pure (Right resolved)
+  | otherwise = case parseProgramWith fixities name src of
+      Left err -> pure (Left (errorBundlePretty err))
+      Right ast' -> do
+        li <- newIORef emptyLinkInfo
+        ch <- newIORef []
+        Right <$> resolveExpr ctx { rcLinkRef = li, rcChildren = ch } dir ast'
+  where fixities = importedFixities resolved
+
+-- | Fixities of the names a resolved program destructures from imported
+-- modules that declare them with :!, keyed by the local name.
+importedFixities :: Expr -> OpTable
+importedFixities = Map.fromList . go
+  where
+    go (Namespace bs) = scope bs
+    go (Record _ bs) = scope bs
+    go (App f x) = go f ++ go x
+    go (BinOp _ l r) = go l ++ go r
+    go (Lam _ b) = go b
+    go (Case e alts) = go e ++ concat [ go b ++ maybe [] go g | Alt _ g b <- alts ]
+    go (With e bs) = go e ++ concatMap (go . bindBody) bs
+    go (Thunk e) = go e
+    go (ListLit es) = concatMap go es
+    go _ = []
+    scope bs = scopeFixities bs ++ concat [ go (bindBody b) | b <- bs, not (isModule (bindBody b)) ]
+    isModule (Namespace _) = True
+    isModule _ = False
+
+-- | The fixities of the names one scope picks out of imported modules: a
+-- binding x = tmp.field, where tmp is bound in the same scope to a module
+-- (directly, or through other names for it) that declares field with :!.
+scopeFixities :: [Binding] -> [(T.Text, (Int, Assoc))]
+scopeFixities bs =
+  [ (bindName b, fx)
+  | b <- bs, bindDomain b == Value
+  , FieldAccess (Name tmp) field <- [bindBody b]
+  , Just ms <- [Map.lookup tmp modules]
+  , Just fx <- [lookup field [ (bindName m, fixityOf (bindBody m)) | m <- ms, bindDomain m == Parse ]] ]
+  where
+    direct = Map.fromList [ (bindName b, ms) | b <- bs, Namespace ms <- [bindBody b] ]
+    aliases = [ (bindName b, n) | b <- bs, bindDomain b == Value, Name n <- [bindBody b] ]
+    modules = grow direct
+    grow m = let m' = Map.union m (Map.fromList [ (a, ms) | (a, n) <- aliases, Just ms <- [Map.lookup n m] ])
+             in if Map.size m' == Map.size m then m else grow m'
+    fixityOf body =
+      let fields = case body of { Record _ fs -> fs; Namespace fs -> fs; _ -> [] }
+          field k = lookup k [ (bindName f, bindBody f) | f <- fields ]
+          prec = case field "prec" of { Just (IntLit n) -> fromIntegral n; _ -> 50 }
+          assoc = case field "assoc" of
+            Just (Name t) | "Right" `T.isPrefixOf` T.toTitle t -> RightAssoc
+            Just (Record t _) | "Right" `T.isPrefixOf` T.toTitle t -> RightAssoc
+            _ -> LeftAssoc
+      in (prec, assoc)
 
 resolveExpr :: ResCtx -> String -> Expr -> IO Expr
 -- Handle import' "path" (opts) — 2-arg import with options
@@ -797,12 +929,14 @@ stdModules = [ ("std/" ++ dropExtension f, TE.decodeUtf8 bs)
 -- | Parse, resolve, pre-reduce (with the module's own prelude) and cache a
 -- module's source.  Used for files and for the bundled std/ modules.
 loadModuleSource :: ResCtx -> FilePath -> T.Text -> IO Expr
-loadModuleSource ctx relPath src =
-  case parseProgram relPath src of
-    Left err -> pure $ Error (T.pack (errorBundlePretty err))
-    Right ast -> do
-      modifyIORef (rcInProgress ctx) (Set.insert relPath)
-      resolved <- resolveExpr ctx (takeDirectory relPath) ast
+loadModuleSource ctx relPath src = do
+  modifyIORef (rcInProgress ctx) (Set.insert relPath)
+  parsed <- parseAndResolve ctx (takeDirectory relPath) relPath src
+  case parsed of
+    Left err -> do
+      modifyIORef (rcInProgress ctx) (Set.delete relPath)
+      pure $ Error (T.pack err)
+    Right resolved -> do
       -- Pre-reduce module with its own prelude, then strip
       -- prelude bindings. This gives modules automatic access
       -- to prelude functions without leaking them into exports.
@@ -881,12 +1015,14 @@ resolveURLImport ctx coveredByParent url expectedHash _standardImport = do
         Left err -> pure $ Left $ Error (T.pack err)
         Right localPath -> do
           src <- TIO.readFile localPath
-          case parseProgram localPath src of
-            Left err -> pure $ Left $ Error (T.pack (errorBundlePretty err))
-            Right parsedAST -> do
-              -- Resolve recursively, collecting the URLs this module fetches
-              modifyIORef (rcChildren ctx) ([] :)
-              resolved <- resolveExpr ctx (urlDirName url) parsedAST
+          -- Resolve recursively, collecting the URLs this module fetches
+          modifyIORef (rcChildren ctx) ([] :)
+          parsed <- parseAndResolve ctx (urlDirName url) localPath src
+          case parsed of
+            Left err -> do
+              modifyIORef (rcChildren ctx) (drop 1)
+              pure $ Left $ Error (T.pack err)
+            Right resolved -> do
               frames <- readIORef (rcChildren ctx)
               let (subURLs, rest) = case frames of
                     (f:fs) -> (f, fs)
@@ -1135,7 +1271,7 @@ cmdPin cc noCache opts = do
     then putStrLn "No URL imports found."
     else do
       -- Resolve all imports to compute Merkle hashes
-      result <- resolveAndPin cc noCache True file (injectPrelude True ast)
+      result <- resolveAndPin cc noCache True False file (injectPrelude True ast)
       case result of
         Left err -> do
           hPutStrLn stderr err

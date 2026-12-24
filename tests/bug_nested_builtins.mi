@@ -9,18 +9,18 @@
 -- Using a function that doesn't internally call map also works correctly.
 
 -- chars_of uses map internally
-chars_of s = map (\i -> slice s i (i + 1)) (range 0 (strlen s))
+chars_of s = map (\i -> slice s i (i + 1)) (range 0 (len s))
 -- rev_via_chars: reverses string using fold over chars_of (uses map)
 rev_via_chars s = fold (\acc c -> c + acc) "" (chars_of s)
 -- rev_via_indices: reverses string using fold over range (no map)
-rev_via_indices s = fold (\acc i -> slice s i (i + 1) + acc) "" (range 0 (strlen s))
+rev_via_indices s = fold (\acc i -> slice s i (i + 1) + acc) "" (range 0 (len s))
 
 mn a b = if (a < b) a b
 range_s st sp step = if (st >= sp) ([]) (concat [st] (range_s (st + step) sp step))
 
 main world =
   s = "abcdefghij"
-  mk_chunks rev_fn = map (\i -> rev_fn (slice s i (mn (i + 5) (strlen s)))) (range_s 0 (strlen s) 5)
+  mk_chunks rev_fn = map (\i -> rev_fn (slice s i (mn (i + 5) (len s)))) (range_s 0 (len s) 5)
 
   -- Binding to variable first: WORKS
   mapped = mk_chunks rev_via_chars
@@ -33,7 +33,7 @@ main world =
   world.io.println ("reverse(inline,chars):" + toString (reverse (mk_chunks rev_via_chars)))
 
   -- Other builtins work fine with inline map:
-  world.io.println ("filter(inline,chars): " + toString (filter (\x -> strlen x > 0) (mk_chunks rev_via_chars)))
+  world.io.println ("filter(inline,chars): " + toString (filter (\x -> len x > 0) (mk_chunks rev_via_chars)))
   world.io.println ("head(inline,chars):   " + toString (head (mk_chunks rev_via_chars)))
 
   -- Verify all results match expected

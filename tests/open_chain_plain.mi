@@ -1,0 +1,14 @@
+-- Open chaining onto an earlier definition whose body is not a match,
+-- and onto a builtin of several arguments
+Card = {Card rank suit}
+eq a b = a == b
+eq a b = a -> Card = a.rank == b.rank
+
+-- a list case for replace; strings fall through to the builtin
+replace xs old new = xs -> Cons = map (\x -> if (x == old) new x) xs
+
+main world =
+  k = len world.argv
+  world.io.println [eq (Card 10 "H") (Card 10 "S"), eq 3 4, eq k k]
+  world.io.println (replace [1, 2, 1, k] 1 9)
+  world.io.println (replace ("a-b-" + toString k) "-" "+")

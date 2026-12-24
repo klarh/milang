@@ -1332,19 +1332,6 @@ static MiVal mi_builtin_len(MiVal v, void *e) {
   mi_errorf(NULL, "type error: len expects a String, List or Maybe, got %s", mi_type_name(v));
 }
 
-// charAt str i: the byte at i, as Maybe String
-struct mi_charAt_env { MiVal str; };
-static MiVal mi_builtin_charAt2(MiVal idx, void *env) {
-  struct mi_charAt_env *e = (struct mi_charAt_env *)env;
-  int64_t i = mi_expect_index(idx, "charAt");
-  if (i < 0 || i >= e->str.as.str.len) return mi_nothing();
-  return mi_just(mi_stringn(e->str.as.str.data + i, 1));
-}
-static MiVal mi_builtin_charAt(MiVal str, void *env) {
-  (void)env; struct mi_charAt_env *e = mi_nenv_alloc(sizeof(struct mi_charAt_env));
-  e->str = mi_expect_string(str, "charAt"); return mi_native_env_n(mi_builtin_charAt2, e, (int)(sizeof(*e) / sizeof(MiVal)));
-}
-
 // slice s start end: bytes (or list elements) in [start, end), clamped
 struct mi_slice_env1 { MiVal val; };
 struct mi_slice_env2 { MiVal val; int64_t start; };

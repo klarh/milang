@@ -1,4 +1,5 @@
-/* Extensible toString and eq via open function chaining */
+{contains} = import "std/list"
+/* Extensible toString via open function chaining, and an eq with a fallback case */
 
 Maybe = {Nothing; Just val}
 
@@ -7,11 +8,12 @@ toString val = val ->
   Nothing = "Nothing"
   Just = "Just(" + toString val.val + ")"
 
--- Extend eq for Maybe (Nothing == Nothing, Just x == Just y iff x == y)
+-- eq for Maybe (Nothing == Nothing, Just x == Just y iff x == y), else ==
 eqMaybe a b = a.val == b.val
 eq a b = a ->
   Nothing = tag b == "Nothing"
   Just = if (tag b == "Just") (eqMaybe a b) 0
+  _ = a == b
 
 main world =
   /* toString on primitives (falls through to _toString) */
@@ -43,7 +45,7 @@ main world =
   assert "eq Just Just same" (eq (Just 5) (Just 5) == 1)
   assert "eq Just Just diff" (eq (Just 5) (Just 6) == 0)
 
-  /* contains uses eq */
+  /* contains compares structurally (==) */
   ms = [Just 1, Nothing, Just 3]
   assert "contains Just 1" (contains ms (Just 1) == 1)
   assert "contains Just 2" (contains ms (Just 2) == 0)

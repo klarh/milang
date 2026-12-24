@@ -503,12 +503,6 @@ prims =
       pure (if b then t else e)
   , Prim "_truthy" 1 $ \[v] -> boolV <$> truthy v
   , Prim "len" 1 $ \[v] -> primLen v
-  , Prim "strlen" 1 $ \[v] -> primLen v
-  , Prim "charAt" 2 $ \[s0, i0] -> do
-      s <- expectString "charAt" s0
-      i <- expectIndex "charAt" i0
-      pure $ if i < 0 || i >= fromIntegral (BS.length s) then mkNothing
-             else mkJust (VStr (BS.singleton (BS.index s (fromIntegral i))))
   , Prim "slice" 3 $ \[v0, st0, en0] -> do
       v <- forceV v0
       case v of

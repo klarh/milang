@@ -1,0 +1,2 @@
+{(<+>)} = import "ops.mi"
+tight = 2 * 3 <+> 4

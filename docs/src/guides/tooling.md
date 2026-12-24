@@ -69,7 +69,7 @@ Ensure your mdBook configuration registers the `mdbook-milang.py` preprocessor, 
 ## Common issues & debugging
 
 - `toInt` / `toFloat` return `Nothing` on parse failure — check results with pattern matching on `Just` / `Nothing`.
-- `charAt` and `getField` return `Nothing` when out-of-bounds or missing.
+- `at`, `charAt` and `getField` return `Nothing` when out-of-bounds or missing.
 - Division/modulo by zero is handled at the runtime/C level (implementation-defined); avoid relying on undefined behaviour in portable code.
 - Use `milang reduce --no-reduce` to inspect how the parser grouped expressions if you hit unexpected parse errors.
 

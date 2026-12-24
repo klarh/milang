@@ -1,4 +1,5 @@
 -- Test type conversion builtins: float, round, floor, ceil, abs
+{max; min; neg} = import "std/math"
 
 main world =
   io = world.io

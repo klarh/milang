@@ -1,4 +1,5 @@
 -- Test string utility functions: startsWith, endsWith, words, lines, unwords, unlines
+{at} = import "std/list"
 {endsWith; lines; startsWith; unlines; unwords; words} = import "std/string"
 
 main world =

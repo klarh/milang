@@ -1,0 +1,5 @@
+/* The importer's own :! declaration wins over the module's */
+{(<+>)} = import "lib/ops.mi"
+(<+>) :! (prec = 10)
+
+main world = world.io.println (toString (2 * 3 <+> 4))

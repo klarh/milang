@@ -1,5 +1,6 @@
 -- Lazy list tails (`Cons x ~rest`) must be forced when pattern matched, in
 -- the native backend as well as the interpreter.
+{drop; take} = import "std/list"
 nat n = Cons n ~(nat (n + 1))
 
 main world =

@@ -1,5 +1,6 @@
 -- A residual argument used more than once by the callee is bound once
 -- (not copied into each use site). Results must match substitution.
+{at} = import "std/list"
 twice s = s + "|" + s
 both n = n * n + n
 pick xs = if (len xs > 1) (default "?" (at xs 1)) (default "none" (head xs))

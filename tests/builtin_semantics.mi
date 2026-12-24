@@ -7,6 +7,7 @@
 --
 -- Strings are byte sequences (UTF-8): len counts bytes, indices are byte
 -- offsets, and toUpper/toLower/trim only touch ASCII.
+{charAt} = import "std/string"
 
 check label expected actual world =
   if (toString expected == toString actual) 0 (world.io.println ("FAIL " + label + ": folded " + toString expected + ", runtime " + toString actual) + 1)

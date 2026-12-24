@@ -1,4 +1,5 @@
 -- Test recursion patterns
+{at; push} = import "std/list"
 
 -- Factorial
 factorial n = if (n == 0) 1 (n * factorial (n - 1))

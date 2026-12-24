@@ -1,5 +1,5 @@
 -- Test partition: split list by predicate
-{partition} = import "std/list"
+{partition; contains} = import "std/list"
 
 parts = partition (\x -> x > 3) [1, 5, 2, 4, 3, 6]
 

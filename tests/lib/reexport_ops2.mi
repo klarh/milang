@@ -1,0 +1,5 @@
+/* A second hop, through a name for the module; overrides (<++>) */
+reexported = import "reexport_ops.mi"
+again = reexported
+{(<+>); (|:); (<++>)} = again
+(<++>) :! (prec = 10; assoc = Right)

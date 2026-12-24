@@ -1,4 +1,6 @@
 -- Test Maybe-returning builtins for safety
+{charAt} = import "std/string"
+{at; init; last} = import "std/list"
 main world =
   -- head/tail on empty → Nothing
   world.io.println (toString (head []))

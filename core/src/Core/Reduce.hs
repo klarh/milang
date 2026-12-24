@@ -83,7 +83,7 @@ envDelete n env = env { envMap = Map.delete n (envMap env) }
 -- is the prelude's own use of the builtin)
 isBuiltinRef :: Env -> Text -> Bool
 isBuiltinRef env n
-  | stripShadowPrefix n /= n = True
+  | stripShadowPrefix n /= n, not ("M_" `T.isPrefixOf` stripShadowPrefix n) = True
   | otherwise = case envLookup n env of
       Just (Builtin _) -> True
       _ -> False
@@ -1047,7 +1047,7 @@ builtinNames = Set.fromList (map primName prims) <> Set.fromList
   [ "len", "trim", "toUpper", "toLower", "toString", "toInt", "toFloat"
   , "abs", "float", "round", "floor", "ceil"
   , "tag", "fields", "fieldNames", "getField", "setField"
-  , "replace", "slice", "indexOf", "charAt", "split", "join"
+  , "replace", "slice", "indexOf", "split", "join"
   , "concat"
   , "error", "byteAt", "fromByte", "bitAnd", "bitOr", "bitXor"
   ]
@@ -1760,8 +1760,14 @@ hoistModules bs0 = go Set.empty bs0
             -- annotations (effects, docs, types) go with the moved binding
             -- too, and stay on the module's name; a type naming one of the
             -- module's own types is only checked there
+            -- (only the module's own: the prelude's annotations of its
+            -- builtins, readLine :~ [console], are in ns too)
+            srcOf = Map.fromList [ (bindName d, fmap srcFile (bindPos d)) | d <- ns, bindDomain d `elem` [Value, Lazy] ]
+            ownAnnot d = case (bindPos d, Map.lookup (bindName d) srcOf) of
+              (Just p, Just (Just f)) -> srcFile p == f
+              _ -> True
             annotBs = [ d { bindName = ren (bindName d) }
-                      | d <- ns, bindDomain d `notElem` [Value, Lazy], bindName d `Set.member` moved
+                      | d <- ns, bindDomain d `notElem` [Value, Lazy], bindName d `Set.member` moved, ownAnnot d
                       , bindDomain d /= Type || Set.null (Set.intersection ctorNames (exprAllVars (bindBody d))) ]
             inner d
               | bindDomain d `elem` [Value, Lazy], bindName d `Set.member` moved =
@@ -1896,14 +1902,16 @@ chainBodies new old = case (new, old) of
   (Lam p1 inner1, Lam p2 inner2)
     | p1 == p2  -> Lam p1 <$> chainBodies inner1 inner2
     | otherwise -> Lam p1 <$> chainBodies inner1 (substExpr p2 (Name p1) inner2)
-  -- Old is not a Lam (e.g. Builtin alias) — recurse treating old as a function
-  (Lam p1 inner1, _) -> Lam p1 <$> chainBodies inner1 old
+  -- Old is not a Lam (e.g. Builtin alias): it is a function, so the body
+  -- it falls back to is old applied to the parameter
+  (Lam p1 inner1, _) -> Lam p1 <$> chainBodies inner1 (App old (Name (lamParamName p1)))
   (Case scrut newAlts, Case _ oldAlts)
     | not (hasWildcard newAlts) ->
       Just $ Case scrut (newAlts ++ oldAlts)
+  -- old is the earlier definition's body (any expression): the fallback
   (Case scrut newAlts, _)
     | not (hasWildcard newAlts) ->
-      Just $ Case scrut (newAlts ++ [Alt PWild Nothing (App old scrut)])
+      Just $ Case scrut (newAlts ++ [Alt PWild Nothing old])
   _ -> Nothing
   where
     hasWildcard [] = False
@@ -1926,7 +1934,7 @@ exprFreeVars (App f x)       = Set.union (exprFreeVars f) (exprFreeVars x)
 exprFreeVars (Lam p b)       = Set.delete (lamParamName p) (Set.delete p (exprFreeVars b))
 exprFreeVars (Record _ bs)   = Set.unions (map bindingFreeVars bs)
 exprFreeVars (FieldAccess e _) = exprFreeVars e
-exprFreeVars (Namespace bs)  = bindingsFreeVars bs
+exprFreeVars (Namespace bs)  = Set.difference (bindingsFreeVars bs) (Set.fromList (map bindName bs))
 exprFreeVars (Case s alts)   = Set.union (exprFreeVars s) (Set.unions (map altFreeVars alts))
 exprFreeVars (Thunk e)       = exprFreeVars e
 exprFreeVars (ListLit es)    = Set.unions (map exprFreeVars es)
@@ -2355,7 +2363,6 @@ occursInAny _ _               = False
 builtinTypeEnv :: TypeEnv
 builtinTypeEnv = Map.fromList
   [ ("len",        TFun TAny TInt)
-  , ("strlen",     TFun TStr TInt)
   , ("slice",      TFun TAny (TFun TInt (TFun TInt TAny)))
   , ("fields",     TFun TAny (TUnion "List" ["Nil", "Cons"]))
   , ("fieldNames", TFun TAny (TUnion "List" ["Nil", "Cons"]))

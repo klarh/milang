@@ -9,8 +9,8 @@
 
 build n acc = if (n <= 0) acc (build (n - 1) (acc + "abcdefghij"))
 
--- This function references s multiple times (in strlen and fold lambda)
-use_s s = fold (\acc i -> acc + strlen s) 0 (range 0 10)
+-- This function references s multiple times (in len and fold lambda)
+use_s s = fold (\acc i -> acc + len s) 0 (range 0 10)
 
 main world =
   -- FAST: let-bound argument (evaluated once)

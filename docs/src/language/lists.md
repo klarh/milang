@@ -26,8 +26,11 @@ b = range 1 11
 
 `head`, `tail`, `last`, and `init` all return `Maybe` values — `Just x` on
 success, `Nothing` on an empty list. `at` returns `Maybe` for index access.
+(`head` and `tail` are in the prelude; `last`, `init`, `at` and the other
+functions imported below are in `std/list`.)
 
 ```milang,run
+{last; init; at} = import "std/list"
 xs = [10, 20, 30]
 a = head xs
 b = tail xs
@@ -79,6 +82,7 @@ backwards = reverse [1, 2, 3, 4, 5]
 ### take / drop
 
 ```milang,run
+{take; drop} = import "std/list"
 front = take 3 [1, 2, 3, 4, 5]
 back = drop 3 [1, 2, 3, 4, 5]
 ```
@@ -88,6 +92,7 @@ back = drop 3 [1, 2, 3, 4, 5]
 Pair up elements from two lists:
 
 ```milang,run
+{zip} = import "std/list"
 pairs = zip [1, 2, 3] [10, 20, 30]
 ```
 
@@ -96,12 +101,14 @@ pairs = zip [1, 2, 3] [10, 20, 30]
 Produce `[index, value]` pairs:
 
 ```milang,run
+{enumerate} = import "std/list"
 indexed = enumerate ["a", "b", "c"]
 ```
 
 ## Combining Lists
 
 ```milang,run
+{push} = import "std/list"
 joined = concat [1, 2] [3, 4]
 appended = push [1, 2, 3] 4
 ```
@@ -115,6 +122,7 @@ csv = join ", " ["alice", "bob", "carol"]
 ## Querying
 
 ```milang,run
+{product; contains} = import "std/list"
 xs = [1, 2, 3, 4, 5]
 a = sum xs
 b = product xs

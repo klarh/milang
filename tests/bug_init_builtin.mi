@@ -1,6 +1,7 @@
 -- Regression test: init builtin in closure/fold contexts
 -- init internally uses fold on a Maybe value (init returns Maybe).
 -- The fold specialization must handle Maybe (Nothing/Just), not just List (Nil/Cons).
+{init} = import "std/list"
 
 outer f acc _ = inner f acc
   inner f acc = acc + 1

@@ -1,6 +1,6 @@
 -- Test unfold: generate list from seed
 -- unfold f seed applies f to seed; if Nothing, stop; if Just {fst, snd}, emit fst, continue with snd
-{unfold} = import "std/list"
+{unfold; at; last} = import "std/list"
 
 -- Count down from 5
 countdown = unfold (\n -> if (n <= 0) Nothing (Just {fst = n; snd = n - 1})) 5

@@ -31,7 +31,7 @@ circumference r = 2 * pi * r
 ## Standard Modules
 
 The prelude stays small; more utilities ship with the compiler as modules
-named `std/...` (`std/list`, `std/string`, `std/function`, `std/monad`).
+named `std/...` (`std/list`, `std/string`, `std/math`).
 They are imported like files, and are usually destructured:
 
 ```milang,run
@@ -41,6 +41,10 @@ result = sort (nub [3, 1, 3, 2])
 ```
 
 See the [Standard Library Reference](./stdlib.md#standard-modules) for their contents.
+
+Operators are destructured in parentheses, as in
+`{(<+>); add = (<+>)} = import "ops.mi"`, and keep the module's precedence;
+see [Importing operators](./user-operators.md#importing-operators).
 
 ## URL Imports
 

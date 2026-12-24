@@ -1,3 +1,5 @@
+{max; min} = import "std/math"
+{charAt} = import "std/string"
 greeting = "hello world"
 
 -- len works on strings

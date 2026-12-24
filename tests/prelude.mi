@@ -1,3 +1,7 @@
+id x = x
+flip f a b = f b a
+{contains; drop; enumerate; init; last; product; take; zip} = import "std/list"
+const x y = x
 /* Standard prelude tests */
 
 /* identity and const */

@@ -20,19 +20,35 @@ it infix without parentheses: `5 <=> 3`.
 
 ## Setting precedence and associativity
 
-By default a user-defined operator gets a low precedence. Use a **parse
-declaration** (`:!`) to set the precedence level and associativity. The
-declaration must appear before the operator's first infix use:
+By default a user-defined operator has precedence 50 (the same as `+`) and
+is left-associative. Use a **parse declaration** (`:!`) to set the
+precedence level and associativity. It applies to the whole file, wherever it
+appears:
 
 ```milang
-(<+>) :! (prec = 6; assoc = Left)
+(<+>) :! (prec = 60; assoc = Left)
 (<+>) a b = (x = a.x + b.x; y = a.y + b.y)
 
 result = (x=1;y=2) <+> (x=3;y=4)
 ```
 
-- `prec` — an integer; higher binds tighter (e.g. `*` is 7, `+` is 6).
+- `prec` — an integer; higher binds tighter (e.g. `*` is 100, `+` is 50,
+  `==` is 30, `&&` is 20, `|>` is 5).
 - `assoc` — `Left` or `Right`; controls grouping of chained uses.
+
+## Importing operators
+
+Operators are picked out of a module like any other name, written in
+parentheses. They keep the precedence and associativity the module declared
+for them with `:!`, and can be renamed on the way in:
+
+```milang
+{(<+>); (|:); add = (<+>); (<->) = (%%)} = import "ops.mi"
+```
+
+A `:!` declaration in the importing file overrides the module's. A module
+that imports an operator passes its fixity on (or its own override), so an
+operator keeps it however many modules it travels through.
 
 ## Operators as first-class values
 

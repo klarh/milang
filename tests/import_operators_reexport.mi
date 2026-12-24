@@ -1,0 +1,7 @@
+/* Fixities survive re-imports, renames and module aliases */
+{(<+>); (|:); (<++>)} = import "lib/reexport_ops2.mi"
+
+main world =
+  world.io.println (toString (2 * 3 <+> 4))
+  world.io.println ("a" |: "b" |: "c")
+  world.io.println (toString (2 * 3 <++> 4))

@@ -1,5 +1,6 @@
 -- A module's trim adds a case for its buffers and chains to the builtin
 -- trim for strings, for values known when compiling and at run time
+{at} = import "std/list"
 m = import "lib/test_self_ref_module.mi"
 
 main world =

@@ -1,4 +1,5 @@
 -- world.time, world.random, fs.read.list/stat, fs.write.mkdir, io.readAll
+{charAt} = import "std/string"
 hex s = fold (\acc i -> acc + digit (byte s i / 16) + digit (byte s i % 16)) "" (range 0 (len s))
 byte s i = default 0 (byteAt s i)
 digit n = charAt "0123456789abcdef" n -> Just c = c; Nothing = "?"

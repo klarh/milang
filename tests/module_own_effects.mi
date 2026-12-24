@@ -1,0 +1,6 @@
+-- A module's own readLine is not the prelude's (whose effect is console)
+m :~ []
+m = import "lib/own_readline.mi"
+main world =
+  world.io.println (m.foo 1)
+  world.io.println (m.readLine 10)

@@ -45,20 +45,17 @@ These functions are designed to be extended via [open function chaining](./open-
 |----------|-----------|-------------|
 | `truthy` | `a : Num` | Boolean coercion. Falsy: `0`, `0.0`, `""`, `False`, `Nil`. Truthy: everything else. Used by `if`, guards, `not`, `&&`, `\|\|`. |
 | `toString` | `a : Str` | String conversion. Handles `True`, `False`, `Nil` symbolically; delegates to `_toString` for primitives (int, float, string). |
-| `eq` | `a : a : Num` | Equality. Default falls through to structural `==`. Used by `contains`. |
 
-## Core Functions
+## Logic
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `id` | `a : a` | Identity function. |
-| `const` | `a : b : a` | Returns first argument, ignores second. |
-| `flip` | `(a : b : c) : b : a : c` | Flips the first two arguments of a function. |
 | `not` | `a : Num` | Logical negation via `truthy`. |
 
 ## List Functions
 
-These functions work on `List` values. Functions marked with † also work on `Maybe` via [additive type annotations](./types.md#additive-type-annotations-ad-hoc-polymorphism).
+The prelude keeps a small core of list functions; `take`, `drop`, `at`,
+`zip`, `push` and the rest are in [`std/list`](#standard-modules). These functions work on `List` values. Functions marked with † also work on `Maybe` via [additive type annotations](./types.md#additive-type-annotations-ad-hoc-polymorphism).
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
@@ -70,32 +67,13 @@ These functions work on `List` values. Functions marked with † also work on `M
 | `map` † | `(a : b) : List : List` | Apply function to each element (or to `Just` value). |
 | `filter` † | `(a : Num) : List : List` | Keep elements where predicate is `truthy` (or filter `Just` value). |
 | `concat` † | `List : List : List` | Concatenate two lists (or combine two `Maybe`s, preferring first `Just`). |
-| `push` | `List : a : List` | Append element to end of list. |
-| `at` | `List : Num : Maybe` | Get element at index (zero-based); returns `Nothing` if out of bounds. `at'` takes index first. |
 | `sum` | `List : Num` | Sum of numeric list. |
-| `product` | `List : Num` | Product of numeric list. |
 | `any` † | `(a : Num) : List : Num` | `1` if predicate is `truthy` for any element (or for `Just` value). |
 | `all` † | `(a : Num) : List : Num` | `1` if predicate is `truthy` for all elements (or for `Just` value). |
-| `contains` | `List : a : Num` | `1` if list contains element (via `eq`). |
 | `range` | `Num : Num : List` | Integer range `[start, end)`. |
-| `zip` | `List : List : List` | Pair corresponding elements into 2-element lists. |
-| `last` | `List : Maybe` | Last element wrapped in `Maybe` (`Nothing` if empty). |
-| `init` | `List : Maybe` | All elements except the `last` wrapped in `Maybe` (`Nothing` if empty). |
 | `reverse` | `List : List` | Reverse a list. |
-| `take` | `Num : List : List` | First `n` elements. |
-| `drop` | `Num : List : List` | Drop first `n` elements. |
-| `enumerate` | `List : List` | Pair each element with its index: `[[0, a], [1, b], ...]`. |
 | `join` | `Str : List : Str` | Join string list with separator (in linear time: build long strings as a list of pieces and join them, rather than with repeated `+`). |
 | `len` † | `a : Num` | Length of a string, list, or `Maybe` (`1` for `Just`, `0` for `Nothing`). |
-
-## Numeric Functions
-
-| Function | Signature | Description |
-|----------|-----------|-------------|
-| `abs` | `Num : Num` | Absolute value. |
-| `neg` | `Num : Num` | Negation (`0 - x`). |
-| `min` | `Num : Num : Num` | Minimum of two numbers. |
-| `max` | `Num : Num : Num` | Maximum of two numbers. |
 
 ## String Builtins
 
@@ -108,8 +86,6 @@ than bytes, use the UTF-8 functions in `std/string` (`codepoints`,
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `strlen` | `Str : Num` | Length of a string in bytes. |
-| `charAt` | `Str : Num : Maybe` | The byte at an index, as a one-byte string: `Just` when the index is in range, `Nothing` otherwise. |
 | `indexOf` | `Str : Str : Num` | Byte offset of the first occurrence of a substring (`-1` if absent, `0` for `""`). |
 | `slice` | `Str : Num : Num : Str` | Bytes from a start index up to (not including) an end index; indices are clamped to the string. Also works on lists. |
 | `split` | `Str : Str : List` | Split by a delimiter; an empty delimiter splits into single bytes. |
@@ -176,32 +152,19 @@ Functions beyond the prelude live in modules bundled with the compiler.
 Import what you need:
 
 ```milang
-{sort; nub} = import "std/list"
+{take; sort; nub} = import "std/list"
 str = import "std/string"
 ```
 
 | Module | Functions |
 |--------|-----------|
-| `std/list` | `sort xs`, `sortBy cmp xs` (stable merge sort: equal elements keep their order; `cmp` returns negative / 0 / positive), `nub xs`, `nubBy eq xs`, `groupBy eq xs`, `partition pred xs` (`(yes = …; no = …)`), `flatMap f xs` (also on `Maybe`), `foldRight f z xs`, `scanLeft f acc xs`, `unfold f seed` (`f` returns `Nothing` or `Just {fst = elem; snd = nextSeed}`), `iterate f x` (lazy, infinite) |
-| `std/string` | `startsWith s prefix`, `endsWith s suffix`, `words s`, `lines s`, `unwords xs`, `unlines xs`; UTF-8: `codepoints s` (list of Ints), `fromCodepoint n`, `fromCodepoints ns`, `charCount s` (characters, not bytes), `chars s` (one string per character) |
-| `std/math` | `sqrt`, `cbrt`, `exp`, `expm1`, `log` (natural), `log10`, `log2`, `log1p`, `pow x y`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2 y x`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `hypot x y`, `fmod x y`, `trunc` (to a Float), `isNaN`, `isInf`, `isFinite`, `degrees`, `radians`, and the constants `pi`, `tau`, `e`, `inf`, `nan`. These are compiler primitives (the C library's libm), not FFI: they fold at compile time and work under `--no-ffi`. |
-| `std/result` | `andThen f r`, `map f r`, `mapErr f r`, `withDefault d r`, `orElse f r` (recover from an `Err`), `collect rs` (`Ok` list of values, or the first `Err`), `partition rs` (`(oks = …; errs = …)`), `isOk r`, `isErr r`, `fromMaybe msg m`, `toMaybe r`. Import it whole (`res = import "std/result"`): its `map` would shadow the prelude's |
-| `std/builder` | `new`, `from s`, `add b s`, `addAll b strs`, `addLine b s`, `addByte b n`, `addBytes b ns`, `size b` (bytes so far), `toString b`. Builds a string (or binary data) piece by piece in linear time; `acc + piece` in a loop copies the whole string each time. |
-| `std/function` | `curry f a b`, `uncurry f pair`, `on f g a b`, `fst pair`, `snd pair` (pairs are `(fst = a; snd = b)` records) |
-| `std/monad` | `monad (bind = …; return = …)` builds a do-block processor; `maybe` is the `Maybe` monad |
+| `std/list` | `take n xs`, `drop n xs`, `at xs i` (`Maybe`), `last xs` / `init xs` (`Maybe`), `push xs x` (append), `contains xs x` (by `==`), `product xs`, `zip xs ys` (`[a, b]` pairs), `enumerate xs` (`[index, x]` pairs); `sort xs`, `sortBy cmp xs` (stable merge sort: equal elements keep their order; `cmp` returns negative / 0 / positive), `nub xs`, `nubBy eq xs`, `groupBy eq xs`, `partition pred xs` (`(yes = …; no = …)`), `flatMap f xs` (also on `Maybe`), `foldRight f z xs`, `scanLeft f acc xs`, `unfold f seed` (`f` returns `Nothing` or `Just {fst = elem; snd = nextSeed}`), `iterate f x` (lazy, infinite) |
+| `std/string` | `startsWith s prefix`, `endsWith s suffix`, `words s`, `lines s`, `unwords xs`, `unlines xs`, `charAt s i` (the byte at `i` as a one-byte string: `Just`, or `Nothing` outside the string); UTF-8: `codepoints s` (list of Ints), `fromCodepoint n`, `fromCodepoints ns`, `charCount s` (characters, not bytes), `chars s` (one string per character) |
+| `std/math` | `abs`, `neg`, `min a b`, `max a b`; `sqrt`, `cbrt`, `exp`, `expm1`, `log` (natural), `log10`, `log2`, `log1p`, `pow x y`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2 y x`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `hypot x y`, `fmod x y`, `trunc` (to a Float), `isNaN`, `isInf`, `isFinite`, `degrees`, `radians`, and the constants `pi`, `tau`, `e`, `inf`, `nan`. The floating-point functions are compiler primitives (the C library's libm), not FFI: they fold at compile time and work under `--no-ffi`. |
 
-```milang,run
-{maybe} = import "std/monad"
-
-safeDiv a b = if (b == 0) Nothing (Just (a / b))
-
-main world =
-  r = maybe =>
-    x = safeDiv 100 5
-    y = safeDiv x 2
-    x + y
-  world.io.println r
-```
+Everything else (result helpers, string builders, monads, combinators such
+as `id` and `flip`) is library code in
+[milang-bits](https://github.com/klarh/milang-bits).
 
 ## Memory Management
 

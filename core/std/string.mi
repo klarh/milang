@@ -66,3 +66,7 @@ charCount :: Str : Num
 -- The characters of a UTF-8 string, each as a String.
 chars str = map fromCodepoint (codepoints str)
 chars :: Str : List
+
+-- The byte at index i as a one-byte string (Just), or Nothing outside the string
+charAt s i = if (i >= 0 && i < len s) (Just (slice s i (i + 1))) Nothing
+charAt :: Str : Num : Maybe

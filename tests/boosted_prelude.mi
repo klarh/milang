@@ -1,7 +1,6 @@
 -- Test boosted prelude functions
 {flatMap; foldRight; groupBy; nub; sort} = import "std/list"
 {endsWith; startsWith; unwords; words} = import "std/string"
-{fst; on; snd; uncurry} = import "std/function"
 
 -- flatMap: map then flatten
 r1 = flatMap (\x -> [x, x * 10]) [1, 2, 3]
@@ -30,20 +29,20 @@ r7 = startsWith "hello" "xyz"
 r8 = words "the quick brown fox"
 r9 = unwords ["a", "b", "c"]
 
--- fst / snd
-r10 = fst (fst = 42; snd = "hello")
-r11 = snd (fst = 42; snd = "hello")
+-- tuple fields
+r10 = (42, "hello")._0
+r11 = (42, "hello")._1
 
 -- fold on Maybe (replaces from_maybe)
 r12 = fold (\_ x -> x * 2) 0 (Just 21)
 r13 = fold (\_ x -> x * 2) 0 Nothing
 
--- curry / uncurry
-addPair = uncurry (\a b -> a + b)
-r14 = addPair (fst = 3; snd = 4)
+-- a function of a pair
+addPair p = p._0 + p._1
+r14 = addPair (3, 4)
 
 -- on
-cmpLen = on (\a b -> a - b) len
+cmpLen a b = len a - len b
 r15 = cmpLen [1, 2, 3] [1, 2]
 
 -- groupBy

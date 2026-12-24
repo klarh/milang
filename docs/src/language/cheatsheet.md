@@ -298,7 +298,6 @@ f #param = $param       -- auto-quote param: compiler quotes arg at call site
 - `toFloat s` — parse string to float; returns `Just` on success, `Nothing` on failure
 
 ### String
-- `charAt s i` — byte at index; returns `Just` a one-byte string when the index is valid, otherwise `Nothing`
 - `slice s start end` — substring (byte indices)
 - `indexOf haystack needle` — byte offset of substring (-1 if not found)
 - `split s sep` — split string by separator
@@ -313,20 +312,16 @@ f #param = $param       -- auto-quote param: compiler quotes arg at call site
 - `error msg` — stop with an error message
 
 ### List (prelude)
-- `head xs` / `tail xs` / `last xs` / `init xs` — return `Maybe` (`Just` value or `Nothing`)
+- `head xs` / `tail xs` — return `Maybe` (`Just` value or `Nothing`)
 - `map f xs` / `filter f xs` / `fold f acc xs`
-- `concat xs ys` / `push xs x` / `reverse xs`
-- `take n xs` / `drop n xs` / `slice xs start end`
-- `zip xs ys` / `enumerate xs` / `range start end`
-- `sum xs` / `product xs` / `join sep xs`
-- `any f xs` / `all f xs` / `contains x xs`
-- `at lst i` / `at' i lst` — element at index (returns `Maybe`)
+- `concat xs ys` / `reverse xs` / `slice xs start end` / `range start end`
+- `sum xs` / `join sep xs` / `null xs` / `default d m`
+- `any f xs` / `all f xs`
 
 ### Standard modules (`import "std/..."`)
-- `std/list` — `sort`, `sortBy`, `nub`, `nubBy`, `groupBy`, `partition`, `flatMap`, `foldRight`, `scanLeft`, `unfold`, `iterate`
-- `std/string` — `startsWith`, `endsWith`, `words`, `lines`, `unwords`, `unlines`
-- `std/function` — `curry`, `uncurry`, `on`, `fst`, `snd`
-- `std/monad` — `monad`, `maybe`
+- `std/list` — `take`, `drop`, `at`, `last`, `init`, `push`, `contains`, `product`, `zip`, `enumerate`, `sort`, `sortBy`, `nub`, `nubBy`, `groupBy`, `partition`, `flatMap`, `foldRight`, `scanLeft`, `unfold`, `iterate`
+- `std/string` — `startsWith`, `endsWith`, `words`, `lines`, `unwords`, `unlines`, `charAt`, UTF-8 (`codepoints`, `chars`, ...)
+- `std/math` — `abs`, `neg`, `min`, `max`, and floating-point math (`sqrt`, `sin`, `pi`, ...)
 
 ### Record introspection
 - `fields r` — list of `(name = …; value = …)` records

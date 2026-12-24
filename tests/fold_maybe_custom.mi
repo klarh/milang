@@ -2,6 +2,7 @@
 -- 1. fold with known lambda over Maybe (Nothing/Just alternatives)
 -- 2. init builtin (uses fold on Maybe internally)
 -- 3. nested fold (inner fold inside outer fold's lambda)
+{init} = import "std/list"
 
 -- fold over Maybe (Nothing = base, Just v = f acc v)
 test_fold_maybe world =

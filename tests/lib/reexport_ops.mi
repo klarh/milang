@@ -1,0 +1,2 @@
+/* Passes on operators from ops.mi, one of them renamed */
+{(<+>); (|:) = (|:); (<++>) = (<+>)} = import "ops.mi"

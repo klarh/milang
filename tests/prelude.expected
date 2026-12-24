@@ -1,3 +1,6 @@
+id = <closure>
+flip = <closure>
+const = <closure>
 id_test = 42
 const_test = 1
 flip_test = 4

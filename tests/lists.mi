@@ -1,4 +1,5 @@
 -- Test list literals and built-in functions
+{at; push} = import "std/list"
 xs = [1, 2, 3, 4, 5]
 main1 :~ [console]
 main1 = world.io.println xs

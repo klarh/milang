@@ -1,5 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
-module Core.Parser (parseProgram, parseExpr) where
+module Core.Parser (parseProgram, parseProgramWith, parseExpr) where
 
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -21,10 +21,15 @@ import Core.Lexer (Parser, Assoc(..), OpTable, PEnv(..), withFold, sc, scn, lexe
 -- ── Entry points ──────────────────────────────────────────────────
 
 parseProgram :: String -> Text -> Either (ParseErrorBundle Text Void) Expr
-parseProgram name src =
+parseProgram = parseProgramWith Map.empty
+
+-- | Parse with extra operator fixities (e.g. from imported modules); the
+-- file's own :! declarations take precedence over them.
+parseProgramWith :: OpTable -> String -> Text -> Either (ParseErrorBundle Text Void) Expr
+parseProgramWith extra name src =
   let (opTable, warnings) = scanParseDecls src
   in unsafePerformIO (mapM_ (hPutStrLn stderr) warnings) `seq`
-     runReader (runParserT (scn *> pProgram <* eof) name src) (PEnv opTable Nothing)
+     runReader (runParserT (scn *> pProgram <* eof) name src) (PEnv (Map.union opTable extra) Nothing)
 
 parseExpr :: String -> Text -> Either (ParseErrorBundle Text Void) Expr
 parseExpr name src =
@@ -185,11 +190,16 @@ pTupleDestruct = do
 pDestructField :: Parser (Text, Text)
 pDestructField = do
   skipBraceWhitespace
-  name <- pIdentifier
-  mField <- optional (symbol "=" *> pIdentifier)
+  name <- pDestructName
+  mField <- optional (symbol "=" *> pDestructName)
   pure $ case mField of
     Just field -> (name, field)
     Nothing    -> (name, name)
+
+-- | A name in a destructuring pattern: an identifier or a parenthesized
+-- operator, as in {(>>); (<+>) = (+)} = import "ops".
+pDestructName :: Parser Text
+pDestructName = pIdentifier <|> try (symbol "(" *> pOperator <* symbol ")")
 
 -- | Parse a value binding: name [params] = expr or name [params] := expr
 pValueBinding :: Pos -> Parser Binding

@@ -1,6 +1,7 @@
 -- A builtin applied to its first argument keeps it in a closure; computing
 -- the next argument may run a collection, which must keep that closure's
 -- data alive (it used to be freed: a crash or garbage).
+{charAt} = import "std/string"
 work n = len (join "" (map toString (range 0 n)))
 
 main world =

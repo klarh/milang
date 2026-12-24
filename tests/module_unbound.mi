@@ -1,0 +1,4 @@
+-- A module's free names are not resolved against the importer's names
+{push} = import "std/list"
+m = import "lib/uses_unbound.mi"
+main world = world.io.println (m.append3 [1, 2])

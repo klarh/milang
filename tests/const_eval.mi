@@ -2,6 +2,7 @@
 -- interpreter: deep recursion over constant data, if/&& branches that must
 -- stay unevaluated, an error in a branch that is not taken, and a call too
 -- big for the budget (left to run at run time) all give the same results.
+{push} = import "std/list"
 fib n = if (n < 2) n (fib (n - 1) + fib (n - 2))
 countDown n acc = if (n == 0) acc (countDown (n - 1) (push acc n))
 digits s i acc = if (i >= len s) acc (digits s (i + 1) (acc * 10 + default 0 (toInt (slice s i (i + 1)))))

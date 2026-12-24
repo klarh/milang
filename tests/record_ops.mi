@@ -1,4 +1,5 @@
 -- Test record operations: creation, field access, nested records, record update
+{last} = import "std/list"
 
 point = (x = 10; y = 20)
 

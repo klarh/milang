@@ -47,9 +47,11 @@ This makes `greet` unable to access process or filesystem capabilities.
 A more advanced "Hello World" might greet someone by name, using command-line arguments. The `world.argv` list contains the arguments. The following example, which you can save as `hello_argv.mi`, demonstrates this. It uses a helper function to safely get an argument or fall back to a default value.
 
 ```milang,run
+{at} = import "std/list"
+
 -- main entrypoint
 main world =
-  name = default "World" (at' 1 world.argv)
+  name = default "World" (at world.argv 1)
   world.io.println ("Hello, " + name + "!")
 ```
 
@@ -68,7 +70,7 @@ Run this from your terminal:
 This example shows several concepts:
 
 - `world.argv`: A list of strings from the command line.
-- `at'`: A prelude function to safely get an element from a list by index. It returns a `Maybe` value. (`at'` takes index first; `at` takes list first for use as an operator: `` xs `at` 1 ``).
+- `at`: from the standard module `std/list`, imported by name on the first line. It gets an element from a list by index, returning a `Maybe` value.
 - `default`: A prelude function that unwraps a `Maybe`, returning the given default value if `Nothing` (like Haskell's `fromMaybe`).
 
 This pattern of using helpers to safely extract information is common in Milang.

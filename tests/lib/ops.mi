@@ -1,0 +1,6 @@
+/* Operators for import tests: (<+>) binds tighter than *, (|:) is right-assoc */
+(<+>) a b = a + b
+(<+>) :! (prec = 120; assoc = Left)
+(|:) a b = "(" + a + " " + b + ")"
+(|:) :! (prec = 7; assoc = Right)
+(%%) a b = a - b

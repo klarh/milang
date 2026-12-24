@@ -1,0 +1,2 @@
+-- uses push without importing it
+append3 xs = push xs 3

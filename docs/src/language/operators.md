@@ -172,6 +172,7 @@ total = fold (+) 0 [1, 2, 3, 4, 5]
 Surround a function name with backticks to use it as an infix operator:
 
 ```milang,run
+{max; min} = import "std/math"
 bigger = 3 `max` 7
 smaller = 3 `min` 7
 ```

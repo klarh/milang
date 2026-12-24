@@ -13,9 +13,7 @@ runtimeBuiltins :: [(Text, String)]
 runtimeBuiltins =
   [ ("if",          "mi_builtin_if")
   , ("_truthy",      "mi_builtin_truthy")
-  , ("strlen",      "mi_builtin_len")
   , ("len",         "mi_builtin_len")
-  , ("charAt",      "mi_builtin_charAt")
   , ("slice",       "mi_builtin_slice")
   , ("indexOf",     "mi_builtin_indexOf")
   , ("split",       "mi_builtin_split")
