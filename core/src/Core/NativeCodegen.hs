@@ -16,7 +16,7 @@ import Data.Maybe (fromMaybe)
 import Core.Syntax
 import Core.Builtins (runtimeBuiltins)
 import Core.CFFI (emitPreamble, runtimeSource, CGState(..), cfunctionToC, cRetTypeName, cDoubleLit, cSizedBits)
-import Core.Reduce (exprFreeVars, isIfCase)
+import Core.Reduce (exprFreeVars, isIfCase, substExpr)
 import System.IO (Handle, hPutStr, hPutStrLn)
 
 -- | Inferred native type for specialized code generation
@@ -39,6 +39,8 @@ data NCGState = NCGState
   , ncgShapes   :: IORef (Map.Map [String] Int) -- static field-name arrays
   , ncgFlatFns  :: IORef (Map.Map Text (String, Int))  -- milang name → (flatFnCName, arity)
   , ncgCFuns    :: IORef (Map.Map String String)  -- C function signature → its wrapper's closure
+  , ncgClosedFns :: IORef (Map.Map String String) -- a local function capturing nothing
+                                       -- (canonical form) → its flat C function
   , ncgCurrentFlatFn :: Maybe Text     -- name of function whose flat body we're compiling
   , ncgDeopt :: Maybe String           -- inside an unboxed int loop: label to jump to on overflow
   , ncgForceCaptures :: Maybe [Text]   -- next Lam: use exactly these captures (a flat fn's env)
@@ -59,6 +61,7 @@ newNCGState = do
   shapes <- newIORef Map.empty
   flatFns <- newIORef Map.empty
   cfuns <- newIORef Map.empty
+  closed <- newIORef Map.empty
   pure NCGState
     { ncgNextId = nid
     , ncgTopDefs = defs
@@ -74,6 +77,7 @@ newNCGState = do
     , ncgShapes = shapes
     , ncgFlatFns = flatFns
     , ncgCFuns = cfuns
+    , ncgClosedFns = closed
     , ncgCurrentFlatFn = Nothing
     , ncgDeopt = Nothing
     , ncgForceCaptures = Nothing
@@ -1038,6 +1042,28 @@ matchSaturatedCall expr = go expr []
 -- Self-recursive tail calls become goto loops.
 emitFlatFn :: NCGState -> Bool -> Text -> [Text] -> Expr -> IO [Text]
 emitFlatFn st topLevel name allParams innerBody = do
+  -- A local function that captures nothing (only its parameters, itself and
+  -- globals) compiles to the same C wherever it appears, and inlining
+  -- makes many copies of some (each use of std's drop brings its loop):
+  -- the first one's C function serves them all.
+  let fvs0 = exprFreeVars innerBody
+      ps0 = Set.fromList allParams
+      closed = not topLevel && all (\fv -> Set.member fv ps0 || fv == name ||
+                                           (Set.member fv (ncgGlobals st) &&
+                                            Map.lookup fv (ncgScope st) == Just (cVarName fv))
+                                           || not (Map.member fv (ncgScope st))) (Set.toList fvs0)
+      canon = foldr (\(p, i) e -> substExpr p (Name (T.pack ("\0p" ++ show i))) e)
+                    (substExpr name (Name "\0self") innerBody) (zip allParams [0 :: Int ..])
+      key = show (length allParams) ++ ":" ++ show canon
+  cached <- if closed then Map.lookup key <$> readIORef (ncgClosedFns st) else pure Nothing
+  case cached of
+    Just fname -> do
+      modifyIORef (ncgFlatFns st) (Map.insert name (fname, length allParams))
+      pure []
+    Nothing -> emitFlatFnNew st topLevel name allParams innerBody (if closed then Just key else Nothing)
+
+emitFlatFnNew :: NCGState -> Bool -> Text -> [Text] -> Expr -> Maybe String -> IO [Text]
+emitFlatFnNew st topLevel name allParams innerBody cacheKey = do
   cid <- freshId st
   let flatFnName = "_nfn_flat_" ++ show cid
       label = flatFnName ++ "_top"
@@ -1058,6 +1084,7 @@ emitFlatFn st topLevel name allParams innerBody = do
 
   -- Register flat function BEFORE compiling body (for self-call detection)
   modifyIORef (ncgFlatFns st) (Map.insert name (flatFnName, length allParams))
+  mapM_ (\k -> modifyIORef (ncgClosedFns st) (Map.insert k flatFnName)) cacheKey
 
   -- Build scope for body: params as local vars, captures from env
   let paramScope = Map.fromList (zip allParams paramCVars)
@@ -1991,6 +2018,24 @@ nTailAltToC st funcName nparams paramVars label scrutVar (Alt pat guard body) = 
 
 -- | Emit C declarations for a list of bindings, returning the decl strings,
 --   a scope map of the new variable names, and the updated type knowledge.
+-- | Expressions with more nodes than this are compiled as separate C
+-- functions when they are a block's binding (see emitBindings)
+splitThreshold :: Int
+splitThreshold = 600
+
+-- | Whether an expression has more than n nodes (stops counting there)
+exprSizeOver :: Int -> Expr -> Bool
+exprSizeOver n e0 = go [e0] 0
+  where
+    go [] k = k > n
+    go (e : es) k
+      | k > n = True
+      | otherwise = go (exprChildren e ++ es) (k + 1)
+
+isLamE :: Expr -> Bool
+isLamE (Lam _ _) = True
+isLamE _ = False
+
 emitBindings :: NCGState -> [Binding] -> IO ([String], Map.Map Text String, NCGState)
 emitBindings st0 bindings = do
   let st = st0
@@ -2079,7 +2124,19 @@ emitBindings st0 bindings = do
         else pure $ foldr Lam (bindBody b) (bindParams b)
       let compiledExpr = if bindDomain b == Lazy then Thunk bodyExpr else bodyExpr
           (codeSt, codeExpr) = flatBinding curScope' b compiledExpr
-      code <- nExprToC codeSt codeExpr
+          -- A large eager binding is compiled as a C function of its own,
+          -- called once here: C compilers take far longer on one huge
+          -- function than on the same code in pieces (a test's main, with
+          -- each check's library code inlined, can be half the program).
+          split = bindDomain b /= Lazy && null (bindParams b) &&
+                  not (Set.member name selfRec) && not (isLamE bodyExpr) &&
+                  Map.notMember name (ncgFlatGroup curSt) &&
+                  exprSizeOver splitThreshold bodyExpr
+      code <- if split
+        then do
+          lamC <- nExprToC (noTail curScope') (Lam "_piece" bodyExpr)
+          pure ("mi_apply(" ++ lamC ++ ", mi_int(0))")
+        else nExprToC codeSt codeExpr
       let decl = if bindDomain b == Lazy
             then "MiVal " ++ cvar ++ " = " ++ code ++ "; "
             else if isNativeWHNF bodyExpr
