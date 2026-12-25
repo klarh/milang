@@ -43,6 +43,31 @@ a = describe (Just 3)
 b = area (Ok 5)
 ```
 
+An alternative written on its own line can have a block as its body: when
+nothing follows its `=`, the lines indented under it are the body, with
+bindings of their own, and the last line is its value:
+
+```milang,run
+summary r = r ->
+  Ok {value} =
+    n = len value
+    "ok, " + toString n + " bytes"
+  Err {msg} = "failed: " + msg
+a = summary (Ok "abc")
+b = summary (Err "missing")
+```
+
+A match can also be a statement of its own in a block, as `main`'s steps
+often are:
+
+```milang
+main world =
+  (world.fs.read.file "data.txt") ->
+    Ok {value} = world.io.println value
+    Err {msg} = world.io.eprintln msg
+  world.io.println "done"
+```
+
 ## Literal Patterns
 
 Integers, floats and strings match by exact value:
@@ -109,6 +134,22 @@ area shape ->
 a = area (Circle 5)
 b = area (Rect 3 4)
 ```
+
+A field's pattern can be any pattern (`Circle {radius = 0}`), and a record
+without a tag is matched by its fields in braces, so patterns nest:
+
+```milang,run
+check r = r ->
+  Ok {value = {status = 0; out}} = "ok: " + out
+  Ok {value = {status}} = "exit " + toString status
+  Err {msg} = "error: " + msg
+done = (status = 0; out = "hi")
+failed = (status = 2; out = "")
+a = check (Ok done)
+b = check (Ok failed)
+```
+
+A pattern naming a field the value does not have does not match.
 
 ## List Patterns
 

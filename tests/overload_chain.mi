@@ -1,0 +1,8 @@
+-- A chain of overloaded functions (filter, map: List or Maybe) feeding
+-- default: inferred types must not settle on one overload too early
+firstHash hashes root = default "" (head (map (\h -> h.hash) (filter (\h -> h.root == root) hashes)))
+firstOr xs = default "none" (head (map (\x -> x) (filter (\x -> len x > 1) xs)))
+main world =
+  world.io.println (firstHash [(root = "a"; hash = "x"), (root = "b"; hash = "y")] "b")
+  world.io.println (firstOr ["a", "bc", "de"])
+  world.io.println (firstOr ["a"])

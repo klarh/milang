@@ -291,13 +291,18 @@ pBareExpr = do
   ref <- L.indentLevel
   -- lines indented further than the statement continue it
   e <- withFold ref pExpr
-  mBlock <- optional (try (symbol "=>"))
+  -- a match, as in a binding: x -> alternatives (inline, or indented below)
+  mMatch <- optional (try pMatchArrow)
+  mBlock <- if mMatch == Nothing then optional (try (symbol "=>")) else pure Nothing
   let name = T.pack ("_stmt_" ++ show off)
-  case mBlock of
-    Just _ -> do
+  case (mMatch, mBlock) of
+    (Just alts, _) -> do
+      body <- pIndentedChildren ref (Just (Case e alts))
+      pure [Binding Value name [] body (Just pos)]
+    (_, Just _) -> do
       children <- pIndentedStatements ref
       pure [Binding Value name [] (App e (Record "" children)) (Just pos)]
-    Nothing ->
+    _ ->
       pure [Binding Value name [] e (Just pos)]
 
 -- | Combine a block of statements with the binding's body.  With no explicit
@@ -402,11 +407,22 @@ pGuardAlt = do
 
 pPatternAlt :: Parser Alt
 pPatternAlt = do
+  col <- L.indentLevel
   pat <- pPattern
   mGuard <- optional (try (symbol "|" *> pExpr))
   _ <- symbol "="
-  body <- pExpr
+  body <- pExpr <|> pAltBlock col
   pure $ Alt pat mGuard body
+
+-- | An alternative's body as an indented block, when nothing follows its
+-- `=` on the line:
+--   Ok {value} =
+--     n = len value
+--     n * 2
+pAltBlock :: Pos -> Parser Expr
+pAltBlock col = do
+  children <- pIndentedStatements col
+  if null children then fail "expected an expression or an indented block" else pure (buildScope children Nothing)
 
 -- ── Expressions ───────────────────────────────────────────────────
 
@@ -880,13 +896,13 @@ pRegularBindingName = try $ do
 
 pPattern :: Parser Pat
 pPattern = choice
-  [ pPatTuple, pPatRecord, pPatConstructor, pPatList
+  [ pPatTuple, pPatRecord, pPatBareRecord, pPatConstructor, pPatList
   , pPatLitInt, pPatLitStr, pPatWild, pPatVar
   ]
 
 pPatAtom :: Parser Pat
 pPatAtom = choice
-  [ pPatTuple, pPatRecord, pPatList, pPatLitInt, pPatLitStr, pPatWild
+  [ pPatTuple, pPatRecord, pPatBareRecord, pPatList, pPatLitInt, pPatLitStr, pPatWild
   , try (between (symbol "(") (symbol ")") pPattern)
   , pPatVar
   ]
@@ -901,6 +917,15 @@ pPatRecord = try $ do
       _ <- symbol "}"
       pure $ PRec tag fields
     else fail "expected uppercase tag"
+
+-- | A record pattern without a tag, matching a record with no tag by its
+-- fields: {status = 0; stdout}, as in Ok {value = {status = 0; stdout}}
+pPatBareRecord :: Parser Pat
+pPatBareRecord = try $ do
+  _ <- symbol "{"
+  fields <- pPatField `sepEndBy` pSep
+  _ <- symbol "}"
+  pure $ PRec "" fields
 
 -- | A tuple pattern: (p, q), (p,)
 pPatTuple :: Parser Pat

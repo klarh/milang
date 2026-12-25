@@ -592,6 +592,12 @@ static MiVal mi_struct_field(MiVal rec, const char *name) {
     if (strcmp(rec.as.rec.names[i], name) == 0) return rec.as.rec.fields[i];
   fprintf(stderr, "struct field not found: %s\n", name); exit(1);
 }
+// whether a record has a field (a pattern naming one it lacks does not match)
+static int mi_has_field(MiVal rec, const char *name) {
+  for (int i = 0; i < rec.as.rec.nfields; i++)
+    if (strcmp(rec.as.rec.names[i], name) == 0) return 1;
+  return 0;
+}
 static MiVal mi_nil(void) {
   MiVal r; r.type = MI_RECORD; r.as.rec.fixed_names = 0; r.as.rec.tag = "Nil"; r.as.rec.nfields = 0; r.as.rec.names = NULL; r.as.rec.fields = NULL; return r;
 }

@@ -111,8 +111,8 @@ whatever its exit status (a program killed by signal *n* has status
 ```milang
 countLines world text =
   (world.process.run (cmd = "wc"; args = ["-l"]; stdin = text)) ->
-    Ok {status = 0; stdout} = Ok stdout
-    Ok {status; stderr} = Err ("wc failed (" + toString status + "): " + stderr)
+    Ok {value = {status = 0; stdout}} = Ok stdout
+    Ok {value = {status; stderr}} = Err ("wc failed (" + toString status + "): " + stderr)
     Err {msg} = Err msg
 ```
 

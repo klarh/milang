@@ -1,0 +1,22 @@
+-- Matches as statements in a block, and alternatives with block bodies
+describe r = r ->
+  Ok {value} =
+    n = len value
+    "ok, " + toString n + " long"
+  Err {msg} = "failed: " + msg
+
+main world =
+  world.io.println (describe (Ok "abc"))
+  world.io.println (describe (Err "no"))
+  (len world.argv) ->
+    0 = world.io.println "no argv"
+    _ =
+      first = default "" (head world.argv)
+      world.io.println ("argv starts with a program: " + toString (len first > 0))
+  len world.argv -> 0 = world.io.println "none"; _ = world.io.println "some"
+  r = (Ok 5) ->
+    Ok {value} | value > 3 =
+      world.io.println "big"
+      value
+    _ = 0
+  world.io.println (toString r)

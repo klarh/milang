@@ -2783,7 +2783,7 @@ inferExprE tenv (App f x) =
           -- Find overloads whose argument type matches
           let matching = [ret | (argTy, ret) <- pairs, typeMatches argTy xty]
           in case matching of
-               []    -> snd (head pairs)  -- fallback
+               []    -> TAny              -- no overload fits: unknown
                [ret] -> ret               -- unique match
                rets  -> TOverload rets    -- multiple match: keep overloaded
     -- If f is a Name, check the type env for its return type
@@ -2807,6 +2807,9 @@ inferExprE tenv (App f x) =
     -- Check if expected type is compatible with actual (simple structural match)
     typeMatches TAny _ = True
     typeMatches _ TAny = True
+    -- (a value whose type is still one of several matches if any of them does)
+    typeMatches e (TOverload as) = any (typeMatches e) as
+    typeMatches (TOverload es) a = any (`typeMatches` a) es
     typeMatches (TVar _) _ = True
     typeMatches _ (TVar _) = True
     typeMatches TInt TInt = True
@@ -2949,6 +2952,9 @@ checkCompatWith subst0 pos name expected actual = go subst0 expected actual
             Just atype -> let (s', e') = go s etype atype in (s', errs ++ e')
             Nothing    -> (s, errs ++ [mkErr ("missing field: " <> ename)])
           ) (subst, []) efields
+    -- (a value whose type is still one of several: fine if one of them is)
+    go subst e (TOverload as)
+      | any (\a -> null (snd (go subst e a))) as = (subst, [])
     go subst e a =
       if e == a then (subst, [])
       else (subst, [mkErr ("expected " <> prettyType e <> ", got " <> prettyType a)])

@@ -926,10 +926,21 @@ patternToC st scrutVar (PRec tag fieldPats) = do
             Nothing -> "mi_struct_field(" ++ scrutVar ++ ", " ++ cStringLit (T.unpack name) ++ ")"
       in patternToC st fieldExpr subPat
     ) fieldPats
-  let (fieldConds, fieldBinds) = unzip results
-      allCond = if null fieldConds
+  -- A named field the record may lack is checked for first (a pattern naming
+  -- a field the value has not got does not match, as in the interpreter); the
+  -- prelude's constructors have known fields, and one they lack never matches.
+  let named = [ name | (name, _) <- fieldPats
+              , (T.stripPrefix "_" name >>= (readMaybe . T.unpack :: T.Text -> Maybe Int)) == Nothing ]
+      known = lookup tag [("Ok", ["value"]), ("Err", ["msg"]), ("Just", ["val"]), ("Cons", ["head", "tail"])]
+      hasConds = case known of
+        Just fs | all (`elem` fs) named -> []
+                | otherwise -> ["0"]
+        Nothing -> [ "mi_has_field(" ++ scrutVar ++ ", " ++ cStringLit (T.unpack n) ++ ")" | n <- named ]
+      (fieldConds, fieldBinds) = unzip results
+      conds = hasConds ++ fieldConds
+      allCond = if null conds
         then tagCond
-        else "(" ++ tagCond ++ " && " ++ intercalate " && " fieldConds ++ ")"
+        else "(" ++ tagCond ++ " && " ++ intercalate " && " conds ++ ")"
   pure (allCond, concat fieldBinds)
 
 patternToC st scrutVar (PList pats mRest) = do

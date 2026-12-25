@@ -30,8 +30,14 @@ renderDoc title includePrivate src prog =
     groups = Map.fromListWith (flip (++)) [(bindName b, [b]) | b <- bindings]
     isValue b = bindDomain b == Value || bindDomain b == Lazy
     public n = includePrivate || not ("_" `T.isPrefixOf` n)
+    -- (names picked out of an import, {a; b} = import "m", are the
+    -- imported module's, not this one's)
+    importTmps = [ bindName b | b <- bindings, isImport (bindBody b) ]
+    fromImport e = isImport e || case e of
+      FieldAccess (Name t) _ -> t `elem` importTmps
+      _ -> False
     names = nub [ bindName b | b <- sortOn lineOf bindings, isValue b
-                , public (bindName b), not (isImport (bindBody b))
+                , public (bindName b), not (fromImport (bindBody b))
                 , not (T.null (bindName b)) ]
 
     intro = map stripComment (takeWhile isComment (dropWhile T.null srcLines))
@@ -69,11 +75,14 @@ bindingDoc src bindings n =
     isUpperName x = case T.uncons x of
       Just (c, _) -> c >= 'A' && c <= 'Z'
       Nothing -> False
-    -- (comment lines at the binding's own indentation)
+    -- (comment lines at the binding's own indentation; the comment block
+    -- that opens the file is the module's introduction, not the binding's)
     commentsAbove ln ind =
-      trimBlank (reverse (map stripComment (takeWhile isComment
-        [ if T.all (== ' ') (T.take ind l) then T.drop ind l else l
-        | k <- [ln - 1, ln - 2 .. 1], let l = lineAt k ])))
+      let run = takeWhile isComment
+            [ if T.all (== ' ') (T.take ind l) then T.drop ind l else l
+            | k <- [ln - 1, ln - 2 .. 1], let l = lineAt k ]
+          opensFile = all (T.all isSpace) [ lineAt k | k <- [1 .. ln - 1 - length run] ]
+      in if opensFile then [] else trimBlank (reverse (map stripComment run))
 
 -- | Runs of indented lines (examples in comments) become code blocks,
 -- with the common indentation removed.

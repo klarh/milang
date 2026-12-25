@@ -1,0 +1,6 @@
+-- imported: a module whose opening comment sits right above its first
+-- binding, which picks names out of an import
+{drop; push} = import "std/list"
+
+-- the first n items
+front n xs = drop 0 (take n xs)
