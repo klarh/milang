@@ -9,7 +9,7 @@ import qualified Data.Set as Set
 import qualified Data.Map.Strict as Map
 import Data.IORef
 import Data.Int (Int64)
-import Data.List (intercalate, nub, partition, isPrefixOf)
+import Data.List (intercalate, nub, partition, isPrefixOf, isInfixOf, zip4)
 import Text.Read (readMaybe)
 import Control.Monad (when, unless, forM, foldM, foldM_)
 import Data.Maybe (fromMaybe)
@@ -41,6 +41,8 @@ data NCGState = NCGState
                                        -- (as registered; read for top-level names only)
   , ncgFlatLocal :: Map.Map Text (String, Int) -- local functions with a flat C function,
                                        -- as bound here (a binding of the name hides it)
+  , ncgAfterGC :: Bool                 -- for emitBindings: the code after the group
+                                       -- may collect (its bindings must be roots)
   , ncgFlatFresh :: Map.Map Text (String, Int) -- the current binding group's, made visible
                                        -- by enterBindings
   , ncgCFuns    :: IORef (Map.Map String String)  -- C function signature → its wrapper's closure
@@ -93,6 +95,7 @@ newNCGState = do
     , ncgBuiltinAlias = Map.empty
     , ncgFlatLocal = Map.empty
     , ncgFlatFresh = Map.empty
+    , ncgAfterGC = True
     , ncgTail = False
     }
 
@@ -365,20 +368,12 @@ nExprToC0 st (BinOp op l r)
           else pure $ "mi_float(" ++ floatArith op lc rc ++ ")"
       else if mayTriggerGC l || mayTriggerGC r
       then do
-        -- Sequentialize operands with GC root registration to prevent
-        -- use-after-free when C's unspecified argument evaluation order
-        -- lets one operand's GC collect the other's arena value
+        -- (operands that may collect are computed first: see seqArgs)
         lc <- nExprToC st l
         rc <- nExprToC st r
-        lid <- freshId st
-        rid <- freshId st
-        let lv = "_bo_" ++ show lid
-            rv = "_bo_" ++ show rid
-        pure $ "({ MiVal " ++ lv ++ " = " ++ lc ++ "; " ++
-               "mi_gc_root_push(&" ++ lv ++ "); " ++
-               "MiVal " ++ rv ++ " = " ++ rc ++ "; " ++
-               "mi_gc_root_count--; " ++
-               nativeBinop op lv rv ++ "; })"
+        seqArgs st [l, r] [lc, rc] $ \vs -> case vs of
+          [lv, rv] -> nativeBinop op lv rv
+          _ -> error "seqArgs: two operands"
       else do
         lc <- nExprToC st l
         rc <- nExprToC st r
@@ -601,28 +596,10 @@ nExprToC0 st (Record tag bindings) = do
       fieldExprs <- forM runtimeBs $ \b -> do
         val <- nExprToC st (bindBody b)
         pure (T.unpack (bindName b), val)
-      -- Check if any field expression might trigger GC
-      let anyComplex = any (\b -> mayTriggerGC (bindBody b)) runtimeBs
-      if n > 1 && anyComplex
-        then do
-          -- Sequentialize field evaluation with GC root registration
-          tmpIds <- mapM (\_ -> freshId st) fieldExprs
-          let tmpVars = ["_rf_" ++ show tid | tid <- tmpIds]
-              stmts = concat
-                [ "MiVal " ++ tv ++ " = " ++ val ++ "; " ++
-                  "mi_gc_root_push(&" ++ tv ++ "); "
-                | (tv, (_, val)) <- zip tmpVars fieldExprs ]
-              fieldsArr = "(MiVal[]){" ++ intercalate ", " tmpVars ++ "}"
-          namesArr <- internShape st (map fst fieldExprs)
-          pure $ "({ " ++ stmts ++
-                 "mi_gc_root_count -= " ++ show n ++ "; " ++
-                 "mi_make_rec_s(" ++ tagVar ++ ", " ++ show n ++
-                 ", " ++ namesArr ++ ", " ++ fieldsArr ++ "); })"
-        else do
-          namesArr <- internShape st (map fst fieldExprs)
-          let fieldsArr = "(MiVal[]){" ++ intercalate ", " [val | (_, val) <- fieldExprs] ++ "}"
-          pure $ "mi_make_rec_s(" ++ tagVar ++ ", " ++ show n ++
-                 ", " ++ namesArr ++ ", " ++ fieldsArr ++ ")"
+      namesArr <- internShape st (map fst fieldExprs)
+      seqArgs st (map bindBody runtimeBs) (map snd fieldExprs) $ \vs ->
+        "mi_make_rec_s(" ++ tagVar ++ ", " ++ show n ++ ", " ++ namesArr ++
+        ", (MiVal[]){" ++ intercalate ", " vs ++ "})"
 
 nExprToC0 st (FieldAccess e field) = do
   ec <- nExprToC st e
@@ -727,12 +704,12 @@ nExprToC0 st (With body bindings) = do
     then nExprToC st body
     else do
       -- Use GCC statement expression: ({ MiVal v1 = ...; ...; body; })
-      (bindDecls, newScope, typedSt) <- emitBindings (noTail st) runtimeBs
+      (bindDecls, newScope, typedSt) <- emitBindings (noTail st) { ncgAfterGC = mayCollect st body } runtimeBs
       let bodyScope = (enterBindings typedSt newScope) { ncgTail = ncgTail st }
       bodyC <- nExprToC bodyScope body
       -- Save/restore root count so With binding roots don't accumulate in loops
       let nBindings = length runtimeBs
-      if nBindings > 0
+      if nBindings > 0 && any ("mi_gc_root_push" `isInfixOf`) bindDecls
         then do
           wid <- freshId st
           let sv = "_wr_" ++ show wid
@@ -875,7 +852,7 @@ nExprToC0 st (Namespace bindings) = do
   -- Nested namespace: like With but without a distinct body
   let runtimeBs = filter (not . skipBinding) bindings
       -- The "body" is the last binding's name, or a record of all bindings
-  (bindDecls, newScope, _) <- emitBindings st runtimeBs
+  (bindDecls, newScope, _) <- emitBindings st { ncgAfterGC = False } runtimeBs
   -- Return a record containing all the namespace's bindings
   let n = length runtimeBs
       namesArr = "(const char*[]){" ++ intercalate ", " [cStringLit (T.unpack (bindName b)) | b <- runtimeBs] ++ "}"
@@ -2002,23 +1979,23 @@ nTailBodyToC st funcName nparams paramVars label expr
   , length args == nparams = do
     argCs <- mapM (nExprToC st) args
     cid <- freshId st
-    let tmpVars = ["_tc_" ++ show cid ++ "_" ++ show i | i <- [0::Int .. nparams - 1]]
-    if nparams > 1 && any mayTriggerGC args
-      then do
-        -- Interleave temp declarations with GC root registration so that
-        -- evaluating a later arg can't collect an earlier arg's arena data
-        let tmpDecls = concat [ "MiVal " ++ tv ++ " = " ++ ac ++ "; " ++
-                                "mi_gc_root_push(&" ++ tv ++ "); "
-                              | (tv, ac) <- zip tmpVars argCs ]
-            rootPop = "mi_gc_root_count -= " ++ show nparams ++ "; "
-            assignments = concat [pv ++ " = " ++ tv ++ "; " | (pv, tv) <- zip paramVars tmpVars]
-        pure $ "({ " ++ tmpDecls ++ rootPop ++ assignments ++
-               "goto " ++ label ++ "; mi_int(0); })"
-      else do
-        let tmpDecls = concat ["MiVal " ++ tv ++ " = " ++ ac ++ "; " | (tv, ac) <- zip tmpVars argCs]
-            assignments = concat [pv ++ " = " ++ tv ++ "; " | (pv, tv) <- zip paramVars tmpVars]
-        pure $ "({ " ++ tmpDecls ++ assignments ++
-               "goto " ++ label ++ "; mi_int(0); })"
+    -- New values go into temporaries before any parameter changes (they
+    -- may read the old ones). Those that may collect (mayCollect) come first,
+    -- rooted while a later one may still collect; a parameter passed on
+    -- unchanged needs nothing.
+    let slots = [ (i, "_tc_" ++ show cid ++ "_" ++ show i, pv, ac, mayCollect st a)
+                | (i, pv, ac, a) <- zip4 [0 :: Int ..] paramVars argCs args, ac /= pv ]
+        gcSlots = [x | x@(_, _, _, _, True) <- slots]
+        plainSlots = [x | x@(_, _, _, _, False) <- slots]
+        nRoots = max 0 (length gcSlots - 1)
+        gcDecls = concat [ "MiVal " ++ tv ++ " = " ++ ac ++ "; " ++
+                           (if k < nRoots then "mi_gc_root_push(&" ++ tv ++ "); " else "")
+                         | (k, (_, tv, _, ac, _)) <- zip [0 :: Int ..] gcSlots ]
+        plainDecls = concat [ "MiVal " ++ tv ++ " = " ++ ac ++ "; " | (_, tv, _, ac, _) <- plainSlots ]
+        rootPop = if nRoots > 0 then "mi_gc_root_count -= " ++ show nRoots ++ "; " else ""
+        assignments = concat [ pv ++ " = " ++ tv ++ "; " | (_, tv, pv, _, _) <- slots ]
+    pure $ "({ " ++ gcDecls ++ plainDecls ++ rootPop ++ assignments ++
+           "goto " ++ label ++ "; mi_int(0); })"
 
 nTailBodyToC st funcName nparams paramVars label (Case scrut alts) = do
   -- Detect truthiness pattern in tail position too
@@ -2098,12 +2075,12 @@ emitBindings st0 bindings = do
   -- names go back to what they were, for the top-level names they may hide)
   let names = Set.fromList (map bindName bindings)
   before <- readIORef (ncgFlatFns st0)
-  r <- emitBindings0 st0 { ncgFlatFresh = Map.empty } bindings
+  r <- emitBindings0 (ncgAfterGC st0) st0 { ncgFlatFresh = Map.empty, ncgAfterGC = True } bindings
   modifyIORef (ncgFlatFns st0) (\m -> Map.union (Map.restrictKeys before names) (Map.withoutKeys m names))
   pure r
 
-emitBindings0 :: NCGState -> [Binding] -> IO ([String], Map.Map Text String, NCGState)
-emitBindings0 st0 bindings = do
+emitBindings0 :: Bool -> NCGState -> [Binding] -> IO ([String], Map.Map Text String, NCGState)
+emitBindings0 afterGC st0 bindings = do
   let st = st0
   -- Pre-compute all binding names and cvars for self-recursive support
   -- Handle duplicate names by suffixing with unique counter
@@ -2211,8 +2188,11 @@ emitBindings0 st0 bindings = do
               then "MiVal " ++ cvar ++ " = " ++ code ++ "; "
               else "MiVal " ++ cvar ++ " = mi_force(" ++ code ++ ", NULL); "
           -- Register each With binding as a GC root so it survives GC
-          -- triggered by subsequent bindings or body evaluation
-          rootReg = "mi_gc_root_push(&" ++ cvar ++ "); "
+          -- triggered by subsequent bindings or body evaluation (not
+          -- needed when neither may collect)
+          laterCollect = afterGC || any (\(b', _) -> null (bindParams b') && mayCollect curScope' (bindBody b')
+                                                    || not (null (bindParams b'))) bs
+          rootReg = if laterCollect then "mi_gc_root_push(&" ++ cvar ++ "); " else ""
       let inferredType = if bindDomain b == Lazy then NUnknown
                          else inferType curScope' bodyExpr
           nextSt = if inferredType /= NUnknown
@@ -2570,17 +2550,33 @@ builtinCall st = go []
 directBuiltins :: Map.Map Text (Int, String)
 directBuiltins = Map.fromList [ (n, (a, c)) | (n, a, c) <- runtimeDirect ]
 
--- | A call's arguments, evaluated in order where that matters. An argument
--- that may collect (a call: collections happen at loops' heads) is computed
--- first into a temporary, and the ones before the last such stay roots
--- until the call, as a collection may move what they point to. The rest
--- (variables, literals, arithmetic) are written into the call itself: once
--- the temporaries are made nothing collects, so reading them there is safe.
+-- | Whether evaluating an expression may collect: mayTriggerGC, and also
+-- arithmetic whose operands' types are not known, which forces them (a lazy
+-- value's thunk runs code of its own).
+mayCollect :: NCGState -> Expr -> Bool
+mayCollect st e = case e of
+  IntLit _ -> False
+  FloatLit _ -> False
+  StringLit _ -> False
+  SizedInt {} -> False
+  SizedFloat {} -> False
+  Name _ -> False
+  Record _ bs -> any (mayCollect st . bindBody) bs
+  BinOp op l r | isBuiltinOp op, inferType st l /= NUnknown, inferType st r /= NUnknown ->
+    mayCollect st l || mayCollect st r
+  _ -> True
+
+-- | A call's arguments, evaluated in order where that matters. When one
+-- makes a call (collections happen at loops' heads), each argument that may
+-- collect (see mayCollect) is computed first into a temporary, and the ones
+-- before the last such stay roots until the call, as a collection may move
+-- what they point to. The rest (variables, literals) are written into the
+-- call itself: once the temporaries are made nothing collects.
 seqArgs :: NCGState -> [Expr] -> [String] -> ([String] -> String) -> IO String
 seqArgs st args argCs call
   | length (filter mayTriggerGC args) == 0 || length args == 1 = pure (call argCs)
   | otherwise = do
-      let gcIdx = [i | (i, a) <- zip [0 :: Int ..] args, mayTriggerGC a]
+      let gcIdx = [i | (i, a) <- zip [0 :: Int ..] args, mayCollect st a]
           lastGc = last gcIdx
       tmps <- mapM (\(i, c) -> if i `elem` gcIdx
                                  then (\tid -> Just ("_a_" ++ show tid, c)) <$> freshId st
