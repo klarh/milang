@@ -1,5 +1,5 @@
 [6, 8]
-Just(42)
+Just (val = 42)
 Nothing
 [10]
-Just(20)
+Just (val = 20)

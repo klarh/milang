@@ -4,7 +4,7 @@
 -- cbits/milang_prim.c), so compiled and interpreted programs agree.
 module Core.Sys
   ( sysTimeNow, sysTimeMonotonic, sysSleep
-  , sysRandomBytes, sysStat, sysMkdirs, sysListDir, sysRun
+  , sysRandomBytes, sysStat, sysReadLink, sysMkdirs, sysListDir, sysRun
   ) where
 
 import qualified Data.ByteString as BS
@@ -22,6 +22,7 @@ foreign import ccall unsafe "milang_time_monotonic" c_time_monotonic :: IO CDoub
 foreign import ccall safe "milang_sleep" c_sleep :: CDouble -> IO ()
 foreign import ccall unsafe "milang_random_bytes" c_random_bytes :: Ptr Word8 -> CInt -> IO CInt
 foreign import ccall unsafe "milang_stat" c_stat :: CString -> Ptr Int64 -> Ptr CInt -> Ptr CDouble -> IO CInt
+foreign import ccall unsafe "milang_readlink" c_readlink :: CString -> CString -> CInt -> IO CInt
 foreign import ccall unsafe "milang_mkdirs" c_mkdirs :: CString -> IO CInt
 foreign import ccall unsafe "milang_list_dir" c_list_dir :: CString -> Ptr CInt -> IO CString
 foreign import ccall safe "milang_run" c_run
@@ -52,6 +53,12 @@ sysStat path = BS.useAsCString path $ \cs ->
       kind <- peek pKind
       mtime <- peek pMtime
       pure (Just (size, fromIntegral kind, realToFrac mtime))
+
+-- | A symbolic link's target (Nothing: not a link)
+sysReadLink :: BS.ByteString -> IO (Maybe BS.ByteString)
+sysReadLink path = BS.useAsCString path $ \cs -> allocaBytes 4096 $ \buf -> do
+  n <- c_readlink cs buf 4096
+  if n < 0 then pure Nothing else Just <$> BS.packCStringLen (buf, fromIntegral n)
 
 sysMkdirs :: BS.ByteString -> IO Bool
 sysMkdirs path = BS.useAsCString path $ \cs -> (== 0) <$> c_mkdirs cs

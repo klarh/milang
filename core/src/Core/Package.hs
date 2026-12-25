@@ -202,25 +202,49 @@ fetchPackage noCache pin gs = do
       case tagE of
         Left err -> pure (Left (gsRepo gs ++ ": " ++ err))
         Right tag -> do
-          stamp <- show . (round :: Double -> Integer) . (* 1e6) . realToFrac <$> getPOSIXTime
-          let tmp = base </> ("tmp-" ++ stamp ++ "-" ++ take 8 (hashString (gsRepo gs ++ show tag)))
-          r <- git (["clone", "--quiet", "--depth", "1", "-c", "advice.detachedHead=false"]
-                    ++ maybe [] (\t -> ["--branch", t]) tag ++ ["--", gsRepo gs, tmp])
-          case r of
-            Left err -> do
-              removeQuietly tmp
-              pure (Left ("fetching " ++ gsRepo gs ++ maybe "" (" at " ++) tag ++ ": " ++ err))
-            Right _ -> do
-              removeQuietly (tmp </> ".git")
-              h <- treeHash tmp
-              let dest = base </> h
-              there <- doesDirectoryExist dest
-              if there
-                then removeQuietly tmp
-                else renameDirectory tmp dest `catch` \(_ :: IOException) -> removeQuietly tmp
-              createDirectoryIfMissing True (base </> "sources")
-              appendFile record (h ++ "\n") `catch` \(_ :: IOException) -> pure ()
-              pure (Right (dest, h))
+         -- the commit the tag or default branch is at now: if that commit
+         -- was fetched before, its hash is known and nothing is cloned
+         commit <- remoteCommit (gsRepo gs) tag
+         let commitRecord = (\c -> base </> "commits" </> hashString (gsRepo gs ++ "@" ++ c)) <$> commit
+         known <- case commitRecord of
+           Just cr | not noCache -> do
+             h <- (filter (not . null) . lines <$> readFile' cr) `catch` \(_ :: IOException) -> pure []
+             case h of
+               [hh] -> do
+                 e <- doesDirectoryExist (base </> hh)
+                 pure (if e then Just hh else Nothing)
+               _ -> pure Nothing
+           _ -> pure Nothing
+         case known of
+          Just h -> do
+            createDirectoryIfMissing True (base </> "sources")
+            appendFile record (h ++ "\n") `catch` \(_ :: IOException) -> pure ()
+            pure (Right (base </> h, h))
+          Nothing -> do
+            stamp <- show . (round :: Double -> Integer) . (* 1e6) . realToFrac <$> getPOSIXTime
+            let tmp = base </> ("tmp-" ++ stamp ++ "-" ++ take 8 (hashString (gsRepo gs ++ show tag)))
+            r <- git (["clone", "--quiet", "--depth", "1", "-c", "advice.detachedHead=false"]
+                      ++ maybe [] (\t -> ["--branch", t]) tag ++ ["--", gsRepo gs, tmp])
+            case r of
+              Left err -> do
+                removeQuietly tmp
+                pure (Left ("fetching " ++ gsRepo gs ++ maybe "" (" at " ++) tag ++ ": " ++ err))
+              Right _ -> do
+                removeQuietly (tmp </> ".git")
+                h <- treeHash tmp
+                let dest = base </> h
+                there <- doesDirectoryExist dest
+                if there
+                  then removeQuietly tmp
+                  else renameDirectory tmp dest `catch` \(_ :: IOException) -> removeQuietly tmp
+                createDirectoryIfMissing True (base </> "sources")
+                appendFile record (h ++ "\n") `catch` \(_ :: IOException) -> pure ()
+                case commitRecord of
+                  Just cr -> do
+                    createDirectoryIfMissing True (base </> "commits")
+                    writeFile cr (h ++ "\n") `catch` \(_ :: IOException) -> pure ()
+                  Nothing -> pure ()
+                pure (Right (dest, h))
   where
     isHash h = length h == 64 && all (`elem` ("0123456789abcdef" :: String)) h
 
@@ -280,6 +304,17 @@ hashBytes = BS8.unpack . B16.encode . SHA256.hash
 
 hashString :: String -> String
 hashString = hashBytes . BS8.pack
+
+-- | The commit a tag (Nothing: the default branch) of a repository is at,
+-- if git can say
+remoteCommit :: String -> Maybe String -> IO (Maybe String)
+remoteCommit repo tag = do
+  r <- git (["ls-remote", "--", repo] ++ [maybe "HEAD" ("refs/tags/" ++) tag])
+  pure $ case r of
+    Right out -> case [ w | l <- lines out, (w : _) <- [words l] ] of
+      (c : _) | length c >= 40 -> Just c
+      _ -> Nothing
+    Left _ -> Nothing
 
 git :: [String] -> IO (Either String String)
 git args = do

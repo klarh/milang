@@ -639,6 +639,12 @@ buildWorld argv = world
                     , ("isDir", VInt (if kind == 2 then 1 else 0))
                     , ("mtime", VFloat mtime) ])
                   Nothing -> mkErr ("Cannot stat: " <> path))
+          , ("link", ioFn "fs.read.link" $ \p -> do
+                path <- expectStr "fs.read.link" p
+                r <- sysReadLink path
+                pure $ case r of
+                  Just target -> mkOk (VStr target)
+                  Nothing -> mkErr ("Not a symbolic link: " <> path))
           ])
       , ("write", VRec "_fs_write_"
           [ ("file", ioFn2 "fs.write.file" $ writeFileV "fs.write.file" "write" BS.writeFile)

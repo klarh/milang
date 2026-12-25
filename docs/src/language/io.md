@@ -71,10 +71,13 @@ world.fs.write.remove "tmp.txt"              -- Ok 0 / Err msg (a file or an emp
 world.fs.write.mkdir "out/logs"              -- Ok 0 / Err msg (creates parents; Ok if it exists)
 names = world.fs.read.list "src"             -- Ok [names] / Err msg (sorted, no . or ..)
 info = world.fs.read.stat "data.txt"         -- Ok {size; isFile; isDir; mtime} / Err msg
+target = world.fs.read.link "current"        -- Ok target / Err msg (not a symbolic link)
 ```
 
 `stat` gives the size in bytes, `isFile` and `isDir` as `1`/`0`, and the
-modification time `mtime` in seconds since the Unix epoch (a Float).
+modification time `mtime` in seconds since the Unix epoch (a Float). It
+follows symbolic links (it describes what a link points to); `link` tells a
+link from anything else, giving the target as written in the link.
 
 ```milang
 showFile io fs path = (fs.file path) -> Ok {value} = io.println value; Err {msg} = io.eprintln msg

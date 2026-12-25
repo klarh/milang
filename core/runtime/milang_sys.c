@@ -92,6 +92,20 @@ static int milang_sys_stat(const char *path, int64_t *size, int *kind, double *m
   return 0;
 }
 
+/* The target of a symbolic link, into buf (NUL-terminated): its length,
+ * or -1 if path is not a link (or cannot be read, or does not fit). */
+static int milang_sys_readlink(const char *path, char *buf, int cap) {
+#ifdef _WIN32
+  (void)path; (void)buf; (void)cap;
+  return -1;
+#else
+  ssize_t n = readlink(path, buf, (size_t)cap - 1);
+  if (n < 0 || n >= cap - 1) return -1;
+  buf[n] = 0;
+  return (int)n;
+#endif
+}
+
 static int milang_sys_mkdir1(const char *path) {
 #ifdef _WIN32
   return _mkdir(path);

@@ -3347,6 +3347,18 @@ static MiVal mi_world_stat(MiVal path, void *env) {
   r.as.rec.names = names; r.as.rec.fields = fields;
   return mi_ok(r);
 }
+static MiVal mi_world_link(MiVal path, void *env) {
+  MI_NO_PAR("link");
+  (void)env;
+  path = mi_expect_string(path, "fs.read.link");
+  char buf[4096];
+  int n = milang_sys_readlink(path.as.str.data, buf, (int)sizeof(buf));
+  if (n < 0) {
+    char msg[512]; snprintf(msg, sizeof(msg), "Not a symbolic link: %s", path.as.str.data);
+    return mi_err(msg);
+  }
+  return mi_ok(mi_stringn(buf, n));
+}
 static MiVal mi_world_mkdir(MiVal path, void *env) {
   MI_NO_PAR("mkdir");
   (void)env;
@@ -3378,6 +3390,17 @@ static MiVal mi_make_record(const char *tag, int n, const char **names, MiVal *f
 }
 
 static MiVal mi_build_world(int argc, char **argv) {
+  /* milang run names the source file (not the cached binary) as argv[0] */
+  const char *argv0 = getenv("MILANG_ARGV0");
+  if (argv0 && argc > 0) {
+    argv[0] = mi_safe_malloc(strlen(argv0) + 1);
+    strcpy(argv[0], argv0);
+#ifdef _WIN32
+    _putenv("MILANG_ARGV0=");
+#else
+    unsetenv("MILANG_ARGV0");
+#endif
+  }
   MiVal argvList = mi_nil();
   for (int i = argc - 1; i >= 0; i--) argvList = mi_cons(mi_string(argv[i]), argvList);
 
@@ -3392,13 +3415,14 @@ static MiVal mi_build_world(int argc, char **argv) {
   io_names[4] = "eprint";   io_fields[4] = mi_native(mi_builtin_eprint);
   MiVal io_rec = mi_make_record("_io_", io_n, io_names, io_fields);
 
-  const int fsr_n = 4;
+  const int fsr_n = 5;
   const char **fsr_names = mi_alloc(fsr_n * sizeof(const char*));
   MiVal *fsr_fields = mi_alloc(fsr_n * sizeof(MiVal));
   fsr_names[2] = "list";   fsr_fields[2] = mi_native(mi_world_list);
   fsr_names[3] = "stat";   fsr_fields[3] = mi_native(mi_world_stat);
   fsr_names[0] = "file";   fsr_fields[0] = mi_native(mi_world_readFile);
   fsr_names[1] = "exists"; fsr_fields[1] = mi_native(mi_world_exists);
+  fsr_names[4] = "link";   fsr_fields[4] = mi_native(mi_world_link);
   MiVal fsr_rec = mi_make_record("_fs_read_", fsr_n, fsr_names, fsr_fields);
 
   const int fsw_n = 4;

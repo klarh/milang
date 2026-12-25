@@ -3203,8 +3203,12 @@ ctorLiteralWarns env b =
   , msg <- [ tag <> ": missing field " <> T.intercalate ", " missing | not (null missing) ]
         ++ [ tag <> ": no field " <> T.intercalate ", " unknown
              <> (if null declared then " (it has no fields)" else " (its fields are " <> T.intercalate ", " declared <> ")")
+             <> wrapHint tag declared
            | not (null unknown) ] ]
   where
+    -- Tag (a = 1) names Tag's fields; to put a record in one, say so
+    wrapHint tag [f] = "; to wrap a record, write " <> tag <> " (" <> f <> " = (...))"
+    wrapHint _ _ = ""
     -- each expression with the constructors declared by enclosing blocks
     -- (Nothing: a local binding of that name that is not a constructor)
     universe local e =
@@ -3248,6 +3252,7 @@ worldCapabilities =
   , (["fs", "write", "mkdir"],  Set.singleton "fs.write")
   , (["fs", "read", "list"],    Set.singleton "fs.read")
   , (["fs", "read", "stat"],    Set.singleton "fs.read")
+  , (["fs", "read", "link"],    Set.singleton "fs.read")
   , (["io", "readAll"],         Set.singleton "console")
   , (["time", "now"],           Set.singleton "time")
   , (["time", "monotonic"],     Set.singleton "time")

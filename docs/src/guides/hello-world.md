@@ -88,7 +88,7 @@ Script-mode output prints name/value pairs for top-level bindings (prelude/inter
 
 ## Printing non-strings and Maybe values
 
-Use `toString` to render non-string values. Many standard library functions return `Maybe` to handle operations that might fail, like converting a string to a number. For example, `toInt` returns `Just(number)` on success and `Nothing` on failure.
+Use `toString` to render non-string values. Many standard library functions return `Maybe` to handle operations that might fail, like converting a string to a number. For example, `toInt` returns `Just (val = number)` on success and `Nothing` on failure.
 
 Use `toString` to safely print these `Maybe` values.
 
@@ -101,7 +101,7 @@ main world =
 This will print:
 
 ```text
-Just(42)
+Just (val = 42)
 Nothing
 ```
 

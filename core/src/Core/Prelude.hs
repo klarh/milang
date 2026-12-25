@@ -20,7 +20,7 @@ preludeSrc = T.unlines
   -- falsy: False, Nil, Nothing, any integer 0, 0.0 and "" (the last three
   -- are checked by the _truthy builtin)
   , "truthy val = val -> False = 0; Nil = 0; Nothing = 0; _ = _truthy val"
-  , "toString val = val -> True = \"True\"; False = \"False\"; Nil = \"[]\"; Nothing = \"Nothing\"; Just x = \"Just(\" + toString x + \")\"; _ = _toString val"
+  , "toString val = val -> True = \"True\"; False = \"False\"; Nil = \"[]\"; Nothing = \"Nothing\"; _ = _toString val"
   , "null lst = lst -> Nil = 1; Nothing = 1; _ = 0"
   , "head lst = lst -> Nil = Nothing; Cons h t = Just h"
   , "default d x = x -> Nil = d; Cons h t = h; Nothing = d; Just v = v"

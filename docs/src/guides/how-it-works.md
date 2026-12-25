@@ -90,6 +90,12 @@ compiler, flags, FFI sources and headers) starts the cached binary without
 compiling. The cache keeps the 256 programs used last. `--no-cache`, or
 `MILANG_NO_BIN_CACHE=1`, compiles afresh.
 
+It also notes the files each build read (the program, its imports, FFI
+headers and the C beside them). When none of them has changed since, and
+the same milang runs it the same way from the same directory, the cached
+binary starts at once, without reading or reducing the program. A build
+that printed warnings is not noted, so they are shown on every run.
+
 ## The Key Insight
 
 Because the partial evaluator runs at compile time, **high-level abstractions often have zero runtime cost**. A chain of helper functions, a configuration record, a computed lookup table — if the inputs are known at compile time, none of that code exists in the generated binary. Only expressions that depend on runtime values (IO, user input, command-line arguments) survive into the emitted C.

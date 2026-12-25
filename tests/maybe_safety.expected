@@ -1,19 +1,19 @@
 Nothing
 Nothing
-Just(1)
-Just([2, 3])
-Just(20)
+Just (val = 1)
+Just (val = [2, 3])
+Just (val = 20)
 Nothing
-Just(42)
+Just (val = 42)
 Nothing
-Just(3.14)
+Just (val = 3.14)
 Nothing
-Just(e)
+Just (val = e)
 Nothing
-Just(1)
+Just (val = 1)
 Nothing
-Just(3)
-Just([1, 2])
+Just (val = 3)
+Just (val = [1, 2])
 Nothing
 Nothing
 1

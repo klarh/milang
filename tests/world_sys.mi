@@ -1,4 +1,4 @@
--- world.time, world.random, fs.read.list/stat, fs.write.mkdir, io.readAll
+-- world.time, world.random, fs.read.list/stat/link, fs.write.mkdir, io.readAll
 {charAt} = import "std/string"
 hex s = fold (\acc i -> acc + digit (byte s i / 16) + digit (byte s i % 16)) "" (range 0 (len s))
 byte s i = default 0 (byteAt s i)
@@ -22,6 +22,11 @@ main world =
   world.io.println (showDir (world.fs.read.stat (dir + "/sub")))
   world.io.println (showStat (world.fs.read.stat (dir + "/missing")))
   world.io.println (tag (world.fs.write.mkdir (dir + "/b.txt")))
+  world.process.run (cmd = "ln"; args = ["-s", "b.txt", dir + "/ln"])
+  world.io.println (toString (world.fs.read.link (dir + "/ln")))
+  world.io.println (tag (world.fs.read.link (dir + "/b.txt")))
+  world.io.println (showStat (world.fs.read.stat (dir + "/ln")))
+  world.fs.write.remove (dir + "/ln")
   world.fs.write.remove (dir + "/sub/deeper")
   world.fs.write.remove (dir + "/sub")
   world.fs.write.remove (dir + "/a.txt")

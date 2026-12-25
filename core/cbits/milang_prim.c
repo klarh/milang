@@ -48,6 +48,10 @@ int milang_run(char *const *argv, const char *cwd, char *const *env,
 }
 /* Directory listing: names joined with NUL bytes, total length in *len.
  * Returns NULL on error; the caller frees with free(). */
+int milang_readlink(const char *path, char *buf, int cap) {
+  return milang_sys_readlink(path, buf, cap);
+}
+
 char *milang_list_dir(const char *path, int *len) {
   int n = 0;
   char **names = milang_sys_list_dir(path, &n);

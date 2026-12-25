@@ -4,16 +4,16 @@
 module Main where
 
 import System.Exit (exitFailure, exitWith, ExitCode(..))
-import System.IO (hPutStrLn, stderr, withFile, IOMode(..), stdout, hFlush, hSetBuffering, BufferMode(..))
-import System.Process (readProcessWithExitCode, createProcess, proc, waitForProcess, CreateProcess(delegate_ctlc))
+import System.IO (hPutStrLn, stderr, withFile, IOMode(..), stdout, hFlush, hSetBuffering, BufferMode(..), hFileSize, readFile')
+import System.Process (readProcessWithExitCode, createProcess, proc, waitForProcess, CreateProcess(delegate_ctlc, env))
 import System.Directory (removeFile, doesFileExist, getCurrentDirectory, findExecutable, canonicalizePath, makeAbsolute,
                          getXdgDirectory, XdgDirectory(..), createDirectoryIfMissing, renameFile, listDirectory,
-                         getModificationTime, setModificationTime)
+                         getModificationTime, setModificationTime, doesPathExist)
 import Data.Time.Clock (getCurrentTime, diffUTCTime)
-import System.Environment (lookupEnv)
+import System.Environment (lookupEnv, getEnvironment, getExecutablePath)
 import System.Info (os, arch)
-import System.FilePath (dropExtension, takeDirectory, takeExtension, takeBaseName, takeFileName, (</>), normalise)
-import Control.Monad (unless, when)
+import System.FilePath (dropExtension, takeDirectory, takeExtension, takeBaseName, takeFileName, (</>), normalise, dropTrailingPathSeparator)
+import Control.Monad (unless, when, forM)
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy.Char8 as BSL
 import qualified Data.Text as T
@@ -393,6 +393,20 @@ data FfiPolicy = FfiAllowed | FfiLocalOnly | FfiNone deriving Eq
 ffiPolicyRef :: IORef FfiPolicy
 ffiPolicyRef = unsafePerformIO (newIORef FfiAllowed)
 
+-- | What loading a program read, for milang run's source cache: the files
+-- (absolute paths), and whether loading it printed warnings.
+{-# NOINLINE buildLogRef #-}
+buildLogRef :: IORef ([FilePath], Bool)
+buildLogRef = unsafePerformIO (newIORef ([], False))
+
+noteRead :: FilePath -> IO ()
+noteRead p = do
+  a <- makeAbsolute p `catch` (\(_ :: IOException) -> pure p)
+  modifyIORef' buildLogRef (\(fs, w) -> (a : fs, w))
+
+noteWarned :: IO ()
+noteWarned = modifyIORef' buildLogRef (\(fs, _) -> (fs, True))
+
 -- | Why a header import is refused under the current policy, if it is.
 -- A header is in the remote zone when the importing module came from a URL
 -- (relative imports of a URL module are URLs too) or the header itself is.
@@ -420,6 +434,7 @@ loadAndParse file = do
   unless exists $ do
     hPutStrLn stderr $ "error: file not found: " ++ file
     exitFailure
+  noteRead file
   src <- TIO.readFile file
   case parseProgram file src of
     Right expr -> pure expr
@@ -480,6 +495,7 @@ loadAndReduce cc noCache file = do
   (resolved, li) <- resolveImports cc noCache file ast
   let (msgs, warns, reduced) = checkResolved file resolved
   mapM_ (\(pos, msg) -> hPutStrLn stderr $ "error: " ++ fmtLoc file pos ++ ": " ++ msg) msgs
+  unless (null warns) noteWarned
   mapM_ (\(pos, msg) -> hPutStrLn stderr $ "warning: " ++ fmtLoc file pos ++ ": " ++ msg) warns
   if not (null msgs)
     then do
@@ -1072,6 +1088,19 @@ systemHeaderName p = case p of
 isBuiltinModule :: String -> Bool
 isBuiltinModule p = p `elem` ["prelude", "build", "ast"] || "std/" `isPrefixOf` p
 
+-- | The project a file is in: the nearest directory above it holding a
+-- deps.mi or a .git (Nothing if none does)
+projectRootOf :: FilePath -> IO (Maybe FilePath)
+projectRootOf dir = do
+  marked <- or <$> mapM (\m -> doesPathExist (dir </> m)) ["deps.mi", ".git"]
+  let parent = takeDirectory dir
+  if marked then pure (Just dir)
+  else if parent == dir then pure Nothing
+  else projectRootOf parent
+
+inside :: FilePath -> FilePath -> Bool
+inside root path = path == root || (dropTrailingPathSeparator root ++ "/") `isPrefixOf` path
+
 -- | Resolve a local file import
 resolveLocalImport :: ResCtx -> String -> String -> Maybe String -> Bool -> Maybe [T.Text] -> IO Expr
 resolveLocalImport _ctx _dir pathStr _expectedHash _standardImport _funFilter
@@ -1105,7 +1134,9 @@ resolveLocalImport ctx dir pathStr _expectedHash standardImport funFilter = do
   let escapesPkg = case pkgRoot of
         Just root -> not ((root ++ "/") `isPrefixOf` absPath)
         Nothing -> False
-  when (pkgRoot == Nothing && not (absCwd `isPrefixOf` absPath) && ".." `isInfixOf` pathStr) $
+  projRoot <- maybe absCwd id <$> projectRootOf absDir
+  when (pkgRoot == Nothing && not (inside projRoot absPath) && ".." `isInfixOf` pathStr) $ do
+    noteWarned
     hPutStrLn stderr ("warning: import " ++ show pathStr ++ " escapes project directory")
   let relPath = canonPath
   cached <- readIORef (rcCache ctx)
@@ -1124,6 +1155,11 @@ resolveLocalImport ctx dir pathStr _expectedHash standardImport funFilter = do
             localExists <- doesFileExist fullPath
             let isSystem = standardImport || not localExists
             unless isSystem $ do
+              -- (the header, and the C next to it it may include or link)
+              noteRead fullPath
+              let hdir = takeDirectory fullPath
+              sibs <- listDirectory hdir `catch` (\(_ :: IOException) -> pure [])
+              mapM_ (noteRead . (hdir </>)) [ n | n <- sibs, takeExtension n `elem` [".h", ".c"] ]
               autoInfo <- autoLinkInfo fullPath
               modifyIORef (rcLinkRef ctx) (mergeLinkInfo autoInfo)
             result <- loadCHeader (rcCC ctx) fullPath pathStr isSystem funFilter
@@ -1147,6 +1183,7 @@ resolveLocalImport ctx dir pathStr _expectedHash standardImport funFilter = do
                 if not exists
                   then pure $ Error ("import not found: " <> T.pack pathStr)
                   else do
+                    noteRead relPath
                     src <- TIO.readFile relPath
                     loadModuleSource ctx relPath src
 
@@ -1166,6 +1203,7 @@ loadModuleSource ctx relPath src = do
       modifyIORef (rcInProgress ctx) (Set.delete relPath)
       pure $ Error (T.pack err)
     Right resolved -> do
+      unless (null (preludeShadowWarnings resolved)) noteWarned
       mapM_ (\(pos, msg) -> hPutStrLn stderr $ "warning: " ++ fmtLoc relPath pos ++ ": " ++ msg)
             (preludeShadowWarnings resolved)
       -- Pre-reduce module with its own prelude, then strip
@@ -1245,6 +1283,7 @@ resolveURLImport ctx coveredByParent url expectedHash _standardImport = do
       case result of
         Left err -> pure $ Left $ Error (T.pack err)
         Right localPath -> do
+          noteRead localPath
           src <- TIO.readFile localPath
           -- Resolve recursively, collecting the URLs this module fetches
           modifyIORef (rcChildren ctx) ([] :)
@@ -1634,10 +1673,14 @@ cmdRun cc noCache opts = do
 -- | Run a compiled program with the terminal's stdin/stdout/stderr, so it can
 -- read input and its output streams in order.  A death by signal is reported
 -- (the shell would normally do this) and mapped to the usual 128+N status.
-runProgram :: FilePath -> [String] -> IO ExitCode
-runProgram exe args = do
+-- The program sees name (the source file) as its argv[0], as when it is
+-- interpreted, not the path of the (cached) binary.
+runProgram :: FilePath -> FilePath -> [String] -> IO ExitCode
+runProgram name exe args = do
   hFlush stdout
-  (_, _, _, ph) <- createProcess (proc exe args) { delegate_ctlc = True }
+  env0 <- getEnvironment
+  let env' = ("MILANG_ARGV0", name) : filter ((/= "MILANG_ARGV0") . fst) env0
+  (_, _, _, ph) <- createProcess (proc exe args) { delegate_ctlc = True, env = Just env' }
   ec <- waitForProcess ph
   case ec of
     ExitFailure n | n < 0 -> do
@@ -1701,6 +1744,14 @@ cmdRunNative cc noCache opts = do
   optFlags <- ccOptFlags cc
   let file = runFile opts
   cwd <- getCurrentDirectory
+  noBinCache0 <- maybe False (`notElem` ["", "0"]) <$> lookupEnv "MILANG_NO_BIN_CACHE"
+  let useSourceCache = not (noCache || noBinCache0 || runKeepC opts)
+  srcKey <- sourceCacheKey cc optFlags file
+  when useSourceCache $ do
+    hit <- sourceCacheLookup srcKey
+    case hit of
+      Just exe -> runProgram file exe (runArgs opts) >>= exitWith
+      Nothing -> pure ()
   (reduced, li) <- loadAndReduce cc noCache file
   hidden0 <- scriptHidden file reduced
   let stripped = optimize (stripDeepModules 3 reduced)
@@ -1737,14 +1788,14 @@ cmdRunNative cc noCache opts = do
         ExitSuccess -> pure ()
         ExitFailure code -> compileFailed code gccErr
       exeToRun <- findExisting candidates
-      runExit <- runProgram exeToRun (runArgs opts)
+      runExit <- runProgram file exeToRun (runArgs opts)
       dropC
       mapM_ (\p -> do ex <- doesFileExist p; when ex $ removeFile p) candidates
       exitWith runExit
     else do
       -- A program compiled before (the same C, flags and C sources) runs
       -- from the cache without compiling again.
-      key <- binaryCacheKey cc (cwd : map (drop 2) extraIncls ++ [takeDirectory file]) cFile
+      (key, cFiles) <- binaryCacheKey cc (cwd : map (drop 2) extraIncls ++ [takeDirectory file]) cFile
                (extraIncls ++ extraCCFlags ++ extraFlags) extraSrcs
       dir <- (</> "bin") <$> getXdgDirectory XdgCache "milang"
       createDirectoryIfMissing True dir
@@ -1766,8 +1817,78 @@ cmdRunNative cc noCache opts = do
           ExitFailure code -> compileFailed code gccErr
         pruneBinaryCache dir
       dropC
-      runExit <- runProgram cached (runArgs opts)
+      when useSourceCache $ sourceCacheStore srcKey key cFiles
+      runExit <- runProgram file cached (runArgs opts)
       exitWith runExit
+
+-- ── Source cache ─────────────────────────────────────────────────
+-- milang run with a binary compiled before skips loading the program
+-- altogether when nothing it was built from has changed: a manifest
+-- (bin-sources/<key>, the key from the program's path and how it is compiled)
+-- names the binary and every file the build read, with their hashes.
+-- Builds that printed warnings get none, so the warnings show every run.
+
+-- | The key: the milang that compiles (its version, and its executable's
+-- size and time, for builds between versions), the C compiler and its
+-- flags, the FFI policy, the program's path and the directory it is run in
+sourceCacheKey :: String -> [String] -> FilePath -> IO String
+sourceCacheKey cc optFlags file = do
+  self <- getExecutablePath
+  selfId <- (do t <- getModificationTime self
+                sz <- withFile self ReadMode hFileSize
+                pure (show t ++ " " ++ show sz)) `catch` (\(_ :: IOException) -> pure "?")
+  absFile <- makeAbsolute file
+  cwd <- getCurrentDirectory
+  policy <- readIORef ffiPolicyRef
+  constEval <- lookupEnv "MILANG_NO_CONST_EVAL"
+  let policyName = case policy of FfiAllowed -> "ffi"; FfiLocalOnly -> "local-ffi"; FfiNone -> "no-ffi"
+  pure $ hashBytes $ BS8.pack $ intercalate "\0"
+    (version : self : selfId : cc : policyName : show constEval : absFile : cwd : optFlags)
+
+sourceCacheDir :: IO FilePath
+sourceCacheDir = (</> "bin-sources") <$> getXdgDirectory XdgCache "milang"
+
+-- | The cached binary, if the manifest's files are all unchanged
+sourceCacheLookup :: String -> IO (Maybe FilePath)
+sourceCacheLookup key = do
+  dir <- sourceCacheDir
+  m <- (Just <$> readFile' (dir </> key)) `catch` (\(_ :: IOException) -> pure Nothing)
+  case lines <$> m of
+    Just (exe : entries) -> do
+      ok <- allM unchanged entries
+      there <- doesFileExist exe
+      if ok && there
+        then do
+          now <- getCurrentTime
+          setModificationTime exe now `catch` (\(_ :: IOException) -> pure ())
+          pure (Just exe)
+        else pure Nothing
+    _ -> pure Nothing
+  where
+    unchanged entry = case break (== '\t') entry of
+      (h, '\t' : path) -> ((== h) <$> hashFile path) `catch` (\(_ :: IOException) -> pure False)
+      _ -> pure False
+    allM _ [] = pure True
+    allM f (x : xs) = do
+      b <- f x
+      if b then allM f xs else pure False
+
+-- | Write the manifest for a build (none if loading it printed warnings)
+sourceCacheStore :: String -> String -> [FilePath] -> IO ()
+sourceCacheStore key binKey cFiles = do
+  (readFiles, warned) <- readIORef buildLogRef
+  unless warned $ do
+    dir <- sourceCacheDir
+    createDirectoryIfMissing True dir
+    binDir <- (</> "bin") <$> getXdgDirectory XdgCache "milang"
+    let isWin = any (`isPrefixOf` os) ["mingw", "cygwin", "windows"]
+        exe = binDir </> (binKey ++ if isWin then ".exe" else "")
+    absC <- mapM (\p -> makeAbsolute p `catch` (\(_ :: IOException) -> pure p)) cFiles
+    entries <- fmap concat $ forM (nub (reverse readFiles ++ absC)) $ \p ->
+      ((\h -> [h ++ "\t" ++ p]) <$> hashFile p) `catch` (\(_ :: IOException) -> pure [])
+    let tmp = dir </> (key ++ ".tmp" ++ take 8 (hashBytes (BS8.pack (show entries))))
+    (do writeFile tmp (unlines (exe : entries))
+        renameFile tmp (dir </> key)) `catch` (\(_ :: IOException) -> pure ())
 
 -- | Optimisation flags for the C compiler. With gcc, -O2 without four
 -- passes that cost much of its time on generated code and gain little
@@ -1786,7 +1907,7 @@ ccOptFlags cc = do
 -- | The binary cache's key: what the C compiler is given (the compiler,
 -- the C, flags and extra C sources) and the headers the C includes with
 -- quotes, found in the include directories.
-binaryCacheKey :: String -> [FilePath] -> FilePath -> [String] -> [FilePath] -> IO String
+binaryCacheKey :: String -> [FilePath] -> FilePath -> [String] -> [FilePath] -> IO (String, [FilePath])
 binaryCacheKey cc incDirs cFile flags srcs = do
   c <- BS8.readFile cFile
   let quoted = [ takeWhile (/= '"') (drop 1 (dropWhile (/= '"') l))
@@ -1802,7 +1923,8 @@ binaryCacheKey cc incDirs cFile flags srcs = do
                   b <- if e then BS8.readFile p else pure BS8.empty
                   pure (BS8.pack (p ++ "\0") <> b <> BS8.pack "\0"))
              (srcs ++ [h | Just h <- headers])
-  pure $ hashBytes (BS8.concat (BS8.pack (intercalate "\0" (cc : version : flags) ++ "\0") : c : extra))
+  pure ( hashBytes (BS8.concat (BS8.pack (intercalate "\0" (cc : version : flags) ++ "\0") : c : extra))
+       , srcs ++ [h | Just h <- headers] )
 
 -- | Keeps the binary cache to its 256 programs used last, removing only
 -- ones not used for ten minutes (another run may be about to start one).

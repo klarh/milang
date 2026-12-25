@@ -8,5 +8,8 @@ size 5 file 1 dir 0
 file 0 dir 1
 error
 Err
+Ok (value = b.txt)
+Err
+size 5 file 1 dir 0
 0
 0
