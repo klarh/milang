@@ -45,8 +45,10 @@ test-stress:
 	  --exclude gc_builtin_partial --exclude gc_closure_env --exclude par.mi
 
 # Remote (URL) import checks; serves modules from a local HTTP server and needs curl.
+# Package imports from a local git repository; needs git.
 test-remote:
 	$(PYTHON) tests/remote_imports.py -m ${MILANG} $(if $(CC),--cc $(CC),)
+	$(PYTHON) tests/package_imports.py -m ${MILANG} $(if $(CC),--cc $(CC),)
 
 docs:
 	cd docs && mdbook build

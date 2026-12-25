@@ -79,6 +79,42 @@ Pinned: https://example.com/lib.mi sha256="a1b2c3d4e5f6..."
 
 A remote module cannot pass build options (`flags`, `cc_flags`, `src`, `include`) to the C compiler: only local files can.
 
+## Packages from Git Repositories
+
+A package import names a git repository, a path inside it and a tag:
+
+```milang
+json = import' "git+https://example.com/bits.git//json@v1.2" (sha256 = "...")
+md   = import' "github:owner/bits/markdown@1.2" (sha256 = "...")
+```
+
+- **`git+URL`** is any URL git can clone (`https://`, `ssh://`, `file://`); `//` separates the repository from the path inside it. `github:owner/repo/path` is short for `git+https://github.com/owner/repo//path`.
+- **The tag** after `@` can be the whole tag or its end: `@1.2` finds `v1.2` or `json-1.2` (but not `11.2` or `0.1.2`). If several tags end that way, the import is an error that lists them. With no `@`, the repository's default branch is used.
+- **The package's module** is, for a path ending in `n`, the first of `n.mi`, `src/n.mi` and `main.mi` in that directory. With no path, the whole repository is the package, and `n` is the repository's name.
+
+The repository is fetched whole at that tag, once for every package taken from it, and the pin is a hash of its files. Within it, modules import each other by relative path as local files do, so packages from one repository always come from the same version. An import cannot leave the repository.
+
+Like URL imports, package imports must be pinned; `milang pin` writes the pins. A pinned package is kept in the cache (`~/.cache/milang/pkg` on Linux) and is used from there without contacting the repository. Changing an import's tag without updating its pin fetches the repository again, and then fails the pin.
+
+A package's own package imports carry their own pins: the pin of a repository covers only its own files.
+
+Unlike a module imported by URL, a package may compile its own C sources (`src`, `flags`, ... in its imports): it is pinned code, but it is code that runs on your machine when you build. `--no-remote-ffi` refuses C imports in packages as it does in remote modules.
+
+### A project's dependencies
+
+A good place for package imports is one ordinary module, `deps.mi`, that the rest of the project imports:
+
+```milang
+-- deps.mi
+json = import' "github:owner/bits/json@v1.2" (sha256 = "...")
+md   = import' "github:owner/bits/markdown@v1.2" (sha256 = "...")
+```
+
+```milang
+deps = import "deps.mi"
+main world = world.io.println (deps.md.toHtml "# Hello")
+```
+
 ## C Header Imports
 
 When the path ends in `.h`, the compiler parses the C header and exposes its functions as milang bindings. See the [C FFI](./ffi.md) chapter for details.

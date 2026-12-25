@@ -1,0 +1,206 @@
+"""Tests for package imports from git repositories.
+
+Builds a small git repository with tags and checks that
+
+  * a package import without a sha256 pin is refused, and `milang pin` adds one;
+  * a tag is found by its end (@1.0 finds v1.0, not v11.0 or 0.1.0), several
+    matching tags are an error, and no import's tag means the default branch;
+  * a package's module is p/n.mi, p/src/n.mi or p/main.mi, and the packages
+    of one repository import each other by relative path;
+  * a pin is checked, and changing an import's tag without its pin fails;
+  * a pinned package runs from the cache with its repository gone;
+  * an import leaving the package's repository is refused;
+  * a package may compile its own C sources, and --no-remote-ffi refuses them.
+
+Usage: python tests/package_imports.py -m path/to/milang [--cc gcc]
+Needs git on PATH.
+"""
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+parser = argparse.ArgumentParser(description="Run package import tests")
+parser.add_argument("-m", "--milang", default="milang", help="Milang executable to use")
+parser.add_argument("--cc", default=None, help="C compiler to pass to milang")
+parser.add_argument("-t", "--timeout", type=int, default=120, help="Timeout per command (seconds)")
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def git(repo, *args):
+    env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+               GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+    subprocess.run(["git", "-C", repo] + list(args), check=True, env=env,
+                   capture_output=True)
+
+
+class Env:
+    def __init__(self, milang, cc, timeout, root):
+        self.milang = milang
+        self.cc = cc
+        self.timeout = timeout
+        self.root = root
+        self.repo = os.path.join(root, "repo")
+        self.url = "git+file://" + self.repo
+
+    def run(self, *args, cache="shared"):
+        env = dict(os.environ)
+        env["XDG_CACHE_HOME"] = os.path.join(self.root, "cache", cache)
+        env["HOME"] = os.path.join(self.root, "home")
+        env["MILANG_NO_BIN_CACHE"] = "1"
+        cmd = [self.milang] + (["--cc", self.cc] if self.cc else []) + list(args)
+        r = subprocess.run(cmd, cwd=self.root, env=env, capture_output=True, text=True,
+                           timeout=self.timeout, stdin=subprocess.DEVNULL)
+        return r.returncode, r.stdout, r.stderr
+
+    def program(self, name, imports, body):
+        """A main file importing (name, spec) pairs, pinned; returns its path."""
+        path = os.path.join(self.root, name)
+        write(path, "".join('%s = import "%s"\n' % (n, s) for n, s in imports)
+              + "main world =\n" + "".join("  " + l + "\n" for l in body))
+        rc, out, err = self.run("pin", path)
+        assert rc == 0, "pin failed:\n" + out + err
+        return path
+
+
+def setup_repo(e):
+    r = e.repo
+    os.makedirs(r)
+    git(r, "init", "-q", "-b", "main")
+    write(os.path.join(r, "util", "src", "util.mi"), 'shout s = s + "!"\n')
+    write(os.path.join(r, "greet", "greet.mi"),
+          'u = import "../util/src/util.mi"\nhello n = u.shout ("hello " + n)\n')
+    write(os.path.join(r, "main.mi"), "version = 1\n")
+    write(os.path.join(r, "tool", "main.mi"), "name = \"tool\"\n")
+    write(os.path.join(r, "bad", "bad.mi"), 'x = import "../../outside.mi"\n')
+    write(os.path.join(r, "ffi", "c.h"), "int twice(int x);\n")
+    write(os.path.join(r, "ffi", "c.c"), "int twice(int x) { return 2 * x; }\n")
+    write(os.path.join(r, "ffi", "ffi.mi"), 'c = import "c.h"\ntwice x = c.twice x\n')
+    git(r, "add", "-A")
+    git(r, "commit", "-qm", "one")
+    for t in ("v1.0", "v11.0", "0.1.0"):
+        git(r, "tag", t)
+    write(os.path.join(r, "util", "src", "util.mi"), 'shout s = s + "!!"\n')
+    write(os.path.join(r, "main.mi"), "version = 2\n")
+    git(r, "commit", "-qam", "two")
+    for t in ("v2.0", "json-2.0"):
+        git(r, "tag", t)
+
+
+def test_unpinned_refused(e):
+    path = os.path.join(e.root, "unpinned.mi")
+    write(path, 'g = import "%s//greet@v1.0"\nmain world = world.io.println (g.hello "x")\n' % e.url)
+    rc, out, err = e.run("run", path)
+    assert rc != 0 and "has no sha256 pin" in err, out + err
+
+
+def test_tag_suffix_and_layout(e):
+    path = e.program("layout.mi",
+                     [("g", e.url + "//greet@1.0"), ("u", e.url + "//util@v2.0"),
+                      ("root", e.url), ("t", e.url + "//tool@v1.0")],
+                     ["world.io.println (g.hello \"you\")", "world.io.println (u.shout \"x\")",
+                      "world.io.println (toString root.version)", "world.io.println t.name"])
+    rc, out, err = e.run("run", path)
+    assert rc == 0, out + err
+    # 1.0 is v1.0 (the first commit), the default branch is the second
+    assert out.split() == ["hello", "you!", "x!!", "2", "tool"], out
+
+
+def test_ambiguous_and_missing_tags(e):
+    for tag, msg in (("2.0", "matches several tags"), ("9.9", "no tag matches")):
+        path = os.path.join(e.root, "tag.mi")
+        write(path, 'g = import "%s//greet@%s"\nmain world = world.io.println "x"\n' % (e.url, tag))
+        rc, out, err = e.run("pin", path)
+        assert rc != 0 and msg in err, "@%s: %s%s" % (tag, out, err)
+
+
+def test_wrong_pin(e):
+    path = e.program("wrong.mi", [("g", e.url + "//greet@v1.0")], ['world.io.println (g.hello "x")'])
+    src = open(path).read()
+    write(path, re.sub(r'sha256 = "[0-9a-f]{64}"', 'sha256 = "' + "0" * 64 + '"', src))
+    rc, out, err = e.run("run", path)
+    assert rc != 0 and "Hash mismatch" in err, out + err
+
+
+def test_changed_tag_old_pin(e):
+    path = e.program("retag.mi", [("u", e.url + "//util@v1.0")], ['world.io.println (u.shout "x")'])
+    rc, out, err = e.run("run", path)
+    assert rc == 0 and "x!" in out, out + err
+    write(path, open(path).read().replace("@v1.0", "@v2.0"))
+    rc, out, err = e.run("run", path)
+    assert rc != 0 and "Hash mismatch" in err, "a changed tag ran under the old pin:\n" + out + err
+
+
+def test_offline_from_cache(e):
+    path = e.program("offline.mi", [("g", e.url + "//greet@v2.0")], ['world.io.println (g.hello "x")'])
+    rc, out, err = e.run("run", path, cache="offline")
+    assert rc == 0, out + err
+    away = e.repo + ".away"
+    os.rename(e.repo, away)
+    try:
+        rc, out, err = e.run("run", path, cache="offline")
+    finally:
+        os.rename(away, e.repo)
+    assert rc == 0 and "hello x!!" in out, "pinned package needed its repository:\n" + out + err
+
+
+def test_escape_refused(e):
+    write(os.path.join(e.root, "outside.mi"), "secret = 1\n")
+    path = e.program("escape.mi", [("b", e.url + "//bad@v1.0")], ["world.io.println (toString b.x.secret)"])
+    rc, out, err = e.run("run", path)
+    assert rc != 0 and "leaves its package's repository" in err, out + err
+
+
+def test_ffi(e):
+    path = e.program("ffi.mi", [("f", e.url + "//ffi@v1.0")], ["world.io.println (toString (f.twice 21))"])
+    rc, out, err = e.run("run", path)
+    assert rc == 0 and "42" in out, out + err
+    rc, out, err = e.run("--no-remote-ffi", "run", path)
+    assert rc != 0 and "--no-remote-ffi" in err, out + err
+
+
+def main():
+    args = parser.parse_args()
+    milang = os.path.abspath(args.milang) if os.path.sep in args.milang else args.milang
+    if shutil.which("git") is None:
+        print("SKIP package import tests: git not found")
+        return 0
+    root = tempfile.mkdtemp(prefix="milang-pkg-")
+    e = Env(milang, args.cc, args.timeout, root)
+    setup_repo(e)
+    tests = [
+        ("unpinned package refused", test_unpinned_refused),
+        ("tag suffixes and package layout", test_tag_suffix_and_layout),
+        ("ambiguous and missing tags", test_ambiguous_and_missing_tags),
+        ("wrong pin", test_wrong_pin),
+        ("changed tag with the old pin", test_changed_tag_old_pin),
+        ("offline from the cache", test_offline_from_cache),
+        ("import leaving the repository", test_escape_refused),
+        ("package C sources and --no-remote-ffi", test_ffi),
+    ]
+    failed = 0
+    try:
+        for name, fn in tests:
+            try:
+                fn(e)
+                print("PASS " + name)
+            except AssertionError as ex:
+                failed += 1
+                print("FAIL " + name + "\n  " + str(ex).replace("\n", "\n  "))
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    print("%d/%d package import tests passed" % (len(tests) - failed, len(tests)))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

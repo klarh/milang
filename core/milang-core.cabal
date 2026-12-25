@@ -20,6 +20,7 @@ executable milang-core
                   , Core.Prelude
                   , Core.CHeader
                   , Core.Remote
+                  , Core.Package
                   , Core.Version
                   , Core.IR
                   , Core.Builtins

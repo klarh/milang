@@ -12,7 +12,7 @@ import System.Directory (removeFile, doesFileExist, getCurrentDirectory, findExe
 import Data.Time.Clock (getCurrentTime, diffUTCTime)
 import System.Environment (lookupEnv)
 import System.Info (os, arch)
-import System.FilePath (dropExtension, takeDirectory, takeExtension, takeBaseName, (</>), normalise)
+import System.FilePath (dropExtension, takeDirectory, takeExtension, takeBaseName, takeFileName, (</>), normalise)
 import Control.Monad (unless, when)
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy.Char8 as BSL
@@ -45,6 +45,7 @@ import Core.Prim (binopNames)
 import Core.Prelude (preludeBindings, preludeSrc)
 import Core.CHeader (parseCHeader, parseCHeaderInclude, CFunSig(..), CEnumConst(..))
 import Core.Remote (fetchRemote, hashFile, hashBytes, isURL, urlDirName, resolveURL)
+import Core.Package (isGitSpec, parseGitSpec, fetchPackage, packageEntry, packageRootOf)
 import Core.Version (version)
 import Core.IR (exprToJSON)
 import Core.Doc (renderDoc)
@@ -377,12 +378,15 @@ ffiPolicyRef = unsafePerformIO (newIORef FfiAllowed)
 ffiRefusal :: String -> String -> IO (Maybe String)
 ffiRefusal dir pathStr = do
   policy <- readIORef ffiPolicyRef
-  let remote = isURL dir || isURL pathStr
+  absDir <- catch (makeAbsolute dir) (\(_ :: IOException) -> pure dir)
+  inPackage <- if isURL dir then pure Nothing else packageRootOf absDir
+  let remote = isURL dir || isURL pathStr || inPackage /= Nothing
   pure $ case policy of
     FfiNone -> Just ("C FFI import " ++ show pathStr ++ " refused: --no-ffi is set")
     FfiLocalOnly | remote ->
       Just ("C FFI import " ++ show pathStr ++ " refused: it is in a remotely imported module"
-            ++ (if isURL dir then " (" ++ dir ++ ")" else "") ++ " and --no-remote-ffi is set")
+            ++ (if isURL dir then " (" ++ dir ++ ")" else if inPackage /= Nothing then " (a package)" else "")
+            ++ " and --no-remote-ffi is set")
     _ -> Nothing
 
 isHeaderImport :: String -> Bool
@@ -1028,6 +1032,7 @@ resolveImportChecked ctx dir pathStr expectedHash standardImport funFilter
   -- include path, even from a module imported by URL
   | Just sysHdr <- systemHeaderName pathStr =
       resolveLocalImport ctx "." sysHdr expectedHash True funFilter
+  | isGitSpec pathStr = resolveGitImport ctx pathStr expectedHash
   | isURL pathStr = resolveURLImport ctx (isURL dir) pathStr expectedHash standardImport
   -- prelude, build, ast and std/ modules ship with the compiler, so a remote
   -- module gets them the same way a local file does
@@ -1069,15 +1074,23 @@ resolveLocalImport ctx dir pathStr _expectedHash standardImport funFilter = do
     then pure rawPath  -- .h files handled separately below
     else catch (canonicalizePath rawPath)
               (\(_ :: IOException) -> pure (normalise rawPath))
-  -- Warn if import escapes the project directory
+  -- Warn if import escapes the project directory; in a fetched package, an
+  -- import must stay inside the package's repository
   cwd <- getCurrentDirectory
   absPath <- catch (makeAbsolute canonPath) (\(_ :: IOException) -> pure canonPath)
   absCwd <- catch (makeAbsolute cwd) (\(_ :: IOException) -> pure cwd)
-  when (not (absCwd `isPrefixOf` absPath) && ".." `isInfixOf` pathStr) $
+  absDir <- catch (makeAbsolute dir >>= canonicalizePath) (\(_ :: IOException) -> pure dir)
+  pkgRoot <- packageRootOf absDir
+  let escapesPkg = case pkgRoot of
+        Just root -> not ((root ++ "/") `isPrefixOf` absPath)
+        Nothing -> False
+  when (pkgRoot == Nothing && not (absCwd `isPrefixOf` absPath) && ".." `isInfixOf` pathStr) $
     hPutStrLn stderr ("warning: import " ++ show pathStr ++ " escapes project directory")
   let relPath = canonPath
   cached <- readIORef (rcCache ctx)
-  case Map.lookup relPath cached of
+  if escapesPkg
+    then pure $ Error (T.pack ("import " ++ show pathStr ++ " leaves its package's repository"))
+    else case Map.lookup relPath cached of
     Just e  -> pure e
     Nothing -> case Map.lookup pathStr cached of
       Just e -> pure e
@@ -1247,6 +1260,39 @@ resolveURLImport ctx coveredByParent url expectedHash _standardImport = do
             "URL import \"" ++ url ++ "\" has no sha256 pin\n"
             ++ "  run `milang pin` on the importing file, or add:\n"
             ++ "  sha256 = \"" ++ merkleHash ++ "\""
+
+-- | Resolve a package import (git+URL//path@tag, github:owner/repo/path@tag):
+-- the repository is fetched whole and checked against the pin, which every
+-- package import needs (its repository's hash covers only that repository's
+-- own files, so a package's own package imports carry pins of their own).
+-- The package's module is then loaded as a local file of the repository.
+resolveGitImport :: ResCtx -> String -> Maybe String -> IO Expr
+resolveGitImport ctx spec expectedHash = case parseGitSpec spec of
+  Left err -> failed err
+  Right gs -> do
+    known <- Map.lookup spec <$> readIORef (rcMerkle ctx)
+    fetched <- fetchPackage (rcNoCache ctx && known == Nothing) (maybe expectedHash Just known) gs
+    case fetched of
+      Left err -> failed err
+      Right (root, h) -> do
+        modifyIORef (rcMerkle ctx) (Map.insert spec h)
+        case expectedHash of
+          Just expected | expected /= h -> modifyIORef (rcHashErrs ctx) ((spec, expected, h) :)
+          Nothing | not (rcAllowUnpinned ctx) -> recordImportError ctx $
+            "package import \"" ++ spec ++ "\" has no sha256 pin\n"
+            ++ "  run `milang pin` on the importing file, or add:\n"
+            ++ "  sha256 = \"" ++ h ++ "\""
+          _ -> pure ()
+        entry <- packageEntry gs root
+        case entry of
+          Left err -> failed err
+          Right f -> resolveLocalImport ctx (takeDirectory f) (takeFileName f) Nothing False Nothing
+  where
+    -- (left in the program, the error is reported where the import is; milang
+    -- pin, which stops before that, reports it now)
+    failed err = do
+      when (rcAllowUnpinned ctx) $ recordImportError ctx (spec ++ ": " ++ err)
+      pure (Error (T.pack err))
 
 -- | Extract sha256 from import options
 extractSha256 :: [Binding] -> Maybe String
@@ -1532,10 +1578,10 @@ findURLImports = go
   where
     go (App (App (Name "import'") (StringLit path)) (Record _ opts)) =
       let p = T.unpack path
-      in if isURL p then [(p, extractSha256 opts)] else concatMap (go . bindBody) opts
+      in if isURL p || isGitSpec p then [(p, extractSha256 opts)] else concatMap (go . bindBody) opts
     go (Import path) =
       let p = T.unpack path
-      in if isURL p then [(p, Nothing)] else []
+      in if isURL p || isGitSpec p then [(p, Nothing)] else []
     go (Namespace bs)     = concatMap (go . bindBody) bs
     go (App f x)          = go f ++ go x
     go (BinOp _ l r)      = go l ++ go r
