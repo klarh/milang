@@ -15,6 +15,7 @@ import Text.Read (readMaybe)
 import Control.Monad (when, unless, forM, foldM, foldM_)
 import Data.Maybe (fromMaybe)
 import Core.Syntax
+import Core.CDedup (dedupeC)
 import Core.Builtins (runtimeBuiltins, runtimeDirect)
 import Core.CFFI (emitPreamble, runtimeSource, CGState(..), cfunctionToC, cRetTypeName, cDoubleLit, cSizedBits)
 import Core.Reduce (exprFreeVars, isIfCase, substExpr)
@@ -2363,9 +2364,11 @@ nativeCodegen h hidden expr = do
     mapM_ (hPutStrLn h) tagDecls
     hPutStrLn h ""
   defs <- readIORef (ncgTopDefs st)
-  mapM_ (hPutStr h) (reverse defs)
+  -- (identical functions and structs, copies made by inlining, merged)
+  let (defs', mainCode') = dedupeC (T.pack (unlines tagDecls)) (T.pack (concat (reverse defs))) (T.pack mainCode)
+  hPutStr h (T.unpack defs')
   hPutStrLn h ""
-  hPutStr h mainCode
+  hPutStr h (T.unpack mainCode')
 
 -- | C source for the interpreter's FFI library: the runtime (without its
 -- crash handler: the library is loaded into the compiler's process), each

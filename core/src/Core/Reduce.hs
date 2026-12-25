@@ -1916,7 +1916,10 @@ hoistModules bs0 = go Set.empty bs0
     go done bs = case [b | b <- bs, isModule done b] of
       [] -> bs
       (m:_) ->
-        let (hoisted, m') = hoistOne m
+        let (hoisted0, m') = hoistOne m
+            -- (already hoisted from an identical module elsewhere)
+            present = Set.fromList [ (bindName b, show (bindDomain b)) | b <- bs ]
+            hoisted = [ h | h <- hoisted0, not ((bindName h, show (bindDomain h)) `Set.member` present) ]
             bs' = concatMap (\b -> if bindName b == bindName m && bindDomain b == bindDomain m
                                     then hoisted ++ [m'] else [b]) bs
         in go (Set.insert (bindName m) done) bs'
@@ -1987,7 +1990,10 @@ hoistModules bs0 = go Set.empty bs0
            else (ctorBs ++ hoistedBs ++ annotBs, m { bindBody = Namespace (map inner ns) })
       _ -> ([], m)
 
-    modHash name ns = abs $ foldl' (\h b -> h `xor` textHash (bindName b)) (textHash ("module " <> name)) ns
+    -- by content, not name: a module imported in several places (std/string
+    -- by many modules) is the same code, hoisted once
+    modHash _ ns = abs (textHash (T.pack (show [ (bindDomain d, bindName d, bindParams d, bindBody d) | d <- map stripPos ns ])))
+    stripPos d = d { bindPos = Nothing }
     textHash t = T.foldl' (\h c -> h * 31 + ord c) (7 :: Int) t
 
 -- | Replace the free occurrences of the given names (respecting every
