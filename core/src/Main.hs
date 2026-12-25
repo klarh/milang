@@ -6,7 +6,11 @@ module Main where
 import System.Exit (exitFailure, exitWith, ExitCode(..))
 import System.IO (hPutStrLn, stderr, withFile, IOMode(..), stdout, hFlush, hSetBuffering, BufferMode(..))
 import System.Process (readProcessWithExitCode, createProcess, proc, waitForProcess, CreateProcess(delegate_ctlc))
-import System.Directory (removeFile, doesFileExist, getCurrentDirectory, findExecutable, canonicalizePath, makeAbsolute)
+import System.Directory (removeFile, doesFileExist, getCurrentDirectory, findExecutable, canonicalizePath, makeAbsolute,
+                         getXdgDirectory, XdgDirectory(..), createDirectoryIfMissing, renameFile, listDirectory,
+                         getModificationTime, setModificationTime)
+import Data.Time.Clock (getCurrentTime, diffUTCTime)
+import System.Environment (lookupEnv)
 import System.Info (os, arch)
 import System.FilePath (dropExtension, takeDirectory, takeExtension, takeBaseName, (</>), normalise)
 import Control.Monad (unless, when)
@@ -156,7 +160,7 @@ versionOpt = infoOption ("milang " ++ version)
 
 globalParser :: Parser GlobalOpts
 globalParser = GlobalOpts
-  <$> switch (long "no-cache" <> help "Disable disk cache for remote URL imports")
+  <$> switch (long "no-cache" <> help "Disable the disk caches (remote URL imports, compiled programs)")
   <*> switch (long "no-ffi" <> help "Refuse all C FFI imports (.h headers)")
   <*> switch (long "no-remote-ffi"
         <> help "Refuse C FFI imports in modules imported by URL (and what they import)")
@@ -1682,22 +1686,97 @@ cmdRunNative cc noCache opts = do
         e <- doesFileExist p
         if e then return p else findExisting ps
   withFile cFile WriteMode $ \h -> nativeCodegen h hidden stripped
-  (gccExit, _, gccErr) <- readProcessWithExitCode cc gccArgs ""
-  case gccExit of
-    ExitSuccess -> pure ()
-    ExitFailure code -> do
-      hPutStrLn stderr $ "error: C compilation failed (" ++ cc ++ " exit " ++ show code ++ ")"
-      unless (null gccErr) $ hPutStrLn stderr gccErr
-      existsC <- doesFileExist cFile
-      when existsC $ removeFile cFile
-      exitFailure
-  exeToRun <- findExisting candidates
-  runExit <- runProgram exeToRun (runArgs opts)
-  unless (runKeepC opts) $ do
-    existsC2 <- doesFileExist cFile
-    when existsC2 $ removeFile cFile
-  mapM_ (\p -> do ex <- doesFileExist p; when ex $ removeFile p) candidates
-  exitWith runExit
+  let compileFailed code gccErr = do
+        hPutStrLn stderr $ "error: C compilation failed (" ++ cc ++ " exit " ++ show code ++ ")"
+        unless (null gccErr) $ hPutStrLn stderr gccErr
+        existsC <- doesFileExist cFile
+        when existsC $ removeFile cFile
+        exitFailure
+      dropC = unless (runKeepC opts) $ do
+        existsC2 <- doesFileExist cFile
+        when existsC2 $ removeFile cFile
+  noBinCache <- maybe False (`notElem` ["", "0"]) <$> lookupEnv "MILANG_NO_BIN_CACHE"
+  if noCache || noBinCache
+    then do
+      (gccExit, _, gccErr) <- readProcessWithExitCode cc gccArgs ""
+      case gccExit of
+        ExitSuccess -> pure ()
+        ExitFailure code -> compileFailed code gccErr
+      exeToRun <- findExisting candidates
+      runExit <- runProgram exeToRun (runArgs opts)
+      dropC
+      mapM_ (\p -> do ex <- doesFileExist p; when ex $ removeFile p) candidates
+      exitWith runExit
+    else do
+      -- A program compiled before (the same C, flags and C sources) runs
+      -- from the cache without compiling again.
+      key <- binaryCacheKey cc (cwd : map (drop 2) extraIncls ++ [takeDirectory file]) cFile
+               (extraIncls ++ extraCCFlags ++ extraFlags) extraSrcs
+      dir <- (</> "bin") <$> getXdgDirectory XdgCache "milang"
+      createDirectoryIfMissing True dir
+      let cached = dir </> (key ++ exeExt)
+      hit <- doesFileExist cached
+      -- (a hit counts as a use: the cache keeps what was used last)
+      when hit $ do
+        now <- getCurrentTime
+        setModificationTime cached now `catch` (\(_ :: IOException) -> pure ())
+      unless hit $ do
+        -- (compiled under a name of its own, then renamed: two runs at once
+        -- of programs with the same C never see half a binary)
+        absC <- makeAbsolute cFile
+        let tmp = dir </> (key ++ "." ++ take 12 (hashBytes (BS8.pack absC)) ++ ".tmp" ++ exeExt)
+            args' = ["-O2", "-o", tmp, cFile, "-I" ++ cwd] ++ extraIncls ++ extraSrcs ++ extraCCFlags ++ extraFlags
+        (gccExit, _, gccErr) <- readProcessWithExitCode cc args' ""
+        case gccExit of
+          ExitSuccess -> renameFile tmp cached
+          ExitFailure code -> compileFailed code gccErr
+        pruneBinaryCache dir
+      dropC
+      runExit <- runProgram cached (runArgs opts)
+      exitWith runExit
+
+-- | The binary cache's key: what the C compiler is given (the compiler,
+-- the C, flags and extra C sources) and the headers the C includes with
+-- quotes, found in the include directories.
+binaryCacheKey :: String -> [FilePath] -> FilePath -> [String] -> [FilePath] -> IO String
+binaryCacheKey cc incDirs cFile flags srcs = do
+  c <- BS8.readFile cFile
+  let quoted = [ takeWhile (/= '"') (drop 1 (dropWhile (/= '"') l))
+               | l <- BS8.unpack <$> BS8.lines c, "#include \"" `isPrefixOf` dropWhile isSpace l ]
+      findHeader h = firstExisting [ d </> h | d <- incDirs ]
+      firstExisting [] = pure Nothing
+      firstExisting (p:ps) = do
+        e <- doesFileExist p
+        if e then pure (Just p) else firstExisting ps
+  headers <- mapM findHeader (nub quoted)
+  extra <- mapM (\p -> do
+                  e <- doesFileExist p
+                  b <- if e then BS8.readFile p else pure BS8.empty
+                  pure (BS8.pack (p ++ "\0") <> b <> BS8.pack "\0"))
+             (srcs ++ [h | Just h <- headers])
+  pure $ hashBytes (BS8.concat (BS8.pack (intercalate "\0" (cc : version : flags) ++ "\0") : c : extra))
+
+-- | Keeps the binary cache to its 256 programs used last, removing only
+-- ones not used for ten minutes (another run may be about to start one).
+-- Other runs prune at the same time: any file may be gone already.
+pruneBinaryCache :: FilePath -> IO ()
+pruneBinaryCache dir = do
+  names <- listDirectory dir `catch` (\(_ :: IOException) -> pure [])
+  let bins = [dir </> n | n <- names, not (".tmp" `isInfixOf` n)]
+      age p = do
+        now <- getCurrentTime
+        (Just . diffUTCTime now <$> getModificationTime p) `catch` (\(_ :: IOException) -> pure Nothing)
+  -- (a compile stopped part way leaves its temporary binary)
+  mapM_ (\p -> do a <- age p
+                  when (maybe False (> 600) a) $ removeFile p `catch` (\(_ :: IOException) -> pure ()))
+        [dir </> n | n <- names, ".tmp" `isInfixOf` n]
+  when (length bins > 256) $ do
+    now <- getCurrentTime
+    dated <- concat <$> mapM (\p -> ((\t -> [(t, p)]) <$> getModificationTime p)
+                                  `catch` (\(_ :: IOException) -> pure [])) bins
+    let old = [ x | x@(t, _) <- dated, diffUTCTime now t > 600 ]
+    mapM_ (\(_, p) -> removeFile p `catch` (\(_ :: IOException) -> pure ()))
+          (take (length dated - 256) (sortOn fst old))
 
 -- ── REPL ─────────────────────────────────────────────────────────
 

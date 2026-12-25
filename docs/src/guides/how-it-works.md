@@ -84,6 +84,12 @@ The generated C compiles with `gcc` (or `clang`) and links against the standard 
 gcc output.c -o program
 ```
 
+`milang run` keeps the binaries it compiles in a cache (`~/.cache/milang/bin`
+on Linux): running a program again whose C is the same (with the same C
+compiler, flags, FFI sources and headers) starts the cached binary without
+compiling. The cache keeps the 256 programs used last. `--no-cache`, or
+`MILANG_NO_BIN_CACHE=1`, compiles afresh.
+
 ## The Key Insight
 
 Because the partial evaluator runs at compile time, **high-level abstractions often have zero runtime cost**. A chain of helper functions, a configuration record, a computed lookup table — if the inputs are known at compile time, none of that code exists in the generated binary. Only expressions that depend on runtime values (IO, user input, command-line arguments) survive into the emitted C.
