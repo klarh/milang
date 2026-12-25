@@ -1,5 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
-module Core.Prelude (preludeBindings, ffiNamespace) where
+module Core.Prelude (preludeBindings, preludeSrc, ffiNamespace) where
 
 import Data.Text (Text)
 import qualified Data.Text as T

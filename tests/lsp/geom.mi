@@ -1,0 +1,7 @@
+-- Geometry helpers.
+
+-- The area of a rectangle.
+area w h = w * h
+
+-- Twice the area.
+double w h = 2 * area w h

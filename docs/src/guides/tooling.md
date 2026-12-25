@@ -16,6 +16,7 @@ This page collects practical tips for building Milang programs and the documenta
   - `milang reduce --json file.mi` — output structured JSON IR for use in external backends
   - `milang doc file.mi -o file.md` — Markdown reference docs from `:?` annotations and `--` comments
   - `milang fmt -w file.mi ...` — format files in place (see below)
+  - `milang lsp` — language server for editors (see below)
   - `milang pin file.mi` — add sha256 pins to URL imports
   - `milang --no-ffi run file.mi` / `milang --no-remote-ffi run file.mi` — refuse C FFI imports everywhere / in remote modules
   - `milang repl` — interactive REPL
@@ -44,6 +45,53 @@ milang fmt --check *.mi      # list the files that are not formatted (exit 1 if 
 Before writing anything, `fmt` parses the result and checks that it is the
 same program as before; if it is not (a bug in `fmt`), the file is left
 alone and an error is printed.
+
+## Editor support
+
+`milang lsp` is a language server: an editor starts it and talks to it over
+stdin and stdout. It gives
+
+- **diagnostics**: the errors and warnings `milang run` would report, for
+  the text in the editor, checked a moment after you stop typing;
+- **formatting**: as `milang fmt`;
+- **hover**: a binding's head, its `::`/`:~` annotations and its
+  documentation (as `milang doc` shows them), or the standard library
+  reference for builtins and prelude functions;
+- **go to definition**: for names in the file, in the blocks around the
+  cursor, and in imported modules (`m.name`);
+- **an outline**: the bindings, nested as the blocks are.
+
+Start it from the project's directory (editors usually do). Setting it up:
+
+Neovim (0.11 or later):
+
+```lua
+vim.filetype.add({ extension = { mi = "milang" } })
+vim.lsp.config("milang", { cmd = { "milang", "lsp" }, filetypes = { "milang" }, root_markers = { ".git" } })
+vim.lsp.enable("milang")
+```
+
+Helix (`languages.toml`):
+
+```toml
+[language-server.milang]
+command = "milang"
+args = ["lsp"]
+
+[[language]]
+name = "milang"
+scope = "source.milang"
+file-types = ["mi"]
+comment-token = "--"
+indent = { tab-width = 2, unit = "  " }
+language-servers = ["milang"]
+```
+
+Emacs (eglot), with a `milang-mode` for `.mi` files:
+
+```elisp
+(add-to-list 'eglot-server-programs '(milang-mode . ("milang" "lsp")))
+```
 
 ## Running tests
 

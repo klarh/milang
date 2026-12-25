@@ -6,7 +6,7 @@
 -- annotations, and its documentation — the `:?` annotation if there is one,
 -- otherwise the `--` comment lines directly above the binding (or above its
 -- first annotation). The module's opening comment block becomes the intro.
-module Core.Doc (renderDoc) where
+module Core.Doc (renderDoc, bindingDoc) where
 
 import Data.Char (isSpace)
 import Data.List (sortOn, nub)
@@ -37,31 +37,43 @@ renderDoc title includePrivate src prog =
     intro = map stripComment (takeWhile isComment (dropWhile T.null srcLines))
     header = ["# " <> title, ""] ++ (if null intro then [] else fenceIndented (trimBlank intro) ++ [""])
 
-    entry n =
-      let bs = Map.findWithDefault [] n groups
-          firstLine = minimum (map lineOf bs)
-          valueB = head ([b | b <- bs, isValue b] ++ bs)
-          annots = [ T.stripEnd (lineAt (lineOf b)) | b <- sortOn lineOf bs
-                   , bindDomain b `elem` [Type, Trait] ]
-          headLine = signature n (lineAt (lineOf valueB))
-          docs = fenceIndented $ case [bindBody b | b <- bs, bindDomain b == Doc] of
-            (d:_) -> renderDocExpr d
-            [] -> commentsAbove firstLine
-      in [ "## `" <> n <> "`", "", "```milang", headLine ] ++ annots ++ ["```", ""]
-         ++ (if null docs then [] else docs ++ [""])
+    entry n = ["## `" <> n <> "`", ""] ++ bindingDoc src bindings n
 
+-- | The Markdown for one name among a block's bindings (the source they are
+-- in, the block's bindings): its head and annotations in a code block, then
+-- its documentation, if any.
+bindingDoc :: Text -> [Binding] -> Text -> [Text]
+bindingDoc src bindings n =
+  let bs = [b | b <- bindings, bindName b == n]
+      firstLine = minimum (map lineOf bs)
+      valueB = head ([b | b <- bs, isValue b] ++ bs)
+      annots = [ T.stripEnd (lineAt (lineOf b)) | b <- sortOn lineOf bs
+               , bindDomain b `elem` [Type, Trait] ]
+      headLine = signature (lineAt (lineOf valueB))
+      docs = fenceIndented $ case [bindBody b | b <- bs, bindDomain b == Doc] of
+        (d:_) -> renderDocExpr d
+        [] -> commentsAbove firstLine (maybe 0 (subtract 1 . srcCol) (bindPos valueB))
+  in if null bs then [] else
+     [ "```milang", headLine ] ++ annots ++ ["```", ""]
+     ++ (if null docs then [] else docs ++ [""])
+  where
+    srcLines = T.lines src
+    lineAt k = if k >= 1 && k <= length srcLines then srcLines !! (k - 1) else ""
+    lineOf b = maybe maxBound srcLine (bindPos b)
+    isValue b = bindDomain b == Value || bindDomain b == Lazy
     -- `name p1 p2 = body` -> `name p1 p2`; a type declaration (capitalised
     -- name, e.g. `Shape = {Circle r; Rect w h}`) keeps its constructors
-    signature n l =
+    signature l =
       let (lhs, _) = T.breakOn "=" l
-      in if isUpperName n then T.stripEnd l else T.stripEnd lhs
-    isUpperName n = case T.uncons n of
+      in T.strip (if isUpperName n then l else lhs)
+    isUpperName x = case T.uncons x of
       Just (c, _) -> c >= 'A' && c <= 'Z'
       Nothing -> False
-
-    commentsAbove ln =
+    -- (comment lines at the binding's own indentation)
+    commentsAbove ln ind =
       trimBlank (reverse (map stripComment (takeWhile isComment
-        [lineAt k | k <- [ln - 1, ln - 2 .. 1]])))
+        [ if T.all (== ' ') (T.take ind l) then T.drop ind l else l
+        | k <- [ln - 1, ln - 2 .. 1], let l = lineAt k ])))
 
 -- | Runs of indented lines (examples in comments) become code blocks,
 -- with the common indentation removed.

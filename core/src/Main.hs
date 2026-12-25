@@ -37,13 +37,15 @@ import Core.FFIBridge (ffiHooks)
 import Core.Optimize (optimize)
 import Core.NativeCodegen (nativeCodegen)
 import Core.Builtins (runtimeBuiltinNames)
-import Core.Prelude (preludeBindings)
+import Core.Prelude (preludeBindings, preludeSrc)
 import Core.CHeader (parseCHeader, parseCHeaderInclude, CFunSig(..), CEnumConst(..))
 import Core.Remote (fetchRemote, hashFile, hashBytes, isURL, urlDirName, resolveURL)
 import Core.Version (version)
 import Core.IR (exprToJSON)
 import Core.Doc (renderDoc)
 import Core.Format (formatSource, sameProgram)
+import Core.LSP (Checker(..), runLsp)
+import Data.FileEmbed (embedFile)
 import Core.TestRunner (TestOpts(..), cmdTest)
 
 -- | Link info accumulated during import resolution
@@ -88,6 +90,7 @@ data Command
   | CmdPin PinOpts
   | CmdDoc DocOpts
   | CmdFmt FmtOpts
+  | CmdLsp
   | CmdTest TestOpts
   | CmdRepl
 
@@ -178,6 +181,8 @@ commandParser = hsubparser
        (progDesc "Write Markdown reference docs for a module (:? docs, or the -- comments above each binding)"))
   <> command "fmt" (info fmtParser
        (progDesc "Format .mi files: indentation and spacing (comments and line breaks are kept)"))
+  <> command "lsp" (info (pure CmdLsp <**> helper)
+       (progDesc "Language server (LSP over stdin/stdout), for editors"))
   <> command "test" (info testParser
        (progDesc "Run a project's tests: test_*.mi files, and NAME.mi with NAME.expected or NAME.mi.errors"))
   <> command "repl" (info (pure CmdRepl <**> helper)
@@ -293,6 +298,13 @@ main = do
     CmdPin opts     -> cmdPin cc nc opts
     CmdDoc opts     -> cmdDoc opts
     CmdFmt opts     -> cmdFmt opts
+    CmdLsp          -> runLsp Checker
+      { ckResolve = \file src ast ->
+          fmap (\(e, _, _) -> e) <$> resolveAndPin cc nc False (Just src) file ast
+      , ckCheck = \file resolved -> let (es, ws, _) = checkResolved file resolved in (es, ws)
+      , ckPrelude = (preludeSrc, preludeBindings)
+      , ckStdlibDoc = stdlibDoc
+      }
     CmdTest opts    -> cmdTest opts { testGlobal = concat
                          [ ["--no-cache" | nc], ["--no-ffi" | optNoFfi gopts]
                          , ["--no-remote-ffi" | optNoRemoteFfi gopts]
@@ -313,6 +325,10 @@ cmdDoc opts = do
       let title = T.pack (takeBaseName file)
           md = renderDoc title (docPrivate opts) src prog
       maybe (TIO.putStr md) (\out -> TIO.writeFile out md) (docOutput opts)
+
+-- | The standard library reference (for the language server's hovers)
+stdlibDoc :: T.Text
+stdlibDoc = TE.decodeUtf8 $(embedFile "../docs/src/language/stdlib.md")
 
 -- | milang fmt: reformat each file, after checking that the result parses
 -- to the same program (otherwise the file is left alone, with an error).
@@ -432,6 +448,19 @@ loadAndReduce :: String -> Bool -> String -> IO (Expr, LinkInfo)
 loadAndReduce cc noCache file = do
   ast <- loadAndParse file
   (resolved, li) <- resolveImports cc noCache file ast
+  let (msgs, warns, reduced) = checkResolved file resolved
+  mapM_ (\(pos, msg) -> hPutStrLn stderr $ "error: " ++ fmtLoc file pos ++ ": " ++ msg) msgs
+  mapM_ (\(pos, msg) -> hPutStrLn stderr $ "warning: " ++ fmtLoc file pos ++ ": " ++ msg) warns
+  if not (null msgs)
+    then do
+      hPutStrLn stderr $ show (length msgs) ++ " error(s)"
+      exitFailure
+    else pure (reduced, li)
+
+-- | A program whose imports are resolved: its errors, its warnings, and
+-- the program reduced.
+checkResolved :: FilePath -> Expr -> ([(Maybe SrcPos, String)], [(Maybe SrcPos, String)], Expr)
+checkResolved file resolved =
   let withPrelude = injectPrelude True resolved
       (reduced, ws) = reduceProgram builtinEnv withPrelude
       -- Filter out prelude-origin errors
@@ -447,14 +476,7 @@ loadAndReduce cc noCache file = do
       modErrs = moduleUnboundErrors file resolved
       msgs = dedupByLine (map fmtWarn userWarns ++ privateAccessErrors resolved
                           ++ (if null modErrs then unboundNameErrors reduced else modErrs))
-  mapM_ (\(pos, msg) -> hPutStrLn stderr $ "error: " ++ fmtLoc file pos ++ ": " ++ msg) msgs
-  mapM_ (\(pos, msg) -> hPutStrLn stderr $ "warning: " ++ fmtLoc file pos ++ ": " ++ msg)
-        (dedupByLine (preludeShadowWarnings resolved))
-  if not (null msgs)
-    then do
-      hPutStrLn stderr $ show (length msgs) ++ " error(s)"
-      exitFailure
-    else pure (reduced, li)
+  in (msgs, dedupByLine (preludeShadowWarnings resolved), reduced)
 
 -- | Names a user binding refers to that are bound nowhere (not a local, a
 -- top-level binding, or a builtin).  Without this check they only surface
@@ -752,7 +774,8 @@ hasCircularRef _              = False
 -- Circular imports are replaced with Name references to top-level module bindings.
 resolveImports :: String -> Bool -> String -> Expr -> IO (Expr, LinkInfo)
 resolveImports cc noCache file expr = do
-  result <- resolveAndPin cc noCache False True file expr
+  src <- TIO.readFile file
+  result <- resolveAndPin cc noCache False (Just src) file expr
   case result of
     Left err -> do
       hPutStrLn stderr err
@@ -764,7 +787,7 @@ resolveImports cc noCache file expr = do
 -- sha256 are accepted so that their hashes can be computed.
 -- When refix is True, expr is the file's parsed program, and it is parsed
 -- again if it imports operators with their own fixities (refixImports).
-resolveAndPin :: String -> Bool -> Bool -> Bool -> String -> Expr -> IO (Either String (Expr, LinkInfo, Map.Map String String))
+resolveAndPin :: String -> Bool -> Bool -> Maybe T.Text -> String -> Expr -> IO (Either String (Expr, LinkInfo, Map.Map String String))
 resolveAndPin cc noCache allowUnpinned refix file expr = do
   cache      <- newIORef Map.empty
   inProgress <- newIORef Set.empty
@@ -777,9 +800,10 @@ resolveAndPin cc noCache allowUnpinned refix file expr = do
   let ctx = ResCtx cache inProgress circRefs linkRef merkle hashErrs otherErrs children
                    noCache allowUnpinned cc
   resolved0 <- resolveExpr ctx (takeDirectory file) expr
-  refixed <- if refix && not (Map.null (importedFixities resolved0))
-    then TIO.readFile file >>= \src -> refixImports ctx (takeDirectory file) file src resolved0
-    else pure (Right resolved0)
+  refixed <- case refix of
+    Just src | not (Map.null (importedFixities resolved0)) ->
+      refixImports ctx (takeDirectory file) file src resolved0
+    _ -> pure (Right resolved0)
   resolved <- either (\e -> recordImportError ctx e >> pure resolved0) pure refixed
   -- Check for hash verification and other import errors
   errs <- readIORef hashErrs
@@ -807,16 +831,13 @@ resolveAndPin cc noCache allowUnpinned refix file expr = do
                    Namespace bs -> Namespace (modBinds ++ bs)
                    _ -> resolved
       pure $ Right (result, li, mh)
-    _ -> do
-      mapM_ (\(path, expected, actual) -> do
-        hPutStrLn stderr $ "Hash mismatch for " ++ path
-        hPutStrLn stderr $ "  expected: " ++ expected
-        hPutStrLn stderr $ "  actual:   " ++ actual
-        ) (reverse errs)
-      mapM_ (hPutStrLn stderr . ("error: " ++)) others
-      pure $ Left $ if null others
-        then "sha256 verification failed for " ++ show (length errs) ++ " import(s)"
-        else "import failed: " ++ show (length errs + length others) ++ " error(s)"
+    _ -> pure $ Left $ intercalate "\n" $
+      concat [ [ "Hash mismatch for " ++ path, "  expected: " ++ expected, "  actual:   " ++ actual ]
+             | (path, expected, actual) <- reverse errs ]
+      ++ map ("error: " ++) others
+      ++ [ if null others
+             then "sha256 verification failed for " ++ show (length errs) ++ " import(s)"
+             else "import failed: " ++ show (length errs + length others) ++ " error(s)" ]
 
 -- | Generate a stable reference name for a module file path
 moduleRefName :: FilePath -> T.Text
@@ -1414,7 +1435,7 @@ cmdPin cc noCache opts = do
     then putStrLn "No URL imports found."
     else do
       -- Resolve all imports to compute Merkle hashes
-      result <- resolveAndPin cc noCache True False file (injectPrelude True ast)
+      result <- resolveAndPin cc noCache True Nothing file (injectPrelude True ast)
       case result of
         Left err -> do
           hPutStrLn stderr err

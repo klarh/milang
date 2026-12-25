@@ -1,0 +1,10 @@
+g = import "geom.mi"
+
+-- Sum of the areas.
+total xs =
+  step acc x = acc + g.area x x
+  fold step 0 xs
+
+main world =
+  world.io.println (total [1, 2, 3])
+  world.io.println (map (\x -> x + 1) [1])

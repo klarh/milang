@@ -30,6 +30,7 @@ executable milang-core
                   , Core.Sys
                   , Core.Doc
                   , Core.Format
+                  , Core.LSP
                   , Core.TestRunner
   hs-source-dirs:   src
   c-sources:        cbits/milang_prim.c
