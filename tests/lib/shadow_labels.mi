@@ -1,0 +1,6 @@
+-- (for shadow_global_capture.mi: a parameter named df, captured by a closure)
+_p = import "prelude"
+{drop} = import "std/list"
+_cell xs i = default Nothing (head (drop i xs))
+_record names cells = fold (\r i -> setField r (_cell names i) (_cell cells i)) () (range 0 (len names))
+toRecords df = _p.map (\r -> _record df.names r) df.rows

@@ -38,6 +38,11 @@ data NCGState = NCGState
   , ncgTags     :: IORef (Set.Set String) -- interned record tag strings
   , ncgShapes   :: IORef (Map.Map [String] Int) -- static field-name arrays
   , ncgFlatFns  :: IORef (Map.Map Text (String, Int))  -- milang name → (flatFnCName, arity)
+                                       -- (as registered; read for top-level names only)
+  , ncgFlatLocal :: Map.Map Text (String, Int) -- local functions with a flat C function,
+                                       -- as bound here (a binding of the name hides it)
+  , ncgFlatFresh :: Map.Map Text (String, Int) -- the current binding group's, made visible
+                                       -- by enterBindings
   , ncgCFuns    :: IORef (Map.Map String String)  -- C function signature → its wrapper's closure
   , ncgClosedFns :: IORef (Map.Map String String) -- a local function capturing nothing
                                        -- (canonical form) → its flat C function
@@ -83,6 +88,8 @@ newNCGState = do
     , ncgForceCaptures = Nothing
     , ncgFlatGroup = Map.empty
     , ncgWorkers = Map.empty
+    , ncgFlatLocal = Map.empty
+    , ncgFlatFresh = Map.empty
     , ncgTail = False
     }
 
@@ -99,7 +106,33 @@ addInclude :: NCGState -> String -> IO ()
 addInclude st s = modifyIORef (ncgIncludes st) (s :)
 
 withScope :: NCGState -> Map.Map Text String -> NCGState
-withScope st extra = st { ncgScope = Map.union extra (ncgScope st) }
+-- (a name bound here shadows a global of the same name: a parameter df has
+-- the C name _v_df too, but a closure must capture it)
+withScope st extra = st { ncgScope = Map.union extra (ncgScope st)
+                         , ncgGlobals = Set.difference (ncgGlobals st) (Map.keysSet extra)
+                         , ncgFlatLocal = Map.withoutKeys (ncgFlatLocal st) (Map.keysSet extra) }
+
+-- | The scope of a binding group's names (see emitBindings): as withScope,
+-- and its functions compiled flat can be called directly.
+enterBindings :: NCGState -> Map.Map Text String -> NCGState
+enterBindings st sc =
+  let st' = withScope st sc
+  in st' { ncgFlatLocal = Map.union (Map.restrictKeys (ncgFlatFresh st) (Map.keysSet sc)) (ncgFlatLocal st') }
+
+-- | The flat C function a call of this name can use, if any: a local one
+-- bound here, or a top-level one not shadowed.
+lookupFlat :: NCGState -> Map.Map Text (String, Int) -> Text -> Maybe (String, Int)
+lookupFlat st registered n = case Map.lookup n (ncgFlatLocal st) of
+  Just v -> Just v
+  Nothing | Set.member n (ncgGlobals st) -> Map.lookup n registered
+          | otherwise -> Nothing
+
+-- | A scope binding captured names (a closure's _env->x): each is the same
+-- binding as outside, so a flat function the name had there still serves.
+keepFlat :: NCGState -> Map.Map Text (String, Int) -> [Text] -> NCGState -> NCGState
+keepFlat outer registered names inner =
+  inner { ncgFlatLocal = Map.union (Map.fromList [ (n, v) | n <- names, Just v <- [lookupFlat outer registered n] ])
+                                   (ncgFlatLocal inner) }
 
 withGlobals :: NCGState -> Set.Set Text -> NCGState
 withGlobals st gs = st { ncgGlobals = Set.union gs (ncgGlobals st) }
@@ -158,13 +191,17 @@ inferType _  (SizedFloat {}) = NUnknown  -- MI_FLOAT32
 inferType _  (StringLit _) = NString
 inferType _  (Lam _ _)     = NClosure
 inferType st (Name n)      = Map.findWithDefault NUnknown n (ncgKnownTypes st)
+-- (each operand's type is found once: asking again in each guard took time
+-- exponential in the depth of nested arithmetic)
 inferType st (BinOp op l r)
   | op `elem` ["==", "/=", "<", ">", "<=", ">="] = NInt  -- comparisons always return 0/1
   | op == "%"
-  , inferType st l == NInt, inferType st r == NInt = NInt
+  , lt == NInt, rt == NInt = NInt
   | op `elem` ["+", "-", "*", "/"]
-  , inferType st l == NFloat || inferType st r == NFloat = NFloat
-  | op == "+" , inferType st l == NString || inferType st r == NString = NString
+  , lt == NFloat || rt == NFloat = NFloat
+  | op == "+" , lt == NString || rt == NString = NString
+  where lt = inferType st l
+        rt = inferType st r
 inferType _  (Record tag _) = NRecord tag
 inferType st (FieldAccess e _) = case inferType st e of
   NRecord _ -> NUnknown  -- fields could be any type
@@ -393,7 +430,7 @@ nExprToC0 st (App f x) = do
   flatFns <- readIORef (ncgFlatFns st)
   case matchSaturatedCall fullExpr of
     Just (name, args)
-      | Just (flatFnName, arity) <- Map.lookup name flatFns
+      | Just (flatFnName, arity) <- lookupFlat st flatFns name
       , length args == arity -> do
         argCs <- mapM (nExprToC (noTail st)) args
         -- (a flat function may leave a tail call pending: made here unless
@@ -461,6 +498,8 @@ nExprToC0 st (Lam param body) = do
       fnName = "_nfn_" ++ show cid
       envTypeName = "_nenv_" ++ show cid
 
+  registered <- readIORef (ncgFlatFns st)
+  let selfFlat = [ (sn, v) | sn <- selfFvs ++ capturedFvs, Just v <- [lookupFlat st registered sn] ]
   if null capturedFvs
     then do
       -- No captures: just emit a function, return mi_native(fn)
@@ -471,9 +510,15 @@ nExprToC0 st (Lam param body) = do
             (param, "_arg") : [(realName, "_arg") | realName /= param] ++
             [(sn, cVarName sn) | sn <- selfFvs]
           -- Clear self-names and forward-decls so inner lambdas capture normally
-          bodyScope = (withScope st innerScope)
+          scoped = withScope st innerScope
+          bodyScope = scoped
             { ncgSelfNames = Set.difference (ncgSelfNames st) (Set.fromList selfFvs)
-            , ncgForwardDecls = Set.empty, ncgForceCaptures = Nothing, ncgTail = True }
+            , ncgForwardDecls = Set.empty, ncgForceCaptures = Nothing, ncgTail = True
+              -- (the function itself, rebuilt here, and the names captured
+              -- are the same bindings: their flat functions still serve)
+            , ncgFlatLocal = Map.union (Map.fromList selfFlat) (ncgFlatLocal scoped)
+            , ncgGlobals = Set.union (ncgGlobals scoped)
+                             (Set.intersection (Set.fromList selfFvs) (ncgGlobals st)) }
       bodyC <- nExprToC bodyScope body
       addTopDef st $ unlines
         [ "static MiVal " ++ fnName ++ "(MiVal _arg, void *_env_raw) {"
@@ -505,9 +550,15 @@ nExprToC0 st (Lam param body) = do
             [ (fv, "_env->" ++ sanitizeName fv) | fv <- capturedFvs ] ++
             [(sn, cVarName sn) | sn <- selfFvs]
           -- Clear self-names and forward-decls so inner lambdas capture normally
-          bodyScope = (withScope st innerScope)
+          scoped = withScope st innerScope
+          bodyScope = scoped
             { ncgSelfNames = Set.difference (ncgSelfNames st) (Set.fromList selfFvs)
-            , ncgForwardDecls = Set.empty, ncgForceCaptures = Nothing, ncgTail = True }
+            , ncgForwardDecls = Set.empty, ncgForceCaptures = Nothing, ncgTail = True
+              -- (the function itself, rebuilt here, and the names captured
+              -- are the same bindings: their flat functions still serve)
+            , ncgFlatLocal = Map.union (Map.fromList selfFlat) (ncgFlatLocal scoped)
+            , ncgGlobals = Set.union (ncgGlobals scoped)
+                             (Set.intersection (Set.fromList selfFvs) (ncgGlobals st)) }
       bodyC <- nExprToC bodyScope body
       addTopDef st $ unlines
         [ "static MiVal " ++ fnName ++ "(MiVal _arg, void *_env_raw) {"
@@ -694,7 +745,7 @@ nExprToC0 st (With body bindings) = do
     else do
       -- Use GCC statement expression: ({ MiVal v1 = ...; ...; body; })
       (bindDecls, newScope, typedSt) <- emitBindings (noTail st) runtimeBs
-      let bodyScope = (withScope typedSt newScope) { ncgTail = ncgTail st }
+      let bodyScope = (enterBindings typedSt newScope) { ncgTail = ncgTail st }
       bodyC <- nExprToC bodyScope body
       -- Save/restore root count so With binding roots don't accumulate in loops
       let nBindings = length runtimeBs
@@ -762,8 +813,9 @@ nExprToC0 st (Thunk body) = do
         ]
       pure $ "((MiVal){.type = MI_THUNK, .as.native = {" ++ fnName ++ ", NULL, 0}})"
     else do
+      registered <- readIORef (ncgFlatFns st)
       let innerScope = Map.fromList [(fv, "_env->" ++ sanitizeName fv) | fv <- capturedFvs]
-          bodyScope = st { ncgScope = Map.union innerScope (ncgScope st) }
+          bodyScope = keepFlat st registered capturedFvs (withScope st innerScope)
       bodyC <- nExprToC bodyScope body
       addTopDef st $ unlines $
         [ "typedef struct {"
@@ -846,8 +898,12 @@ nExprToC0 st (Namespace bindings) = do
       namesArr = "(const char*[]){" ++ intercalate ", " [cStringLit (T.unpack (bindName b)) | b <- runtimeBs] ++ "}"
       fieldsArr = "(MiVal[]){" ++ intercalate ", " [maybe "mi_int(0)" id (Map.lookup (bindName b) newScope) | b <- runtimeBs] ++ "}"
   modTag <- internTag st "_module_"
-  pure $ "({ " ++ concat bindDecls ++
-         "mi_make_rec(" ++ modTag ++ ", " ++ show n ++ ", " ++ namesArr ++ ", " ++ fieldsArr ++ "); })"
+  -- (the bindings' roots end with the block: the record holds their values)
+  wid <- freshId st
+  let sv = "_nr_" ++ show wid
+  pure $ "({ int " ++ sv ++ " = mi_gc_root_count; " ++ concat bindDecls ++
+         "MiVal " ++ sv ++ "_v = mi_make_rec(" ++ modTag ++ ", " ++ show n ++ ", " ++ namesArr ++ ", " ++ fieldsArr ++ "); " ++
+         "mi_gc_root_count = " ++ sv ++ "; " ++ sv ++ "_v; })"
 
 -- ── Pattern Matching ───────────────────────────────────────────────
 
@@ -1099,13 +1155,18 @@ emitFlatFnNew st topLevel name allParams innerBody cacheKey = do
   mapM_ (\k -> modifyIORef (ncgClosedFns st) (Map.insert k flatFnName)) cacheKey
 
   -- Build scope for body: params as local vars, captures from env
+  registered <- readIORef (ncgFlatFns st)
   let paramScope = Map.fromList (zip allParams paramCVars)
       captureScope = if null capturedNames then Map.empty
                      else Map.fromList [(fv, "_env->" ++ sanitizeName fv) | fv <- capturedNames]
-      bodyScope = (withScope st (Map.union paramScope captureScope))
+      scoped = keepFlat st registered (filter (`notElem` allParams) capturedNames)
+                 (withScope st (Map.union paramScope captureScope))
+      bodyScope = scoped
         { ncgSelfNames = Set.empty  -- self-calls use flat fn, not mi_native_env
         , ncgForwardDecls = Set.empty
         , ncgCurrentFlatFn = Just name
+        , ncgFlatLocal = if name `elem` allParams then ncgFlatLocal scoped
+                         else Map.insert name (flatFnName, length allParams) (ncgFlatLocal scoped)
         }
 
   -- Generate env type for captures (if any)
@@ -1800,7 +1861,7 @@ nTailBodyToIntC st funcName nparams paramVars label (With body bindings) = do
     then nTailBodyToIntC st funcName nparams paramVars label body
     else do
       (bindDecls, newScope, typedSt) <- emitBindings st runtimeBs
-      let bodyScope = withScope typedSt newScope
+      let bodyScope = enterBindings typedSt newScope
       bodyC <- nTailBodyToIntC bodyScope funcName nparams paramVars label body
       pure $ "({ " ++ concat bindDecls ++ bodyC ++ "; })"
 
@@ -1840,7 +1901,7 @@ nTailBodyToFloatC st funcName nparams paramVars label (With body bindings) = do
     then nTailBodyToFloatC st funcName nparams paramVars label body
     else do
       (bindDecls, newScope, typedSt) <- emitBindings st runtimeBs
-      let bodyScope = withScope typedSt newScope
+      let bodyScope = enterBindings typedSt newScope
       bodyC <- nTailBodyToFloatC bodyScope funcName nparams paramVars label body
       pure $ "({ " ++ concat bindDecls ++ bodyC ++ "; })"
 
@@ -2006,7 +2067,7 @@ nTailBodyToC st funcName nparams paramVars label (With body bindings) = do
     then nTailBodyToC st funcName nparams paramVars label body
     else do
       (bindDecls, newScope, typedSt) <- emitBindings st runtimeBs
-      let bodyScope = withScope typedSt newScope
+      let bodyScope = enterBindings typedSt newScope
       bodyC <- nTailBodyToC bodyScope funcName nparams paramVars label body
       pure $ "({ " ++ concat bindDecls ++ bodyC ++ "; })"
 
@@ -2050,6 +2111,16 @@ isLamE _ = False
 
 emitBindings :: NCGState -> [Binding] -> IO ([String], Map.Map Text String, NCGState)
 emitBindings st0 bindings = do
+  -- (a group's registrations are its own: the table's entries for its
+  -- names go back to what they were, for the top-level names they may hide)
+  let names = Set.fromList (map bindName bindings)
+  before <- readIORef (ncgFlatFns st0)
+  r <- emitBindings0 st0 { ncgFlatFresh = Map.empty } bindings
+  modifyIORef (ncgFlatFns st0) (\m -> Map.union (Map.restrictKeys before names) (Map.withoutKeys m names))
+  pure r
+
+emitBindings0 :: NCGState -> [Binding] -> IO ([String], Map.Map Text String, NCGState)
+emitBindings0 st0 bindings = do
   let st = st0
   -- Pre-compute all binding names and cvars for self-recursive support
   -- Handle duplicate names by suffixing with unique counter
@@ -2089,7 +2160,9 @@ emitBindings st0 bindings = do
               pure [(bindName b, caps)]
       else pure []
     ) bindings
-  let st = st0 { ncgFlatGroup = Map.fromList (concat flatCaps) }
+  registered <- readIORef (ncgFlatFns st0)
+  let st = st0 { ncgFlatGroup = Map.fromList (concat flatCaps)
+               , ncgFlatFresh = Map.restrictKeys registered (Set.fromList (map fst (concat flatCaps))) }
   let -- Check for forward references: does any binding reference a later-defined name?
       hasForwardRef = any (\(i, b) ->
         let bodyFvs = exprFreeVars (bindBody b)
@@ -2127,7 +2200,7 @@ emitBindings st0 bindings = do
     go curSt accDecls accScope _ [] = pure (reverse accDecls, accScope, curSt)
     go curSt accDecls accScope selfRec ((b, cvar):bs) = do
       let name = bindName b
-          curScope = withScope curSt accScope
+          curScope = enterBindings curSt accScope
           curScope' = if Set.member name selfRec
             then curScope { ncgSelfNames = Set.insert name (ncgSelfNames curScope) }
             else curScope
@@ -2168,7 +2241,7 @@ emitBindings st0 bindings = do
     goAssign curSt accDecls accScope accPatches _ [] = pure (reverse accDecls, accScope, curSt, reverse accPatches)
     goAssign curSt accDecls accScope accPatches selfRec ((b, cvar):bs) = do
       let name = bindName b
-          curScope = withScope curSt accScope
+          curScope = enterBindings curSt accScope
           curScope' = if Set.member name selfRec
             then curScope { ncgSelfNames = Set.insert name (ncgSelfNames curScope) }
             else curScope

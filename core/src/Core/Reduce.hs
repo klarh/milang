@@ -3645,7 +3645,10 @@ sizeExceeds n e = go [e] 0
 -- module member (m.parse).
 isNamedFn :: Env -> Expr -> Bool
 isNamedFn env (Name n) = n `Set.member` envLetBound env
-isNamedFn _ (FieldAccess (Name _) _) = True
+-- (a module's function: not a field of a parameter bound to a value here,
+-- whose name would be left in the call with nothing binding it)
+isNamedFn env (FieldAccess (Name m) _) =
+  m `Set.member` envLetBound env || not (Map.member m (envMap env))
 isNamedFn _ _ = False
 
 -- ── Compile-time evaluation with the interpreter ──────────────────

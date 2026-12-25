@@ -1,0 +1,6 @@
+-- A module's function whose parameter has the name of a top-level binding of
+-- the program (df), captured by a closure: the closure reads the parameter
+df = import "lib/shadow_labels.mi"
+main world =
+  n = len world.argv
+  world.io.println (toString (df.toRecords (names = ["a", "b"]; rows = [[n, 2], [3, 4]])))
