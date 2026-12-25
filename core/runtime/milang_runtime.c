@@ -2937,6 +2937,16 @@ static MiVal mi_call_byteAt(MiVal str, MiVal idx) {
   MiVal r = mi_builtin_byteAt2(idx, &e);
   mi_gc_root_count = rc; return r;
 }
+// byteAt s i as the code generator matches on it: the byte, or -1 for
+// Nothing (no Just record made)
+static int64_t mi_byte_index(MiVal str, MiVal idx) {
+  int rc = mi_gc_root_count;
+  mi_gc_root_push(&str); mi_gc_root_push(&idx);
+  str = mi_expect_string(str, "byteAt");
+  int64_t i = mi_expect_index(idx, "byteAt");
+  mi_gc_root_count = rc;
+  return (i < 0 || i >= str.as.str.len) ? -1 : (int64_t)(unsigned char)str.as.str.data[i];
+}
 static MiVal mi_call_getField(MiVal rec, MiVal name) {
   int rc = mi_gc_root_count;
   struct mi_getField_env e; e.rec = rec;

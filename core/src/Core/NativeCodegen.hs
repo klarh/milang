@@ -9,6 +9,7 @@ import qualified Data.Set as Set
 import qualified Data.Map.Strict as Map
 import Data.IORef
 import Data.Int (Int64)
+import Data.Char (isAlphaNum)
 import Data.List (intercalate, nub, partition, isPrefixOf, isInfixOf, zip4)
 import Text.Read (readMaybe)
 import Control.Monad (when, unless, forM, foldM, foldM_)
@@ -372,12 +373,12 @@ nExprToC0 st (BinOp op l r)
         lc <- nExprToC st l
         rc <- nExprToC st r
         seqArgs st [l, r] [lc, rc] $ \vs -> case vs of
-          [lv, rv] -> nativeBinop op lv rv
+          [lv, rv] -> nativeBinopT lt rt op lv rv
           _ -> error "seqArgs: two operands"
       else do
         lc <- nExprToC st l
         rc <- nExprToC st r
-        pure $ nativeBinop op lc rc
+        pure $ nativeBinopT lt rt op lc rc
   | otherwise = do
     -- Custom operator: treat as function application
     fc <- nExprToC st (Name op)
@@ -725,6 +726,8 @@ nExprToC0 st (Case (Name n) alts)
   , not (T.null n), let c = T.head n, c >= 'a' && c <= 'z' =
     -- Case with free scrutinee variable acts as a lambda
     nExprToC st (Lam n (Case (Name n) alts))
+nExprToC0 st (Case scrut alts)
+  | Just plan <- byteCase st scrut alts = byteCaseToC st nExprToC plan
 nExprToC0 st (Case scrut alts) = do
   -- Detect the truthiness check pattern and emit efficient code
   case matchTruthiness scrut alts of
@@ -985,8 +988,21 @@ emitCondCheck st cond = case inferType st cond of
 -- | Emit optimized inline C for binary operations.
 -- Instead of calling mi_binop (string dispatch + type checks),
 -- emit direct C with fast-path for int operands.
+-- | nativeBinop, given what is known of the operands' types: with an operand
+-- known not to be an int there is no int fast path to try, and an operand
+-- known to be an int needs no check.
+nativeBinopT :: NType -> NType -> Text -> String -> String -> String
+nativeBinopT lt rt op lc rc
+  | notInt lt || notInt rt = "mi_binop(" ++ cStringLit (T.unpack op) ++ ", " ++ lc ++ ", " ++ rc ++ ")"
+  | otherwise = nativeBinopG (lt == NInt) (rt == NInt) op lc rc
+  where
+    notInt t = t `elem` [NFloat, NString, NClosure] || case t of NRecord _ -> True; _ -> False
+
 nativeBinop :: Text -> String -> String -> String
-nativeBinop op lc rc = case op of
+nativeBinop = nativeBinopG False False
+
+nativeBinopG :: Bool -> Bool -> Text -> String -> String -> String
+nativeBinopG aInt bInt op lc rc = case op of
   "+"  -> intFastOverflow "add" lc rc
   "-"  -> intFastOverflow "sub" lc rc
   "*"  -> intFastOverflow "mul" lc rc
@@ -1001,26 +1017,27 @@ nativeBinop op lc rc = case op of
   -- Cons, logical ops, and others: fall through to mi_binop
   _    -> "mi_binop(" ++ cStringLit (T.unpack op) ++ ", " ++ lc ++ ", " ++ rc ++ ")"
   where
+    guard = (if aInt then "" else "_a.type == MI_INT && ") ++ (if bInt then "" else "_b.type == MI_INT && ")
     -- Fast path: if both operands are MI_INT, do the op directly.
     -- Uses statement expression to avoid evaluating operands twice.
     -- + - *: on int64 overflow, defer to mi_binop which promotes to bignum.
     intFastOverflow bop a b =
       "({ MiVal _a = " ++ a ++ ", _b = " ++ b ++ "; int64_t _r; " ++
-      "_a.type == MI_INT && _b.type == MI_INT && " ++
-      "!__builtin_" ++ bop ++ "_overflow(_a.as.i, _b.as.i, &_r) ? " ++
+      guard ++ "!__builtin_" ++ bop ++ "_overflow(_a.as.i, _b.as.i, &_r) ? " ++
       "mi_int(_r) : " ++
       "mi_binop(" ++ cStringLit (T.unpack op) ++ ", _a, _b); })"
     -- / %: divisor 0 (error) and -1 (INT64_MIN overflow) go through mi_binop.
     intFastDiv cop a b =
       "({ MiVal _a = " ++ a ++ ", _b = " ++ b ++ "; " ++
-      "_a.type == MI_INT && _b.type == MI_INT && _b.as.i != 0 && _b.as.i != -1 ? " ++
+      guard ++ "_b.as.i != 0 && _b.as.i != -1 ? " ++
       "mi_int(_a.as.i " ++ cop ++ " _b.as.i) : " ++
       "mi_binop(" ++ cStringLit (T.unpack op) ++ ", _a, _b); })"
     intFastCmp cop a b =
       "({ MiVal _a = " ++ a ++ ", _b = " ++ b ++ "; " ++
-      "_a.type == MI_INT && _b.type == MI_INT ? " ++
-      "mi_int(_a.as.i " ++ cop ++ " _b.as.i) : " ++
-      "mi_binop(" ++ cStringLit (T.unpack op) ++ ", _a, _b); })"
+      (if aInt && bInt then "mi_int(_a.as.i " ++ cop ++ " _b.as.i); })"
+       else take (length guard - 4) guard ++ " ? " ++
+            "mi_int(_a.as.i " ++ cop ++ " _b.as.i) : " ++
+            "mi_binop(" ++ cStringLit (T.unpack op) ++ ", _a, _b); })")
 
 -- | Check if an expression is already in WHNF (no thunk forcing needed).
 -- Values produced by these expressions can never be thunks (MI_THUNK).
@@ -1991,12 +2008,21 @@ nTailBodyToC st funcName nparams paramVars label expr
         gcDecls = concat [ "MiVal " ++ tv ++ " = " ++ ac ++ "; " ++
                            (if k < nRoots then "mi_gc_root_push(&" ++ tv ++ "); " else "")
                          | (k, (_, tv, _, ac, _)) <- zip [0 :: Int ..] gcSlots ]
-        plainDecls = concat [ "MiVal " ++ tv ++ " = " ++ ac ++ "; " | (_, tv, _, ac, _) <- plainSlots ]
+        -- (a plain value reading no parameter that changes here is assigned
+        -- directly, after the others)
+        changed = [pv | (_, _, pv, _, _) <- slots]
+        direct (_, _, _, ac, _) = not (any (`mentionsCVar` ac) changed)
+        viaTmp = [x | x <- plainSlots, not (direct x)]
+        plainDecls = concat [ "MiVal " ++ tv ++ " = " ++ ac ++ "; " | (_, tv, _, ac, _) <- viaTmp ]
         rootPop = if nRoots > 0 then "mi_gc_root_count -= " ++ show nRoots ++ "; " else ""
-        assignments = concat [ pv ++ " = " ++ tv ++ "; " | (_, tv, pv, _, _) <- slots ]
+        assignments = concat [ pv ++ " = " ++ tv ++ "; " | (_, tv, pv, _, _) <- gcSlots ++ viaTmp ]
+                   ++ concat [ pv ++ " = " ++ ac ++ "; " | x@(_, _, pv, ac, _) <- plainSlots, direct x ]
     pure $ "({ " ++ gcDecls ++ plainDecls ++ rootPop ++ assignments ++
            "goto " ++ label ++ "; mi_int(0); })"
 
+nTailBodyToC st funcName nparams paramVars label (Case scrut alts)
+  | Just plan <- byteCase st scrut alts =
+    byteCaseToC st (\s e -> nTailBodyToC s funcName nparams paramVars label e) plan
 nTailBodyToC st funcName nparams paramVars label (Case scrut alts) = do
   -- Detect truthiness pattern in tail position too
   case matchTruthiness scrut alts of
@@ -2588,3 +2614,59 @@ seqArgs st args argCs call
           vs = [maybe c fst t | (c, t) <- zip argCs tmps]
       pure $ "({ " ++ stmts ++ (if nRoots > 0 then "mi_gc_root_count -= " ++ show nRoots ++ "; " else "")
              ++ call vs ++ "; })"
+
+-- | A match on byteAt s i (default 0 (byteAt s i), inlined, is how programs
+-- read bytes): its string and index, the body for Nothing, and the body for
+-- Just with the name its value is bound to. Alternatives for other
+-- constructors can never match; a pattern binding the whole Maybe, a guard
+-- or a literal leaves the match to the general code.
+byteCase :: NCGState -> Expr -> [Alt] -> Maybe (Expr, Expr, Maybe Expr, Maybe (Maybe Text, Expr))
+byteCase st scrut alts
+  | Just ("byteAt", [str, idx]) <- builtinCall st scrut
+  , all (\(Alt _ g _) -> g == Nothing) alts
+  = go alts Nothing Nothing >>= \(n, j) -> Just (str, idx, n, j)
+  | otherwise = Nothing
+  where
+    go [] n j = Just (n, j)
+    go (Alt p _ b : rest) n j = case p of
+      PWild -> go rest (Just (maybe b id n)) (Just (maybe (Nothing, b) id j))
+      PRec "Nothing" [] -> go rest (Just (maybe b id n)) j
+      PRec "Just" [] -> go rest n (Just (maybe (Nothing, b) id j))
+      PRec "Just" [(_, PWild)] -> go rest n (Just (maybe (Nothing, b) id j))
+      PRec "Just" [(_, PVar v)] -> go rest n (Just (maybe (Just v, b) id j))
+      PRec t _ | t `notElem` ["Just", "Nothing"] -> go rest n j
+      PList _ _ -> go rest n j
+      _ -> Nothing
+
+byteCaseToC :: NCGState -> (NCGState -> Expr -> IO String)
+            -> (Expr, Expr, Maybe Expr, Maybe (Maybe Text, Expr)) -> IO String
+byteCaseToC st body (str, idx, nothingB, justB) = do
+  sc <- nExprToC (noTail st) str
+  ic <- nExprToC (noTail st) idx
+  call <- seqArgs (noTail st) [str, idx] [sc, ic] $ \vs ->
+    "mi_byte_index(" ++ intercalate ", " vs ++ ")"
+  k <- freshId st
+  let kv = "_bk_" ++ show k
+      noMatch = "(mi_error(NULL, \"match: no matching pattern\"), mi_int(0))"
+  nc <- maybe (pure noMatch) (body st) nothingB
+  jc <- case justB of
+    Nothing -> pure noMatch
+    Just (Nothing, b) -> body st b
+    Just (Just v, b) -> do
+      let vc = "_bv_" ++ show k
+          st' = withKnownType (withScope st (Map.singleton v vc)) v NInt
+      bc <- body st' b
+      pure $ "({ MiVal " ++ vc ++ " = mi_int(" ++ kv ++ "); " ++ bc ++ "; })"
+  pure $ "({ int64_t " ++ kv ++ " = " ++ call ++ "; " ++ kv ++ " < 0 ? " ++ nc ++ " : " ++ jc ++ "; })"
+
+-- | Whether C code mentions the identifier v (not as part of a longer one).
+mentionsCVar :: String -> String -> Bool
+mentionsCVar v = go ' '
+  where
+    n = length v
+    isId c = isAlphaNum c || c == '_'
+    go _ [] = False
+    go prev str@(c:rest)
+      | not (isId prev), v `isPrefixOf` str, not (isId (headOr ' ' (drop n str))) = True
+      | otherwise = go c rest
+    headOr d xs = case xs of (x:_) -> x; [] -> d

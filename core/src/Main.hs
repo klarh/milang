@@ -1624,6 +1624,7 @@ runProgram exe args = do
 -- | Emit C using native function codegen
 cmdCompileNative :: String -> Bool -> CompileOpts -> IO ()
 cmdCompileNative cc noCache opts = do
+  optFlags <- ccOptFlags cc
   let file = compFile opts
   cwd <- getCurrentDirectory
   (reduced, li) <- loadAndReduce cc noCache file
@@ -1638,9 +1639,9 @@ cmdCompileNative cc noCache opts = do
     Just "-" -> nativeCodegen stdout hidden stripped
     Just f | not (isCOutput f) -> do
       let cFile = dropExtension file ++ "_native.c"
-          gccArgs = ["-O2", "-o", f, cFile, "-I" ++ cwd] ++ extraIncls ++ extraSrcs ++ extraCCFlags ++ extraFlags
+          gccArgs = optFlags ++ ["-o", f, cFile, "-I" ++ cwd] ++ extraIncls ++ extraSrcs ++ extraCCFlags ++ extraFlags
       withFile cFile WriteMode $ \h -> do
-        hPutStrLn h $ "// Compile: " ++ unwords ([cc, "-O2", "-o", f, cFile, "-I" ++ cwd] ++ extraIncls ++ extraSrcs ++ extraCCFlags ++ extraFlags)
+        hPutStrLn h $ "// Compile: " ++ unwords ([cc] ++ optFlags ++ ["-o", f, cFile, "-I" ++ cwd] ++ extraIncls ++ extraSrcs ++ extraCCFlags ++ extraFlags)
         hPutStrLn h ""
         nativeCodegen h hidden stripped
       (gccExit, _, gccErr) <- readProcessWithExitCode cc gccArgs ""
@@ -1654,7 +1655,7 @@ cmdCompileNative cc noCache opts = do
       let f = case outSpec of
                 Just name -> name
                 Nothing   -> dropExtension file ++ ".c"
-          compileCmd = unwords ([cc, "-O2", "-o", dropExtension f, f, "-I" ++ cwd] ++ extraIncls ++ extraSrcs ++ extraCCFlags ++ extraFlags)
+          compileCmd = unwords ([cc] ++ optFlags ++ ["-o", dropExtension f, f, "-I" ++ cwd] ++ extraIncls ++ extraSrcs ++ extraCCFlags ++ extraFlags)
       withFile f WriteMode $ \h -> do
         hPutStrLn h $ "// Compile: " ++ compileCmd
         hPutStrLn h ""
@@ -1665,6 +1666,7 @@ cmdCompileNative cc noCache opts = do
 -- | Compile to C using native codegen, invoke gcc, execute
 cmdRunNative :: String -> Bool -> RunOpts -> IO ()
 cmdRunNative cc noCache opts = do
+  optFlags <- ccOptFlags cc
   let file = runFile opts
   cwd <- getCurrentDirectory
   (reduced, li) <- loadAndReduce cc noCache file
@@ -1677,7 +1679,7 @@ cmdRunNative cc noCache opts = do
       extraSrcs  = nub (linkSources li)
       extraIncls = nub (map ("-I" ++) (linkIncludes li))
       extraCCFlags = nub (linkCCFlags li)
-      gccArgs = ["-O2", "-o", binBase, cFile, "-I" ++ cwd] ++ extraIncls ++ extraSrcs ++ extraCCFlags ++ extraFlags
+      gccArgs = optFlags ++ ["-o", binBase, cFile, "-I" ++ cwd] ++ extraIncls ++ extraSrcs ++ extraCCFlags ++ extraFlags
       isWin = any (`isPrefixOf` os) ["mingw", "cygwin", "windows"]
       exeExt = if isWin then ".exe" else ""
       candidates = if exeExt /= "" then [binBase ++ exeExt, binBase] else [binBase]
@@ -1725,7 +1727,7 @@ cmdRunNative cc noCache opts = do
         -- of programs with the same C never see half a binary)
         absC <- makeAbsolute cFile
         let tmp = dir </> (key ++ "." ++ take 12 (hashBytes (BS8.pack absC)) ++ ".tmp" ++ exeExt)
-            args' = ["-O2", "-o", tmp, cFile, "-I" ++ cwd] ++ extraIncls ++ extraSrcs ++ extraCCFlags ++ extraFlags
+            args' = optFlags ++ ["-o", tmp, cFile, "-I" ++ cwd] ++ extraIncls ++ extraSrcs ++ extraCCFlags ++ extraFlags
         (gccExit, _, gccErr) <- readProcessWithExitCode cc args' ""
         case gccExit of
           ExitSuccess -> renameFile tmp cached
@@ -1734,6 +1736,20 @@ cmdRunNative cc noCache opts = do
       dropC
       runExit <- runProgram cached (runArgs opts)
       exitWith runExit
+
+-- | Optimisation flags for the C compiler. With gcc, -O2 without four
+-- passes that cost much of its time on generated code and gain little
+-- there: about a quarter less compile time, no measurable change in speed.
+-- (clang rejects some of them, and gets plain -O2.)
+ccOptFlags :: String -> IO [String]
+ccOptFlags cc = do
+  r <- (Just <$> readProcessWithExitCode cc ["--version"] "") `catch` (\(_ :: IOException) -> pure Nothing)
+  let isGcc = case r of
+        Just (ExitSuccess, out, _) -> "Free Software Foundation" `isInfixOf` out
+        _ -> False
+  pure $ "-O2" : if isGcc
+    then ["-fno-schedule-insns2", "-fno-gcse", "-fno-expensive-optimizations", "-fno-tree-pta"]
+    else []
 
 -- | The binary cache's key: what the C compiler is given (the compiler,
 -- the C, flags and extra C sources) and the headers the C includes with

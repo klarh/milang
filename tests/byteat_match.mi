@@ -1,0 +1,17 @@
+-- Matches on byteAt (compiled without making the Maybe)
+-- count of bytes below 100, reading until byteAt says Nothing
+countLow s i acc = (byteAt s i) ->
+  Nothing = acc
+  Just b = countLow s (i + 1) (if (b < 100) (acc + 1) acc)
+describe s i = (byteAt s i) ->
+  Just c = "byte " + toString c
+  _ = "none"
+sumBytes s i = if (i >= len s) 0 (default 0 (byteAt s i) + sumBytes s (i + 1))
+main world =
+  s = "Abc!" + slice "xyz" 0 (len world.argv)
+  world.io.println (toString (countLow s 0 0))
+  world.io.println (describe s 1)
+  world.io.println (describe s 9)
+  world.io.println (describe s (0 - 1))
+  world.io.println (toString (sumBytes s 0))
+  world.io.println (toString (default 7 (byteAt s 40)))
