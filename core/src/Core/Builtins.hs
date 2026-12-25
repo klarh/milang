@@ -3,7 +3,7 @@
 -- (runtime/milang_runtime.c).  Both backends and the compile-time name
 -- checks derive their tables from this list, so adding a runtime primitive
 -- means adding one line here plus its C implementation.
-module Core.Builtins (runtimeBuiltins, runtimeBuiltinNames) where
+module Core.Builtins (runtimeBuiltins, runtimeBuiltinNames, runtimeDirect) where
 
 import Data.Text (Text)
 import qualified Data.Set as Set
@@ -50,6 +50,25 @@ runtimeBuiltins =
   , ("__sized_int", "mi_builtin_sized_int")
   , ("__sized_uint","mi_builtin_sized_uint")
   ]
+
+-- | Builtins the code generator calls directly when a call gives all their
+-- arguments, instead of applying the curried function an argument at a
+-- time: (name, arity, C function). A one-argument builtin's is its curried
+-- function itself (called with no environment); the others are the
+-- runtime's mi_call_* functions.
+runtimeDirect :: [(Text, Int, String)]
+runtimeDirect =
+  [ (n, 1, c) | (n, c) <- runtimeBuiltins, n `elem` oneArg ] ++
+  [ ("slice", 3, "mi_call_slice"), ("indexOf", 2, "mi_call_indexOf")
+  , ("split", 2, "mi_call_split"), ("_joinStr", 2, "mi_call_joinStr")
+  , ("replace", 3, "mi_call_replace"), ("byteAt", 2, "mi_call_byteAt")
+  , ("getField", 2, "mi_call_getField"), ("setField", 3, "mi_call_setField")
+  , ("bitAnd", 2, "mi_call_bitAnd"), ("bitOr", 2, "mi_call_bitOr"), ("bitXor", 2, "mi_call_bitXor")
+  , ("_fmath1", 2, "mi_call_fmath1"), ("_fmath2", 3, "mi_call_fmath2") ]
+  where
+    oneArg = [ "_truthy", "len", "trim", "toUpper", "toLower", "toString", "_toString"
+             , "toInt", "toFloat", "float", "round", "floor", "ceil", "fields", "fieldNames"
+             , "tag", "typeOf", "pointerType", "fromByte", "error" ]
 
 runtimeBuiltinNames :: Set.Set Text
 runtimeBuiltinNames = Set.fromList (map fst runtimeBuiltins)

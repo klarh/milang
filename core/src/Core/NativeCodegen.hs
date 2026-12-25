@@ -9,12 +9,12 @@ import qualified Data.Set as Set
 import qualified Data.Map.Strict as Map
 import Data.IORef
 import Data.Int (Int64)
-import Data.List (intercalate, nub, partition)
+import Data.List (intercalate, nub, partition, isPrefixOf)
 import Text.Read (readMaybe)
 import Control.Monad (when, unless, forM, foldM, foldM_)
 import Data.Maybe (fromMaybe)
 import Core.Syntax
-import Core.Builtins (runtimeBuiltins)
+import Core.Builtins (runtimeBuiltins, runtimeDirect)
 import Core.CFFI (emitPreamble, runtimeSource, CGState(..), cfunctionToC, cRetTypeName, cDoubleLit, cSizedBits)
 import Core.Reduce (exprFreeVars, isIfCase, substExpr)
 import System.IO (Handle, hPutStr, hPutStrLn)
@@ -52,6 +52,8 @@ data NCGState = NCGState
   , ncgFlatGroup :: Map.Map Text [Text] -- bindings being emitted that have flat fns -> captures
   , ncgWorkers :: Map.Map Text (String, WSig) -- top-level functions with an unboxed
                                        -- numeric worker: its C name and signature
+  , ncgBuiltinAlias :: Map.Map Text Text -- names that are a runtime builtin here
+                                       -- (top-level aliases, not shadowed)
   , ncgTail :: Bool                    -- compiling a function body's tail position:
                                        -- a call there may be left pending (mi_tailcall)
   }
@@ -88,6 +90,7 @@ newNCGState = do
     , ncgForceCaptures = Nothing
     , ncgFlatGroup = Map.empty
     , ncgWorkers = Map.empty
+    , ncgBuiltinAlias = Map.empty
     , ncgFlatLocal = Map.empty
     , ncgFlatFresh = Map.empty
     , ncgTail = False
@@ -106,11 +109,12 @@ addInclude :: NCGState -> String -> IO ()
 addInclude st s = modifyIORef (ncgIncludes st) (s :)
 
 withScope :: NCGState -> Map.Map Text String -> NCGState
--- (a name bound here shadows a global of the same name: a parameter df has
--- the C name _v_df too, but a closure must capture it)
+-- (a name bound here shadows a global or builtin alias of the same name: a
+-- parameter df has the C name _v_df too, but a closure must capture it)
 withScope st extra = st { ncgScope = Map.union extra (ncgScope st)
                          , ncgGlobals = Set.difference (ncgGlobals st) (Map.keysSet extra)
-                         , ncgFlatLocal = Map.withoutKeys (ncgFlatLocal st) (Map.keysSet extra) }
+                         , ncgFlatLocal = Map.withoutKeys (ncgFlatLocal st) (Map.keysSet extra)
+                         , ncgBuiltinAlias = Map.withoutKeys (ncgBuiltinAlias st) (Map.keysSet extra) }
 
 -- | The scope of a binding group's names (see emitBindings): as withScope,
 -- and its functions compiled flat can be called directly.
@@ -441,23 +445,14 @@ nExprToC0 st (App f x) = do
               else case Map.lookup name (ncgScope st) of
                 Just scopeExpr -> scopeExpr ++ ".as.native.env"
                 Nothing -> "NULL"
-        if length argCs <= 1
-          then -- Single arg: no evaluation order issue
-            pure $ resolve (flatFnName ++ "(" ++ intercalate ", " (argCs ++ [envExpr]) ++ ")")
-          else do
-            -- Multiple args: sequentialize evaluation with GC root registration
-            -- to prevent use-after-free when arg evaluation triggers GC
-            tmpIds <- mapM (\_ -> freshId st) argCs
-            let tmpVars = ["_fa_" ++ show tid | tid <- tmpIds]
-                -- Interleave: evaluate arg into temp, then register as GC root
-                stmts = concat
-                  [ "MiVal " ++ tv ++ " = " ++ ac ++ "; " ++
-                    "mi_gc_root_push(&" ++ tv ++ "); "
-                  | (tv, ac) <- zip tmpVars argCs ]
-                -- Restore root count before calling (callee will root its own params)
-                call = "mi_gc_root_count -= " ++ show (length tmpVars) ++ "; " ++
-                       resolve (flatFnName ++ "(" ++ intercalate ", " (tmpVars ++ [envExpr]) ++ ")")
-            pure $ "({ " ++ stmts ++ call ++ "; })"
+        seqArgs st args argCs $ \vs ->
+          resolve (flatFnName ++ "(" ++ intercalate ", " (vs ++ [envExpr]) ++ ")")
+    _ | Just (b, args) <- builtinCall st fullExpr
+      , Just (arity, cfn) <- Map.lookup b directBuiltins
+      , length args == arity -> do
+        argCs <- mapM (nExprToC (noTail st)) args
+        seqArgs st args argCs $ \vs ->
+          cfn ++ "(" ++ intercalate ", " (vs ++ ["NULL" | arity == 1 && not ("mi_call_" `isPrefixOf` cfn)]) ++ ")"
     _ -> do
       fc <- nExprToC (noTail st) f
       xc <- nExprToC (noTail st) x
@@ -465,19 +460,7 @@ nExprToC0 st (App f x) = do
       -- Sequentialize mi_apply when either arg might trigger GC,
       -- to prevent C's unspecified evaluation order from leaving
       -- arena-allocated intermediate results unrooted during GC
-      if mayTriggerGC f || mayTriggerGC x
-        then do
-          fid <- freshId st
-          xid <- freshId st
-          let fv = "_ap_" ++ show fid
-              xv = "_ap_" ++ show xid
-          pure $ "({ MiVal " ++ fv ++ " = " ++ fc ++ "; " ++
-                 "mi_gc_root_push(&" ++ fv ++ "); " ++
-                 "MiVal " ++ xv ++ " = " ++ xc ++ "; " ++
-                 "mi_gc_root_count--; " ++
-                 applyFn ++ "(" ++ fv ++ ", " ++ xv ++ "); })"
-        else
-          pure $ applyFn ++ "(" ++ fc ++ ", " ++ xc ++ ")"
+      seqArgs st [f, x] [fc, xc] $ \[fv, xv] -> applyFn ++ "(" ++ fv ++ ", " ++ xv ++ ")"
 
 nExprToC0 st (Lam param body) = do
   cid <- freshId st
@@ -2417,7 +2400,18 @@ nativeNamespaceToC st hidden allBindings = do
     [ (bindName b, ps, inner) | b <- liveBs, bindDomain b /= Lazy
     , let (ps, inner) = unwrapLams (foldr Lam (bindBody b) (bindParams b)) ]
     [ foldr Lam (bindBody b) (bindParams b) | b <- liveBs ]
-  let st' = stG { ncgWorkers = workers }
+  -- (after the global scope: withScope drops names it binds)
+  let directNames = Set.fromList [n | (n, _, _) <- runtimeDirect]
+      aliasStep m = Map.union m $ Map.fromList
+        [ (bindName b, t) | b <- liveBs, null (bindParams b), bindDomain b == Value
+        , Just t <- [case bindBody b of
+                       Builtin x | Set.member x directNames -> Just x
+                       Name x -> Map.lookup x m
+                       _ -> Nothing] ]
+      fixAliases m = let m' = aliasStep m in if Map.size m' == Map.size m then m else fixAliases m'
+      aliases = fixAliases (Map.fromList [ (T.pack n, T.pack n) | (n, _) <- liveBuiltinEntries
+                                         , Set.member (T.pack n) directNames ])
+  let st' = stG { ncgWorkers = workers, ncgBuiltinAlias = aliases }
 
   -- Emit static global declarations for all namespace bindings
   addTopDef st $ unlines $
@@ -2562,3 +2556,39 @@ longListToC st elems end = do
                     ", (MiVal[]){" ++ le ++ ", " ++ lt ++ "}); "
                   | c <- elemCs ] ++
            "mi_gc_root_count = " ++ lr ++ "; " ++ lt ++ "; })"
+
+-- | A call of a runtime builtin (by a name that is one here): the builtin
+-- and the arguments.
+builtinCall :: NCGState -> Expr -> Maybe (Text, [Expr])
+builtinCall st = go []
+  where
+    go args (App f x) = go (x : args) f
+    go args (Name n) | not (null args), Just b <- Map.lookup n (ncgBuiltinAlias st) = Just (b, args)
+    go args (Builtin b) | not (null args) = Just (b, args)
+    go _ _ = Nothing
+
+directBuiltins :: Map.Map Text (Int, String)
+directBuiltins = Map.fromList [ (n, (a, c)) | (n, a, c) <- runtimeDirect ]
+
+-- | A call's arguments, evaluated in order where that matters. An argument
+-- that may collect (a call: collections happen at loops' heads) is computed
+-- first into a temporary, and the ones before the last such stay roots
+-- until the call, as a collection may move what they point to. The rest
+-- (variables, literals, arithmetic) are written into the call itself: once
+-- the temporaries are made nothing collects, so reading them there is safe.
+seqArgs :: NCGState -> [Expr] -> [String] -> ([String] -> String) -> IO String
+seqArgs st args argCs call
+  | length (filter mayTriggerGC args) == 0 || length args == 1 = pure (call argCs)
+  | otherwise = do
+      let gcIdx = [i | (i, a) <- zip [0 :: Int ..] args, mayTriggerGC a]
+          lastGc = last gcIdx
+      tmps <- mapM (\(i, c) -> if i `elem` gcIdx
+                                 then (\tid -> Just ("_a_" ++ show tid, c)) <$> freshId st
+                                 else pure Nothing) (zip [0 ..] argCs)
+      let stmts = concat [ "MiVal " ++ tv ++ " = " ++ c ++ "; " ++
+                           (if i /= lastGc then "mi_gc_root_push(&" ++ tv ++ "); " else "")
+                         | (i, Just (tv, c)) <- zip [0 ..] tmps ]
+          nRoots = length gcIdx - 1
+          vs = [maybe c fst t | (c, t) <- zip argCs tmps]
+      pure $ "({ " ++ stmts ++ (if nRoots > 0 then "mi_gc_root_count -= " ++ show nRoots ++ "; " else "")
+             ++ call vs ++ "; })"

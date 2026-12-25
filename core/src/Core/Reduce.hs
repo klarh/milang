@@ -122,9 +122,12 @@ minRecDepth :: Int
 minRecDepth = 8
 
 -- | exprSize above which a named function is not inlined into a call whose
--- argument is not known at compile time.
+-- argument is not known at compile time. Copying bodies into every call
+-- site gains little there and makes the generated C (and the C compiler's
+-- time) grow with each copy; much lower, though, and helpers like reverse
+-- stop being inlined, leaving the lambdas they pass to fold as closures.
 maxInlineSize :: Int
-maxInlineSize = 400
+maxInlineSize = 60
 
 
 -- | Maximum number of times a single recursive function may be unrolled

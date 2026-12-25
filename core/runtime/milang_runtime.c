@@ -2880,6 +2880,105 @@ static MiVal mi_builtin_setField(MiVal rec, void *env) {
   e->rec = rec; return mi_native_env_n(mi_builtin_setField2, e, (int)(sizeof(*e) / sizeof(MiVal)));
 }
 
+// ── Builtins called with all their arguments ──
+// The code generator calls these instead of applying the curried builtin
+// one argument at a time (each step allocating the next stage's
+// environment). Arguments are checked in the same order, with the same
+// errors; the last stage's environment is on the stack, its fields roots.
+static MiVal mi_call_slice(MiVal v, MiVal start, MiVal end) {
+  int rc = mi_gc_root_count;
+  struct mi_slice_env2 e; e.val = v; e.start = 0;
+  mi_gc_root_push(&e.val); mi_gc_root_push(&start); mi_gc_root_push(&end);
+  e.val = mi_force(e.val, NULL);
+  if (e.val.type != MI_STRING && !mi_is_tag(e.val, "Nil") && !mi_is_tag(e.val, "Cons"))
+    mi_errorf(NULL, "type error: slice expects a String or List, got %s", mi_type_name(e.val));
+  e.start = mi_expect_index(start, "slice");
+  MiVal r = mi_builtin_slice3(end, &e);
+  mi_gc_root_count = rc; return r;
+}
+static MiVal mi_call_indexOf(MiVal h, MiVal needle) {
+  int rc = mi_gc_root_count;
+  struct mi_indexOf_env e; e.haystack = h;
+  mi_gc_root_push(&e.haystack); mi_gc_root_push(&needle);
+  e.haystack = mi_expect_string(e.haystack, "indexOf");
+  MiVal r = mi_builtin_indexOf2(needle, &e);
+  mi_gc_root_count = rc; return r;
+}
+static MiVal mi_call_split(MiVal str, MiVal delim) {
+  int rc = mi_gc_root_count;
+  struct mi_split_env e; e.str = str;
+  mi_gc_root_push(&e.str); mi_gc_root_push(&delim);
+  e.str = mi_expect_string(e.str, "split");
+  MiVal r = mi_builtin_split2(delim, &e);
+  mi_gc_root_count = rc; return r;
+}
+static MiVal mi_call_joinStr(MiVal sep, MiVal lst) {
+  int rc = mi_gc_root_count;
+  struct mi_joinStr_env e; e.sep = sep;
+  mi_gc_root_push(&e.sep); mi_gc_root_push(&lst);
+  e.sep = mi_expect_string(e.sep, "join");
+  MiVal r = mi_builtin_joinStr2(lst, &e);
+  mi_gc_root_count = rc; return r;
+}
+static MiVal mi_call_replace(MiVal str, MiVal old, MiVal new_str) {
+  int rc = mi_gc_root_count;
+  struct mi_replace_env2 e; e.str = str; e.old = old;
+  mi_gc_root_push(&e.str); mi_gc_root_push(&e.old); mi_gc_root_push(&new_str);
+  e.str = mi_expect_string(e.str, "replace");
+  e.old = mi_expect_string(e.old, "replace");
+  MiVal r = mi_builtin_replace3(new_str, &e);
+  mi_gc_root_count = rc; return r;
+}
+static MiVal mi_call_byteAt(MiVal str, MiVal idx) {
+  int rc = mi_gc_root_count;
+  struct mi_byteAt_env e; e.str = str;
+  mi_gc_root_push(&e.str); mi_gc_root_push(&idx);
+  e.str = mi_expect_string(e.str, "byteAt");
+  MiVal r = mi_builtin_byteAt2(idx, &e);
+  mi_gc_root_count = rc; return r;
+}
+static MiVal mi_call_getField(MiVal rec, MiVal name) {
+  int rc = mi_gc_root_count;
+  struct mi_getField_env e; e.rec = rec;
+  mi_gc_root_push(&e.rec); mi_gc_root_push(&name);
+  e.rec = mi_force(e.rec, NULL);
+  MiVal r = e.rec.type != MI_RECORD ? mi_nothing() : mi_builtin_getField2(name, &e);
+  mi_gc_root_count = rc; return r;
+}
+static MiVal mi_call_setField(MiVal rec, MiVal name, MiVal val) {
+  int rc = mi_gc_root_count;
+  struct mi_setField_env2 e; e.rec = rec; e.name = name;
+  mi_gc_root_push(&e.rec); mi_gc_root_push(&e.name); mi_gc_root_push(&val);
+  MiVal r;
+  e.rec = mi_force(e.rec, NULL);
+  if (e.rec.type != MI_RECORD) r = e.rec;
+  else {
+    e.name = mi_force(e.name, NULL);
+    r = e.name.type != MI_STRING ? e.rec : mi_builtin_setField3(val, &e);
+  }
+  mi_gc_root_count = rc; return r;
+}
+static MiVal mi_call_bitop(char op, const char *fn, MiVal a, MiVal b) {
+  int rc = mi_gc_root_count; mi_gc_root_push(&a); mi_gc_root_push(&b);
+  a = mi_force(a, NULL); b = mi_force(b, NULL);
+  MiVal r = mi_bitop(op, fn, a, b);
+  mi_gc_root_count = rc; return r;
+}
+static MiVal mi_call_bitAnd(MiVal a, MiVal b) { return mi_call_bitop('&', "bitAnd", a, b); }
+static MiVal mi_call_bitOr(MiVal a, MiVal b) { return mi_call_bitop('|', "bitOr", a, b); }
+static MiVal mi_call_bitXor(MiVal a, MiVal b) { return mi_call_bitop('^', "bitXor", a, b); }
+static MiVal mi_call_fmath1(MiVal op, MiVal x) {
+  struct mi_fmath_env e; e.op = mi_int(mi_expect_index(op, "_fmath1")); e.x = mi_int(0);
+  return mi_builtin_fmath1b(x, &e);
+}
+static MiVal mi_call_fmath2(MiVal op, MiVal x, MiVal y) {
+  int rc = mi_gc_root_count; mi_gc_root_push(&x); mi_gc_root_push(&y);
+  struct mi_fmath_env e; e.op = mi_int(mi_expect_index(op, "_fmath2"));
+  e.x = mi_float(mi_expect_double(x, "std/math"));
+  MiVal r = mi_builtin_fmath2c(y, &e);
+  mi_gc_root_count = rc; return r;
+}
+
 // ── gc_manage builtin: wraps pointer + native free → MI_MANAGED ──
 static MiVal mi_builtin_gc_manage2(MiVal free_fn, void *env) {
   MiVal ptr_val = *(MiVal*)env;
