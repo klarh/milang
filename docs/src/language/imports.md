@@ -115,6 +115,21 @@ deps = import "deps.mi"
 main world = world.io.println (deps.md.toHtml "# Hello")
 ```
 
+Two commands keep that file:
+
+```bash
+$ milang add github:owner/bits/json          # newest release, pinned
+Added json = github:owner/bits/json@json-1.3
+$ milang add github:owner/bits/markdown@v1.2 --as md
+$ milang update --dry-run                    # what would change
+json: up to date (json-1.3)
+md: v1.2 -> v1.10
+$ milang update                              # or: milang update md
+```
+
+- **`milang add PACKAGE`** fetches the package, checks it has a module, and appends a pinned import to `deps.mi` (created if needed; `--file` names another). The name is the package's own (`--as` chooses another). Without a tag, it takes the newest release: tags that are a version, after the package's name and `-` (`json-1.3`) or, if the repository has none of those, after nothing or `v` (`v1.3`). With no release tags at all, it uses the default branch.
+- **`milang update [NAME...]`** moves each import (or the ones named) to the newest tag of its series: the tags with the same text before the version (`v1.2` → `v1.10`, `json-1.2` → `json-1.3`; versions compare by number, and `v1.3-rc1` is not newer than `v1.2`). It writes the new tag the way the old one was written (`@1.2` → `@1.10`) and the new pin. An import of a default branch is pinned to that branch's newest commit. `--dry-run` only shows what would change.
+
 ## C Header Imports
 
 When the path ends in `.h`, the compiler parses the C header and exposes its functions as milang bindings. See the [C FFI](./ffi.md) chapter for details.

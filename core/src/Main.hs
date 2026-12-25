@@ -46,6 +46,7 @@ import Core.Prelude (preludeBindings, preludeSrc)
 import Core.CHeader (parseCHeader, parseCHeaderInclude, CFunSig(..), CEnumConst(..))
 import Core.Remote (fetchRemote, hashFile, hashBytes, isURL, urlDirName, resolveURL)
 import Core.Package (isGitSpec, parseGitSpec, fetchPackage, packageEntry, packageRootOf)
+import Core.Deps (AddOpts(..), UpdateOpts(..), cmdAdd, cmdUpdate, pinImport)
 import Core.Version (version)
 import Core.IR (exprToJSON)
 import Core.Doc (renderDoc)
@@ -94,6 +95,8 @@ data Command
   | CmdCompile CompileOpts
   | CmdReduce ReduceOpts
   | CmdPin PinOpts
+  | CmdAdd AddOpts
+  | CmdUpdate UpdateOpts
   | CmdDoc DocOpts
   | CmdFmt FmtOpts
   | CmdLsp
@@ -182,7 +185,11 @@ commandParser = hsubparser
   <> command "raw-reduce" (info rawReduceParser
        (progDesc "Reduce without prelude (alias for reduce --no-prelude)"))
   <> command "pin" (info pinParser
-       (progDesc "Add sha256 hashes to URL imports"))
+       (progDesc "Add sha256 hashes to URL and package imports"))
+  <> command "add" (info addParser
+       (progDesc "Add a package import (git+URL//path@tag or github:owner/repo/path@tag) to deps.mi, pinned"))
+  <> command "update" (info updateParser
+       (progDesc "Move deps.mi's package imports to their newest tags, with new pins"))
   <> command "doc" (info docParser
        (progDesc "Write Markdown reference docs for a module (:? docs, or the -- comments above each binding)"))
   <> command "fmt" (info fmtParser
@@ -265,6 +272,18 @@ pinParser :: Parser Command
 pinParser = fmap CmdPin $ PinOpts
   <$> argument str (metavar "FILE" <> help "Milang source file")
 
+addParser :: Parser Command
+addParser = fmap CmdAdd $ AddOpts
+  <$> argument str (metavar "PACKAGE" <> help "git+URL//path[@tag] or github:owner/repo/path[@tag] (no tag: the newest release)")
+  <*> optional (strOption (long "as" <> metavar "NAME" <> help "Name to bind it to (default: the package's)"))
+  <*> strOption (long "file" <> metavar "FILE" <> value "deps.mi" <> showDefault <> help "Dependency file")
+
+updateParser :: Parser Command
+updateParser = fmap CmdUpdate $ UpdateOpts
+  <$> many (argument str (metavar "NAME..." <> help "Imports to update (default: all)"))
+  <*> strOption (long "file" <> metavar "FILE" <> value "deps.mi" <> showDefault <> help "Dependency file")
+  <*> switch (long "dry-run" <> help "Show what would change, changing nothing")
+
 -- | Resolve the C compiler. If explicitly specified via --cc, error if not
 -- found. Otherwise auto-detect from a prioritized list.
 resolveCC :: Maybe String -> IO String
@@ -302,6 +321,8 @@ main = do
     CmdCompile opts -> cmdCompileNative cc nc opts
     CmdReduce opts  -> cmdReduce cc nc opts
     CmdPin opts     -> cmdPin cc nc opts
+    CmdAdd opts     -> cmdAdd nc opts
+    CmdUpdate opts  -> cmdUpdate nc opts
     CmdDoc opts     -> cmdDoc opts
     CmdFmt opts     -> cmdFmt opts
     CmdLsp          -> runLsp Checker
@@ -1536,41 +1557,6 @@ cmdPin cc noCache opts = do
                     ++ "; add sha256 to its options by hand") (reverse stuck)
           when (null unpinned) $ putStrLn "All URL imports are already pinned."
           unless (null failed && null stuck) exitFailure
-
--- | Rewrite a source text to add sha256 to an import:
---   import "url"            → import' "url" (sha256 = "hash")
---   import' "url" (opts)    → import' "url" (sha256 = "hash"; opts)
--- An import' whose record already has a sha256 is left alone.
-pinImport :: T.Text -> String -> String -> T.Text
-pinImport src url hash = addToRecords (T.replace importPat replacement src)
-  where
-    urlT = T.pack url
-    shaField = "sha256 = \"" <> T.pack hash <> "\""
-    importPat = "import \"" <> urlT <> "\""
-    primePat = "import' \"" <> urlT <> "\""
-    replacement = primePat <> " (" <> shaField <> ")"
-    addToRecords t = case T.breakOn primePat t of
-      (before, rest)
-        | T.null rest -> t
-        | otherwise ->
-            let afterPat = T.drop (T.length primePat) rest
-            in before <> primePat <> case openRecord afterPat of
-                 Just (opening, body)
-                   | not ("sha256" `T.isInfixOf` T.takeWhile (/= ')') body) ->
-                       opening <> fieldFor body <> addToRecords body
-                 _ -> addToRecords afterPat
-    -- whitespace and "(": returns that text and what follows
-    openRecord s = do
-      let (ws1, r1) = T.span isSpace s
-      r2 <- T.stripPrefix "(" r1
-      pure (ws1 <> "(", r2)
-    fieldFor body
-      | ")" `T.isPrefixOf` T.stripStart body = shaField
-      | "\n" `T.isPrefixOf` T.dropWhile (== ' ') body =
-          -- multi-line record: a new first line, indented like the next one
-          let nextLine = T.takeWhile (/= '\n') (T.drop 1 (T.dropWhile (/= '\n') body))
-          in "\n" <> T.takeWhile (== ' ') nextLine <> shaField
-      | otherwise = shaField <> "; "
 
 -- | Find URL imports in a parsed AST, returning (url, Maybe existing_hash)
 findURLImports :: Expr -> [(String, Maybe String)]

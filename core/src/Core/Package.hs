@@ -14,6 +14,10 @@ module Core.Package
   , isGitSpec
   , parseGitSpec
   , matchTag
+  , listTags
+  , newestTag
+  , releaseTags
+  , versionKey
   , fetchPackage
   , packageEntry
   , packageCacheDir
@@ -104,6 +108,60 @@ matchTag want tags
       | otherwise = " (tags: " ++ intercalate ", " (take 20 (sort tags))
                     ++ (if length tags > 20 then ", ..." else "") ++ ")"
 
+-- | A repository's tags.
+listTags :: String -> IO (Either String [String])
+listTags repo = do
+  r <- git ["ls-remote", "--tags", "--refs", "--", repo]
+  pure $ fmap (\out -> [ t | l <- lines out, (_ : ref : _) <- [words l]
+                           , Just t <- [stripPrefix "refs/tags/" ref] ]) r
+
+-- | A tag's parts, for ordering versions: runs of digits compare as
+-- numbers, so v1.10 comes after v1.9.
+versionKey :: String -> [Either Integer String]
+versionKey [] = []
+versionKey s@(c : _)
+  | isDigit c = let (d, rest) = span isDigit s in Left (read d) : versionKey rest
+  | otherwise = let (o, rest) = break isDigit s in Right o : versionKey rest
+
+-- | The newest tag of the same series as a tag, if newer than it: the
+-- series is the tags with the same text before the first digit (v, json-,
+-- release-, ...); when the tag is only digits and dots after that, so must
+-- the others be (v1.3, not v1.3-rc1).
+newestTag :: String -> [String] -> Maybe String
+newestTag cur tags = case filter sameSeries tags of
+  [] -> Nothing
+  ts -> let best = maximumOn versionKey ts
+        in if versionKey best > versionKey cur then Just best else Nothing
+  where
+    (prefix, rest) = break isDigit cur
+    plain = all (\c -> isDigit c || c == '.') rest
+    sameSeries t = case stripPrefix prefix t of
+      Just r@(d : _) | isDigit d -> not plain || all (\c -> isDigit c || c == '.') r
+      _ -> False
+
+-- | The tags that look like releases of a package named n, newest first:
+-- a version (digits and dots) after n with -, / or _ (and v), or, when the
+-- repository has no tags of n's own, after nothing or v. They are ordered by
+-- the version alone.
+releaseTags :: String -> [String] -> [String]
+releaseTags n tags = case versions own of
+    [] -> versions generic
+    vs -> vs
+  where
+    own = [ n ++ sep ++ v | sep <- ["-", "/", "_"], v <- ["", "v"] ]
+    generic = ["", "v", "V"]
+    versions prefixes = map snd (reverse (sort
+      [ (versionKey r, t) | t <- tags, Just r <- [firstJust [ release t p | p <- prefixes ]] ]))
+    release t p = case stripPrefix p t of
+      Just r@(d : _) | isDigit d, all (\c -> isDigit c || c == '.') r -> Just r
+      _ -> Nothing
+    firstJust xs = case [ x | Just x <- xs ] of
+      (x : _) -> Just x
+      [] -> Nothing
+
+maximumOn :: Ord b => (a -> b) -> [a] -> a
+maximumOn f = foldr1 (\a b -> if f a >= f b then a else b)
+
 -- | Where fetched repositories are kept, each under its hash.
 packageCacheDir :: IO FilePath
 packageCacheDir = (</> "pkg") <$> getXdgDirectory XdgCache "milang"
@@ -140,12 +198,7 @@ fetchPackage noCache pin gs = do
     Nothing -> do
       tagE <- case gsTag gs of
         Nothing -> pure (Right Nothing)
-        Just want -> do
-          r <- git ["ls-remote", "--tags", "--refs", "--", gsRepo gs]
-          pure $ case r of
-            Left err -> Left err
-            Right out -> Just <$> matchTag want
-              [ t | l <- lines out, (_ : ref : _) <- [words l], Just t <- [stripPrefix "refs/tags/" ref] ]
+        Just want -> fmap Just . (>>= matchTag want) <$> listTags (gsRepo gs)
       case tagE of
         Left err -> pure (Left (gsRepo gs ++ ": " ++ err))
         Right tag -> do

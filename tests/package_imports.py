@@ -10,7 +10,10 @@ Builds a small git repository with tags and checks that
   * a pin is checked, and changing an import's tag without its pin fails;
   * a pinned package runs from the cache with its repository gone;
   * an import leaving the package's repository is refused;
-  * a package may compile its own C sources, and --no-remote-ffi refuses them.
+  * a package may compile its own C sources, and --no-remote-ffi refuses them;
+  * milang add picks a package's newest release (its own tags first) and
+    pins it; milang update moves imports to the newest tag of their series,
+    keeping how the tag was written, and --dry-run changes nothing.
 
 Usage: python tests/package_imports.py -m path/to/milang [--cc gcc]
 Needs git on PATH.
@@ -91,7 +94,9 @@ def setup_repo(e):
         git(r, "tag", t)
     write(os.path.join(r, "util", "src", "util.mi"), 'shout s = s + "!!"\n')
     write(os.path.join(r, "main.mi"), "version = 2\n")
-    git(r, "commit", "-qam", "two")
+    write(os.path.join(r, "json", "json.mi"), "v = 2\n")
+    git(r, "add", "-A")
+    git(r, "commit", "-qm", "two")
     for t in ("v2.0", "json-2.0"):
         git(r, "tag", t)
 
@@ -168,6 +173,44 @@ def test_ffi(e):
     assert rc != 0 and "--no-remote-ffi" in err, out + err
 
 
+def test_add_update(e):
+    proj = os.path.join(e.root, "proj")
+    os.makedirs(proj)
+    deps = os.path.join(proj, "deps.mi")
+
+    def run(*args):
+        rc, out, err = e.run(*args, "--file", deps)
+        assert rc == 0, " ".join(args) + ":\n" + out + err
+        return out
+
+    run("add", e.url + "//json")             # its own tags: json-2.0
+    run("add", e.url + "//greet@v2.0")
+    run("add", e.url + "//util@1.0", "--as", "oldutil")
+    rc, out, err = e.run("add", e.url + "//greet", "--file", deps)
+    assert rc != 0 and "already has greet" in err, out + err
+    text = open(deps).read()
+    assert "//json@json-2.0\"" in text and "//greet@v2.0\"" in text and "//util@1.0\"" in text, text
+    assert text.count("sha256") == 3, text
+
+    # a newer release of each series
+    write(os.path.join(e.repo, "json", "json.mi"), "v = 3\n")
+    git(e.repo, "commit", "-qam", "three")
+    git(e.repo, "tag", "json-2.10")
+    git(e.repo, "tag", "v2.1")
+    out = run("update", "--dry-run")
+    assert "json-2.0 -> json-2.10" in out, out
+    assert open(deps).read() == text, "--dry-run changed the file"
+    out = run("update", "json", "oldutil")
+    assert "json-2.0 -> json-2.10" in out and "v1.0 -> v11.0" in out, out
+    text2 = open(deps).read()
+    assert "//json@json-2.10\"" in text2 and "//util@11.0\"" in text2, text2
+    assert "//greet@v2.0\"" in text2, "update of named imports changed another:\n" + text2
+    write(os.path.join(proj, "main.mi"),
+          'deps = import "deps.mi"\nmain world = world.io.println (toString deps.json.v)\n')
+    rc, out, err = e.run("run", os.path.join(proj, "main.mi"))
+    assert rc == 0 and out.strip() == "3", out + err
+
+
 def main():
     args = parser.parse_args()
     milang = os.path.abspath(args.milang) if os.path.sep in args.milang else args.milang
@@ -186,6 +229,7 @@ def main():
         ("offline from the cache", test_offline_from_cache),
         ("import leaving the repository", test_escape_refused),
         ("package C sources and --no-remote-ffi", test_ffi),
+        ("milang add and milang update", test_add_update),
     ]
     failed = 0
     try:
