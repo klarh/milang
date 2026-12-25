@@ -37,6 +37,7 @@ import Core.FFIBridge (ffiHooks)
 import Core.Optimize (optimize)
 import Core.NativeCodegen (nativeCodegen)
 import Core.Builtins (runtimeBuiltinNames)
+import Core.Prim (binopNames)
 import Core.Prelude (preludeBindings, preludeSrc)
 import Core.CHeader (parseCHeader, parseCHeaderInclude, CFunSig(..), CEnumConst(..))
 import Core.Remote (fetchRemote, hashFile, hashBytes, isURL, urlDirName, resolveURL)
@@ -475,14 +476,14 @@ checkResolved file resolved =
       -- show up again in the code using it)
       modErrs = moduleUnboundErrors file resolved
       msgs = dedupByLine (map fmtWarn userWarns ++ privateAccessErrors resolved
-                          ++ (if null modErrs then unboundNameErrors reduced else modErrs))
+                          ++ (if null modErrs then unboundNameErrors resolved reduced else modErrs))
   in (msgs, dedupByLine (preludeShadowWarnings resolved), reduced)
 
 -- | Names a user binding refers to that are bound nowhere (not a local, a
 -- top-level binding, or a builtin).  Without this check they only surface
 -- at runtime -- and only if the code path executes.
-unboundNameErrors :: Expr -> [(Maybe SrcPos, String)]
-unboundNameErrors (Namespace bs) = go Set.empty perBinding
+unboundNameErrors :: Expr -> Expr -> [(Maybe SrcPos, String)]
+unboundNameErrors written (Namespace bs) = go Set.empty perBinding
   where
     perBinding =
       [ (b, names)
@@ -500,8 +501,32 @@ unboundNameErrors (Namespace bs) = go Set.empty perBinding
       let new = filter (`Set.notMember` seen) names
           seen' = Set.union seen (Set.fromList names)
       in [ (bindPos b, T.unpack (bindName b) ++ ": undefined name" ++ plural new ++ ": " ++
-                       T.unpack (T.intercalate ", " new))
+                       T.unpack (T.intercalate ", " new) ++ hint b new)
          | not (null new) ] ++ go seen' rest
+    hint b new
+      | "!=" `elem` new = " (milang writes \"not equal\" as /=)"
+      | (n : _) <- [n | n <- new, n `Set.member` localNames (asWritten b)] =
+          " (" ++ T.unpack n ++ " is defined in terms of itself: on the right of its =, " ++
+          T.unpack n ++ " means one from outside, and there is none)"
+      | otherwise = ""
+    -- (the binding before reduction, which may have removed its blocks)
+    asWritten b = case written of
+      Namespace ws | (w : _) <- [w | w <- ws, bindName w == bindName b] -> bindBody w
+      _ -> bindBody b
+    -- (the parser renames x = ... x ... to __outerN_x)
+    unOuter n = case T.stripPrefix "__outer" n of
+      Just rest | (ds, r) <- T.span (`elem` ['0' .. '9']) rest, not (T.null ds)
+                , Just x <- T.stripPrefix "_" r -> x
+      _ -> n
+    -- names of the value bindings in blocks inside an expression
+    localNames e = Set.unions $
+      [ Set.fromList [unOuter (bindName x) | x <- xs, bindDomain x `elem` [Value, Lazy], null (bindParams x)]
+      | xs <- case e of
+          With _ xs -> [xs]
+          Record _ xs -> [xs]
+          Namespace xs -> [xs]
+          _ -> [] ]
+      ++ map localNames (exprChildren e)
     topNames = Set.fromList (map bindName bs)
     knownNames = Set.unions [ Map.keysSet (envMap builtinEnv), builtinNames, nativeBuiltinNames
                             , runtimeBuiltinNames, Set.fromList ["world"] ]
@@ -517,7 +542,7 @@ unboundNameErrors (Namespace bs) = go Set.empty perBinding
       Quote _ -> True
       Splice _ -> True
       _ -> any hasMeta (exprChildren e)
-unboundNameErrors _ = []
+unboundNameErrors _ _ = []
 
 -- | Reads of an imported module's private (_-prefixed) bindings: m._x, or
 -- {_x} = import "m.mi". Checked before reduction, in the program and in
@@ -667,6 +692,10 @@ unboundIn bound pending expr = case expr of
     | Alt pat g body <- alts, let bound' = Set.union bound (patVars pat) ]
   Quote _ -> Set.empty
   Splice _ -> Set.empty
+  -- (an operator is a name too, unless the runtime implements it)
+  BinOp op l r -> Set.unions
+    [ if op `elem` binopNames || Set.member op bound then Set.empty else Set.singleton op
+    , unboundIn bound pending l, unboundIn bound pending r ]
   _ -> Set.unions (map (unboundIn bound pending) (exprChildren expr))
   where
     runtime bs = [b | b <- bs, bindDomain b `elem` [Value, Lazy]]

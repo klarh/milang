@@ -1,1 +1,1 @@
-h: undefined name: z
+self_reference_unbound.mi:2:1: h: undefined name: z (z is defined in terms of itself: on the right of its =, z means one from outside, and there is none)

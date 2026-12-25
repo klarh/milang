@@ -1,0 +1,11 @@
+-- Float literal patterns match floats; integer ones, integers
+describe x = x ->
+  1.5 = "one and a half"
+  -0.25 = "minus a quarter"
+  2 = "the integer two"
+  2.0 = "the float two"
+  _ = "other"
+main world =
+  k = len world.argv - 1
+  world.io.println (map describe [1.5 + k, k - 0.25, 2 + k, 2.0 + k, 3.0 + k, 1 + k])
+  world.io.println [describe 1.5, describe 2, describe 2.0]

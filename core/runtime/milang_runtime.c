@@ -971,6 +971,23 @@ static void mi_gc_root_push(MiVal *v) {
   }
   mi_gc_roots[mi_gc_root_count++] = v;
 }
+// Long constant lists (the code generator's, for lists of literals)
+static MiVal mi_list_of_ints(const int64_t *xs, int n, MiVal tail, const char *tag, const char **names) {
+  int rc = mi_gc_root_count; mi_gc_root_push(&tail);
+  for (int i = n - 1; i >= 0; i--) tail = mi_make_rec_s(tag, 2, names, (MiVal[]){mi_int(xs[i]), tail});
+  mi_gc_root_count = rc;
+  return tail;
+}
+static MiVal mi_list_of_strs(const char *const *xs, const int *lens, int n, MiVal tail, const char *tag, const char **names) {
+  int rc = mi_gc_root_count; mi_gc_root_push(&tail);
+  MiVal s = mi_int(0); mi_gc_root_push(&s);
+  for (int i = n - 1; i >= 0; i--) {
+    s = mi_stringn(xs[i], lens[i]);
+    tail = mi_make_rec_s(tag, 2, names, (MiVal[]){s, tail});
+  }
+  mi_gc_root_count = rc;
+  return tail;
+}
 
 // Pin list: closures pinned for async callbacks
 static MiVal **mi_gc_pinned = NULL;

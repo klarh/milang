@@ -548,6 +548,15 @@ nExprToC0 st (Lam param body) = do
           modifyIORef (ncgEnvPatches st) (patches ++)
           pure envAlloc
 
+-- A long list (often one the compiler built, such as a table folded at
+-- compile time) is built by a loop over static data, or one statement per
+-- element: as nested expressions, each element one level deeper, the C
+-- compiler takes seconds over a few thousand of them.
+nExprToC0 st e@(Record "Cons" _)
+  | Just (elems, end) <- consChain e, length elems >= longListMin = longListToC st elems end
+nExprToC0 st (ListLit es)
+  | length es >= longListMin = longListToC st es (Record "Nil" [])
+
 nExprToC0 st (Record tag bindings) = do
   let runtimeBs = filter (not . skipBinding) bindings
   tagVar <- internTag st (T.unpack tag)
@@ -883,7 +892,10 @@ patternToC _ scrutVar (PLit (StringLit s)) =
   let n = BS.length (TE.encodeUtf8 s)
   in pure ("(" ++ scrutVar ++ ".type == MI_STRING && " ++ scrutVar ++ ".as.str.len == " ++ show n ++
            " && memcmp(" ++ scrutVar ++ ".as.str.data, " ++ cStringLit (T.unpack s) ++ ", " ++ show n ++ ") == 0)", [])
-patternToC _ scrutVar (PLit _) = pure ("0 /* unsupported literal pattern */", [])
+patternToC _ scrutVar (PLit (FloatLit d)) =
+  pure ("((" ++ scrutVar ++ ".type == MI_FLOAT && " ++ scrutVar ++ ".as.f == " ++ cDoubleLit d ++ ") || (" ++
+        scrutVar ++ ".type == MI_FLOAT32 && (double)" ++ scrutVar ++ ".as.f32 == " ++ cDoubleLit d ++ "))", [])
+patternToC _ _ (PLit _) = pure ("0 /* unsupported literal pattern */", [])
 patternToC st scrutVar (PRec tag fieldPats) = do
   tagVar <- internTag st (T.unpack tag)
   let tagCond = tagMatchCond scrutVar tagVar
@@ -2434,4 +2446,46 @@ nativeNamespaceToC st hidden allBindings = do
 
   readIORef ref
 
+longListMin :: Int
+longListMin = 16
 
+-- | The elements of a run of Cons records (and list literals), and what
+-- ends it.
+consChain :: Expr -> Maybe ([Expr], Expr)
+consChain = go []
+  where
+    go acc (Record "Cons" bs)
+      | [h, t] <- [b | b <- bs, not (skipBinding b)]
+      , bindName h == "head", bindName t == "tail", null (bindParams h), null (bindParams t)
+      = go (bindBody h : acc) (bindBody t)
+    go acc (ListLit es) = Just (reverse acc ++ es, Record "Nil" [])
+    go acc end | null acc = Nothing
+               | otherwise = Just (reverse acc, end)
+
+longListToC :: NCGState -> [Expr] -> Expr -> IO String
+longListToC st elems end = do
+  tagVar <- internTag st "Cons"
+  namesArr <- internShape st ["head", "tail"]
+  endC <- nExprToC st end
+  let n = length elems
+      ints = [i | IntLit i <- elems, i <= 9223372036854775807, i >= (-9223372036854775808)]
+      strs = [t | StringLit t <- elems]
+  if length ints == n then
+    pure $ "({ static const int64_t _li[] = {" ++ intercalate ", " (map cIntLit ints) ++ "}; " ++
+           "mi_list_of_ints(_li, " ++ show n ++ ", " ++ endC ++ ", " ++ tagVar ++ ", " ++ namesArr ++ "); })"
+  else if length strs == n then
+    pure $ "({ static const char *const _ls[] = {" ++ intercalate ", " (map (cStringLit . T.unpack) strs) ++ "}; " ++
+           "static const int _ll[] = {" ++ intercalate ", " (map (show . BS.length . TE.encodeUtf8) strs) ++ "}; " ++
+           "mi_list_of_strs(_ls, _ll, " ++ show n ++ ", " ++ endC ++ ", " ++ tagVar ++ ", " ++ namesArr ++ "); })"
+  else do
+    elemCs <- mapM (nExprToC st) (reverse elems)
+    k <- freshId st
+    let lt = "_lt_" ++ show k
+        le = "_le_" ++ show k
+        lr = "_lr_" ++ show k
+    pure $ "({ int " ++ lr ++ " = mi_gc_root_count; MiVal " ++ lt ++ " = " ++ endC ++ "; mi_gc_root_push(&" ++ lt ++ "); " ++
+           "MiVal " ++ le ++ " = mi_int(0); mi_gc_root_push(&" ++ le ++ "); " ++
+           concat [ le ++ " = " ++ c ++ "; " ++ lt ++ " = mi_make_rec_s(" ++ tagVar ++ ", 2, " ++ namesArr ++
+                    ", (MiVal[]){" ++ le ++ ", " ++ lt ++ "}); "
+                  | c <- elemCs ] ++
+           "mi_gc_root_count = " ++ lr ++ "; " ++ lt ++ "; })"

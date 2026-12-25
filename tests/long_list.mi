@@ -1,0 +1,23 @@
+-- Long lists (here built at compile time) compile to a loop or one statement
+-- per element, not one nesting level per element
+{take} = import "std/list"
+mk n acc = if (n == 0) acc (mk (n - 1) (concat [n] acc))
+words n acc = if (n == 0) acc (words (n - 1) (concat ["w" + toString n] acc))
+recs n acc = if (n == 0) acc (recs (n - 1) (concat [(k = n; v = toString (n * 2))] acc))
+mixed n acc = if (n == 0) acc (mixed (n - 1) (concat [n * 1.5] acc))
+nested n acc = if (n == 0) acc (nested (n - 1) (concat [[n, n + 1]] acc))
+main world =
+  k = len world.argv
+  ints = mk 3000 []
+  ws = words 2000 []
+  rs = recs 1500 []
+  ms = mixed 40 []
+  ns = nested 100 []
+  dyn = concat (mk 20 []) (range 0 (k + 3))
+  world.io.println [len ints, sum ints, len ws, len (join "" ws), len rs, sum (map (\r -> r.k) rs), len (join "" (map (\r -> r.v) rs))]
+  world.io.println (take 7 ms)
+  world.io.println (take 3 ns)
+  world.io.println (take 5 (reverse dyn))
+  world.io.println [mk 17 [], mk 15 []]
+  xs = [(a = k + 0; b = toString (k * 0)), (a = k + 1; b = toString (k * 1)), (a = k + 2; b = toString (k * 2)), (a = k + 3; b = toString (k * 3)), (a = k + 4; b = toString (k * 4)), (a = k + 5; b = toString (k * 5)), (a = k + 6; b = toString (k * 6)), (a = k + 7; b = toString (k * 7)), (a = k + 8; b = toString (k * 8)), (a = k + 9; b = toString (k * 9)), (a = k + 10; b = toString (k * 10)), (a = k + 11; b = toString (k * 11)), (a = k + 12; b = toString (k * 12)), (a = k + 13; b = toString (k * 13)), (a = k + 14; b = toString (k * 14)), (a = k + 15; b = toString (k * 15)), (a = k + 16; b = toString (k * 16)), (a = k + 17; b = toString (k * 17)), (a = k + 18; b = toString (k * 18)), (a = k + 19; b = toString (k * 19))]
+  world.io.println (map (\r -> r.a + len r.b) xs)

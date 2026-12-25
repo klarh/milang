@@ -45,7 +45,7 @@ b = area (Ok 5)
 
 ## Literal Patterns
 
-Integers and strings match by exact value:
+Integers, floats and strings match by exact value:
 
 ```milang,run
 describe n = n ->
@@ -56,6 +56,10 @@ a = describe 0
 b = describe 1
 c = describe 99
 ```
+
+Floats match the same way (`0.5 = ...`). A float pattern matches only
+floats and an integer pattern only integers, so `2` does not match `2.0`;
+compare with `==` in a guard to match either.
 
 ## Variable Patterns
 

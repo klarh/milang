@@ -37,6 +37,7 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import GHC.Float (float2Double)
 import qualified Data.Text.Encoding.Error as TEE
 import GHC.IOArray (IOArray, newIOArray, unsafeReadIOArray, unsafeWriteIOArray)
 import System.Directory (doesPathExist, doesDirectoryExist, removeFile, removeDirectory)
@@ -365,6 +366,12 @@ compilePat slots pat = case pat of
     pure $ case x' of
       VInt m -> m == n
       VSized _ _ m -> m == n
+      _ -> False
+  PLit (FloatLit d) -> \_ x -> do
+    x' <- forceV x
+    pure $ case x' of
+      VFloat m -> m == d
+      VFloat32 f -> float2Double f == d
       _ -> False
   PLit (StringLit s) -> let b = TE.encodeUtf8 s in \_ x -> do
     x' <- forceV x

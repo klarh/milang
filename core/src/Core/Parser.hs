@@ -946,8 +946,10 @@ pPatField = do
     Just p  -> (name, p)
     Nothing -> (name, PVar name)
 
+-- (an integer or a float: 2 matches integers, 2.0 floats)
 pPatLitInt :: Parser Pat
-pPatLitInt = PLit . IntLit <$> lexeme (L.signed (pure ()) L.decimal)
+pPatLitInt = try (PLit . FloatLit <$> lexeme (L.signed (pure ()) L.float))
+         <|> PLit . IntLit <$> lexeme (L.signed (pure ()) L.decimal)
 
 pPatLitStr :: Parser Pat
 pPatLitStr = PLit <$> pStringLit

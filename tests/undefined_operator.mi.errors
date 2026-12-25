@@ -1,0 +1,2 @@
+undefined_operator.mi:3:1: differ: undefined name: != (milang writes "not equal" as /=)
+undefined_operator.mi:4:1: smash: undefined name: <+>

@@ -1,0 +1,5 @@
+-- An operator nothing defines is an undefined name, like any other
+same a b = a == b
+differ a b = a != b
+smash a b = a <+> b
+main world = world.io.println [same 1 2, differ 1 2, smash 1 2]
