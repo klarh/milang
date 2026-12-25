@@ -1732,6 +1732,7 @@ static MI_TLS MiVal mi_task_world;        // a task's world (main's is a global)
 typedef struct {
   MiVal fn, world, result; MiHeapPkg pkg; MiFrozen *frozen; MiSeg *seg;
   int64_t id, spawner; int done;
+  int orphans;              // it ended with tasks of its own still running
 #if !defined(_WIN32) && !defined(MI_NO_THREADS)
   pthread_mutex_t mu; pthread_cond_t cv;
 #endif
@@ -1811,6 +1812,7 @@ static void mi_task_body(MiTask *t) {
   // task it never awaited may still read: that one and all older ones stay
   // where they are, for good; a collection meeting their data copies it)
   mi_heap_unseal();
+  t->orphans = mi_own_segs != NULL;
   mi_own_segs = NULL;
   mi_gc_root_count = rc;
   mi_own_segs = segs; mi_task_self = self; mi_task_world = oldworld; mi_try_top = oldtry;
@@ -1915,7 +1917,9 @@ static MiVal mi_task_await(MiVal h) {
 #endif
   mi_heap_adopt(&t->pkg);
   MiVal r = t->result;
-  t->seg->live--;
+  // (tasks it left running read what it read, the segment it was spawned
+  // from among it: that stays frozen for good)
+  if (!t->orphans) t->seg->live--;
   free(t);
   int rc = mi_gc_root_count; mi_gc_root_push(&r);
   mi_heap_unseal();
@@ -2150,12 +2154,14 @@ static MiVal mi_ok(MiVal v);
 static MiVal mi_err(const char *msg);
 static MiVal mi_task_try(MiVal f, MiVal world) {
   MI_NO_PAR("task.try");
-  MiFrozen fz = { mi_arena.head, mi_frozen };
+  // (on the heap: tasks f leaves running may go on reading through it)
+  MiFrozen *fz = mi_safe_malloc(sizeof(MiFrozen));
+  fz->blocks = mi_arena.head; fz->up = mi_frozen;
   int depth = mi_par_depth, rc = mi_gc_root_count;
   MiHeapSave sv; mi_heap_enter(&sv);
   mi_par_depth = depth;                   // (effects are allowed)
   mi_arena_gc_next = mi_gc_stress ? mi_gc_stress : MI_ARENA_GC_THRESHOLD;
-  mi_frozen = &fz;
+  mi_frozen = fz;
   MiSeg *segs = mi_own_segs; mi_own_segs = NULL;
   MiTry *t = mi_safe_malloc(sizeof(MiTry));
   t->up = mi_try_top; t->msg[0] = 0; t->res = mi_int(0);
@@ -2175,11 +2181,18 @@ static MiVal mi_task_try(MiVal f, MiVal world) {
   int rc2 = mi_gc_root_count; mi_gc_root_push(&t->res);
   // (segments sealed in it come back, except ones its tasks still read)
   mi_heap_unseal();
+  int orphans = mi_own_segs != NULL;
   mi_gc_root_count = rc2;
   mi_own_segs = segs;
   mi_par_depth = depth + 1;               // (mi_heap_leave takes one off)
   MiHeapPkg pkg; mi_heap_leave(&sv, &pkg);
-  mi_frozen = fz.up;
+  mi_frozen = fz->up;
+  if (orphans) {
+    // (tasks f left running read this heap's memory: it is sealed, for
+    // good, and this heap goes on in a fresh one, as after a spawn; sealed
+    // before adopting, which would link blocks into what they read)
+    mi_heap_seal()->live = 1;
+  } else free(fz);
   mi_heap_adopt(&pkg);
   MiVal r = t->res;
   mi_gc_root_count = rc;

@@ -1,0 +1,24 @@
+-- tasks left running (never awaited) keep reading what they were given,
+-- while the tasks that spawned them finish and the rest of the program
+-- goes on allocating and collecting
+sumList xs = fold (\a x -> a + x) 0 xs
+slow xs ch w =
+  total = sumList (map (\x -> x * 3) xs) + sumList (map (\x -> x + 1) xs)
+  w.task.send ch total
+spawnsAndLeaves xs ch w =
+  orphan = w.task.spawn (slow xs ch)
+  len xs
+churn n acc = if (n == 0) acc (churn (n - 1) (acc + len (map (\x -> [x]) (range 0 50))))
+main world =
+  k = len world.argv
+  xs = range 0 (k + 30000)
+  ch = world.task.channel 0
+  t = world.task.spawn (spawnsAndLeaves xs ch)
+  world.io.println (world.task.await t)
+  world.io.println (churn (k + 3000) 0)
+  r = world.task.try (spawnsAndLeaves xs ch)
+  world.io.println (r -> Ok = r.value; Err = 0)
+  world.io.println (churn (k + 3000) 0)
+  a = world.task.recv ch
+  b = world.task.recv ch
+  world.io.println [a, b]
