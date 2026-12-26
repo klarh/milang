@@ -69,6 +69,8 @@ preludeSrc = T.unlines
   , "bitXor :: Int : Int : Int"
   -- Math type annotations
   , "float :: Int : Float"
+  , "toInt :: a : Maybe"
+  , "toFloat :: a : Maybe"
   , "round :: Float : Int"
   , "floor :: Float : Int"
   , "ceil :: Float : Int"

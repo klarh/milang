@@ -1,0 +1,4 @@
+-- toInt and toFloat give a Maybe; float and round give numbers: the
+-- checker knows what the prelude declares for builtins, also in a module
+step i = 2.0 * toFloat i
+label n = "n" + float n

@@ -25,7 +25,7 @@ import Data.Bits (xor)
 import Core.Syntax
 import Core.Value (Value(..), FoldStop(..), runFold, wrapSized, listToValue)
 import Core.Prim (Prim(..), lookupPrim, prims, binop, binopNames)
-import Core.Prelude (ffiNamespace)
+import Core.Prelude (ffiNamespace, preludeBindings)
 import Core.Eval (evalClosed)
 import Data.IORef (IORef, newIORef, readIORef, atomicModifyIORef')
 import Data.Int (Int64)
@@ -913,7 +913,8 @@ evalSCC d env (AcyclicSCC b) =
       -- Emit warnings for Error nodes in reduced value
       env2 = case val of
         Error msg -> envAddWarning (GeneralWarning (bindPos b) (name <> ": " <> msg)) env1
-        _         -> env1
+        _         -> foldl (\e m -> envAddWarning (GeneralWarning (bindPos b) (name <> ": " <> m)) e)
+                           env1 (nub (missingFieldErrors val))
       -- When a binding is a Name alias pointing to an envRec name,
       -- propagate envRec status so the alias is also treated as recursive.
       -- This prevents the App handler from inlining the recursive body
@@ -1275,6 +1276,27 @@ floatVal _               = Nothing
 
 -- ── Field access ──────────────────────────────────────────────────
 
+missingFieldPrefix :: Text
+missingFieldPrefix = "the module has no "
+
+-- | " (did you mean ...?)" for names that differ only in case, or that the
+-- missing one starts or ends
+similarNames :: Text -> [Text] -> Text
+similarNames field names =
+  case take 3 (nub [ n | n <- names, not (isPrivateName n)
+                   , T.toLower n == T.toLower field
+                     || (T.length field >= 3 && (T.toLower field `T.isPrefixOf` T.toLower n
+                                                  || T.toLower field `T.isSuffixOf` T.toLower n)) ]) of
+    [] -> ""
+    ns -> " (did you mean " <> T.intercalate ", " ns <> "?)"
+
+-- | Errors for missing module names somewhere in a reduced value
+missingFieldErrors :: Expr -> [Text]
+missingFieldErrors e = case e of
+  Error m | missingFieldPrefix `T.isPrefixOf` m -> [m]
+  Quote _ -> []
+  _ -> concatMap missingFieldErrors (exprChildren e)
+
 reduceFieldAccess :: Expr -> Text -> Expr
 reduceFieldAccess (Record _ bs) field =
   case [bindBody b | b <- bs, bindName b == field] of
@@ -1304,6 +1326,10 @@ reduceFieldAccess (Namespace bs) field =
           in if Set.null allDeps
          then v
          else With v depBs
+    -- (a module whose bindings are all known: reading a name it does not
+    -- have can only fail; reported where it is reduced)
+    [] | not (any ((== "...") . bindName) bs), not (null valueBs) ->
+           Error (missingFieldPrefix <> field <> similarNames field (map bindName valueBs))
     []    -> FieldAccess (Namespace bs) field
 -- A field of a record updated at run time (r <- {f = v} becomes
 -- setField r "f" v): f itself is v, another field is read from r. Field
@@ -1661,6 +1687,7 @@ parseCTypeStr "float64" = Just CFloat
 parseCTypeStr "double"  = Just CFloat
 parseCTypeStr "string"  = Just CString
 parseCTypeStr "void"    = Just CVoid
+parseCTypeStr "ptr"     = Just (CPtr "")  -- (an untyped pointer)
 parseCTypeStr s
   | "ptr:" `T.isPrefixOf` s = Just (CPtr (T.drop 4 s))
   | otherwise = Nothing
@@ -2544,6 +2571,9 @@ prettyType :: MiType -> Text
 prettyType TInt     = "Int"
 prettyType TFloat   = "Float"
 prettyType TStr     = "Str"
+prettyType (TSizedInt 64 True)  = "Int"
+prettyType (TSizedInt 64 False) = "UInt"
+prettyType (TSizedFloat 64) = "Float"
 prettyType (TSizedInt w True)  = "Int' " <> T.pack (show w)
 prettyType (TSizedInt w False) = "UInt' " <> T.pack (show w)
 prettyType (TSizedFloat w) = "Float' " <> T.pack (show w)
@@ -2574,8 +2604,23 @@ occursInAny v (TOverload ts)  = any (occursInAny v) ts
 occursInAny _ _               = False
 
 -- | Built-in type environment for native functions
+-- | The prelude's signatures for builtins implemented in C (toInt ::
+-- a : Maybe, float :: Int : Float, ...): their calls stay calls of the
+-- builtin, so these are what the checker knows of their results
+preludeBuiltinTypes :: TypeEnv
+preludeBuiltinTypes = Map.map one (Map.fromListWith (flip (++))
+  [ (bindName b, [exprToType unions (bindBody b)])
+  | b <- preludeBindings, bindDomain b == Type, bindName b `Set.member` builtinNames ])
+  where one [t] = t
+        one ts = TOverload ts
+        unions = Map.fromList [ ("Maybe", TUnion "Maybe" ["Nothing", "Just"])
+                              , ("List", TUnion "List" ["Nil", "Cons"]) ]
+
 builtinTypeEnv :: TypeEnv
-builtinTypeEnv = Map.fromList
+builtinTypeEnv = Map.union builtinTypeEnv0 preludeBuiltinTypes
+
+builtinTypeEnv0 :: TypeEnv
+builtinTypeEnv0 = Map.fromList
   [ ("len",        TFun TAny TInt)
   , ("slice",      TFun TAny (TFun TInt (TFun TInt TAny)))
   , ("fields",     TFun TAny (TUnion "List" ["Nil", "Cons"]))
@@ -2733,6 +2778,8 @@ inferExprE _ (SizedInt _ w s)  = TSizedInt (fromInteger w) s
 inferExprE _ (SizedFloat _ w)  = TSizedFloat (fromInteger w)
 inferExprE _ (StringLit _)     = TStr
 inferExprE tenv (Name n) = Map.findWithDefault TAny n tenv
+-- (a builtin's call kept as a call: what the prelude declares it returns)
+inferExprE _ (Builtin n) = Map.findWithDefault TAny n preludeBuiltinTypes
 inferExprE tenv (BinOp op l r)
   | op `elem` ["-", "*", "/", "^", "%", "**"] =
     case (inferExprE tenv l, inferExprE tenv r) of
@@ -2872,8 +2919,17 @@ inferExprE tenv (Case _ alts) =
       mixedUnions = case tags of
         (_:_:_) -> Set.size (Set.unions (map unionsOf tags)) > 1
         _       -> False
+      -- a branch of unknown type (Just v = v) may give anything: next to
+      -- it, a constructor (Nothing) says little of the result, a number
+      -- or string (default 0 ...) more
+      unknownBranch = length concreteTypes < length altTypes
+      structured t = case t of
+        TRecord _ _ -> True
+        TUnion _ _ -> True
+        _ -> False
   in case concreteTypes of
-       (t:rest) | not mixedUnions, all (sameShape t) rest -> t
+       (t:rest) | not mixedUnions, all (sameShape t) rest
+                , not (unknownBranch && structured t) -> t
        _ -> TAny
   where
     sameShape (TRecord t1 _) (TRecord t2 _) = t1 == t2

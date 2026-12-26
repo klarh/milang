@@ -1,0 +1,6 @@
+-- A name a module does not have is an error where it is read, not when
+-- the program gets there
+m = import "std/list"
+{drop; tkae} = import "std/list"
+main world =
+  world.io.println (toString (m.Take 2 [1, 2, 3]))

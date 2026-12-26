@@ -513,16 +513,30 @@ checkResolved file resolved =
       userWarns = filter (not . isPreludeWarning) ws
       -- Dedup and format errors
       fmtWarn (TypeWarning pos name msg) =
-        (pos, T.unpack name <> ": " <> T.unpack msg)
+        (pos, T.unpack (sourceName name) <> ": " <> T.unpack msg)
       fmtWarn (TraitWarning pos name msg) =
-        (pos, T.unpack name <> ": " <> T.unpack msg)
-      fmtWarn (GeneralWarning pos msg) = (pos, T.unpack msg)
+        (pos, T.unpack (sourceName name) <> ": " <> T.unpack msg)
+      fmtWarn (GeneralWarning pos msg) = (pos, T.unpack (sourceNamePrefix msg))
       -- (a module's undefined names are reported at the module; they would
       -- show up again in the code using it)
       modErrs = moduleUnboundErrors file resolved
       msgs = dedupByLine (map fmtWarn userWarns ++ privateAccessErrors resolved
                           ++ (if null modErrs then unboundNameErrors resolved reduced else modErrs))
   in (msgs, dedupByLine (preludeShadowWarnings resolved), reduced)
+
+-- | A binding's name as written: without the prefix the compiler gives
+-- copies of the prelude's and modules' bindings (_S<n>_, _S<n>_M_)
+sourceName :: T.Text -> T.Text
+sourceName n = case T.stripPrefix "_S" n of
+  Just rest | (ds, r) <- T.span isDigit rest, not (T.null ds), Just r' <- T.stripPrefix "_" r ->
+    sourceName (maybe r' id (T.stripPrefix "M_" r'))
+  _ -> n
+
+-- | A message starting "name: ..." with the name as written
+sourceNamePrefix :: T.Text -> T.Text
+sourceNamePrefix msg = case T.breakOn ": " msg of
+  (n, rest) | not (T.null rest), "_S" `T.isPrefixOf` n -> sourceName n <> rest
+  _ -> msg
 
 -- | Names a user binding refers to that are bound nowhere (not a local, a
 -- top-level binding, or a builtin).  Without this check they only surface
