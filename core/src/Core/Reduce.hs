@@ -20,6 +20,7 @@ import Data.List (isPrefixOf, foldl', nub)
 import Text.Read (readMaybe)
 import Data.Char (isAlpha, isDigit, isUpper, ord)
 import Data.Text.Encoding (encodeUtf8, decodeUtf8')
+import qualified Data.ByteString as BS
 import Data.Bits (xor)
 
 
@@ -30,6 +31,7 @@ import Core.Prelude (ffiNamespace, preludeBindings)
 import Core.Eval (evalClosed)
 import Data.IORef (IORef, newIORef, readIORef, atomicModifyIORef')
 import Data.Int (Int64)
+import Data.Word (Word8)
 import System.IO.Unsafe (unsafePerformIO)
 import System.Environment (lookupEnv)
 import System.IO (hPutStrLn, stderr)
@@ -1252,9 +1254,37 @@ valueToExpr v = case v of
   VSized w s n -> Just (SizedInt n (fromIntegral w) s)
   VFloat d -> Just (FloatLit d)
   VFloat32 f -> Just (SizedFloat (realToFrac f) 32)
-  VStr b -> either (const Nothing) (Just . StringLit) (decodeUtf8' b)
+  -- (bytes that are not UTF-8 stay with the runtime: checked here, as
+  -- decodeUtf8' (and bytestring's isValidUtf8) let a lone continuation
+  -- byte, "\xA9", through into a Text whose bytes are not UTF-8, which the
+  -- C backend then wrote wrongly)
+  VStr b | validUtf8 b -> either (const Nothing) (Just . StringLit) (decodeUtf8' b)
+         | otherwise -> Nothing
   VRec tag fs -> Record tag <$> mapM (\(n, fv) -> mkBind n <$> valueToExpr fv) fs
   _ -> Nothing
+
+-- | Whether bytes are UTF-8: well-formed sequences, no overlong forms, no
+-- surrogates, nothing past U+10FFFF.
+validUtf8 :: BS.ByteString -> Bool
+validUtf8 = go . BS.unpack
+  where
+    go [] = True
+    go (a : r)
+      | a < 0x80 = go r
+      | a >= 0xC2 && a <= 0xDF = cont 1 r
+      | a == 0xE0 = lead 0xA0 0xBF 1 r
+      | a == 0xED = lead 0x80 0x9F 1 r
+      | a >= 0xE1 && a <= 0xEF = cont 2 r
+      | a == 0xF0 = lead 0x90 0xBF 2 r
+      | a >= 0xF1 && a <= 0xF3 = cont 3 r
+      | a == 0xF4 = lead 0x80 0x8F 2 r
+      | otherwise = False
+    lead lo hi n (c : r) | c >= lo && c <= hi = cont n r
+    lead _ _ _ _ = False
+    cont :: Int -> [Word8] -> Bool
+    cont 0 r = go r
+    cont n (c : r) | c >= 0x80 && c <= 0xBF = cont (n - 1) r
+    cont _ _ = False
 
 -- | A sized integer literal, wrapped exactly as the runtime wraps it.
 sizedLit :: Integer -> Bool -> Integer -> Expr
