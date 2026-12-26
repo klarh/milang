@@ -1,0 +1,8 @@
+# The static build's context is the whole repository (core/Makefile.static)
+.git
+dist-newstyle
+core/dist-newstyle
+bin
+out
+milang
+milang-base.tar

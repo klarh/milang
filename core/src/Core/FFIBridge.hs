@@ -181,24 +181,35 @@ loadBridge dl = do
 ffiHooks :: String -> [String] -> Expr -> IO FFIHooks
 ffiHooks cc args prog = case Map.toList (Map.fromList [(key e, e) | e <- cfunctions prog]) of
   [] -> pure noFFI
-  entries -> do
-    let cfs = map snd entries
-    src <- ffiLibrarySource bridgeSource cfs
+  entries0 -> do
     cwd <- getCurrentDirectory
     tmp <- getTemporaryDirectory
     dir <- createTempDirectory tmp "milang-ffi"
     let cFile = dir </> "ffi.c"
         lib = dir </> ("libmilangffi." ++ libExtension)
-    BS.writeFile cFile (TE.encodeUtf8 (T.pack src))
-    (ec, _, err) <- readProcessWithExitCode cc
-      (["-shared", "-fPIC", "-O1", "-w", "-o", lib, cFile, "-I" ++ cwd] ++ args) ""
-    case ec of
-      ExitSuccess -> pure ()
-      ExitFailure n -> do
-        hPutStrLn stderr ("error: C compilation failed (" ++ cc ++ " exit " ++ show n ++ ")")
-        hPutStrLn stderr err
-        removeDirectoryRecursive dir
-        exitFailure
+        -- Every function of an imported header is compiled in, and a header
+        -- can declare a function no library defines (MinGW's stdlib.h
+        -- declares ultoa): the linker names those, and the library is
+        -- compiled again without them.
+        build :: Int -> [(Text, Expr)] -> IO [(Text, Expr)]
+        build tries entries = do
+          src <- ffiLibrarySource bridgeSource (map snd entries)
+          BS.writeFile cFile (TE.encodeUtf8 (T.pack src))
+          (ec, _, err) <- readProcessWithExitCode cc
+            (["-shared", "-fPIC", "-O1", "-w", "-o", lib, cFile, "-I" ++ cwd] ++ args) ""
+          let missing = undefinedRefs err
+              kept = filter (\(_, e) -> cfunName e `notElem` missing) entries
+          case ec of
+            ExitSuccess -> pure entries
+            ExitFailure n
+              | tries > 0 && length kept < length entries -> build (tries - 1) kept
+              | otherwise -> do
+                  hPutStrLn stderr ("error: C compilation failed (" ++ cc ++ " exit " ++ show n ++ ")")
+                  hPutStrLn stderr err
+                  removeDirectoryRecursive dir
+                  exitFailure
+    entries <- build (3 :: Int) entries0
+    let cfs = map snd entries
     dl <- loadLib dir lib
     b <- loadBridge dl
     callbacks <- newIORef (0, IntMap.empty)
@@ -219,6 +230,16 @@ ffiHooks cc args prog = case Map.toList (Map.fromList [(key e, e) | e <- cfuncti
       }
   where
     key e = T.pack (show e)
+    cfunName e = case e of
+      CFunction _ n _ _ _ -> n
+      _ -> ""
+
+-- | The symbols a GNU linker reports as undefined ("undefined reference to
+-- `name'", or 'name' in newer versions).
+undefinedRefs :: String -> [Text]
+undefinedRefs err =
+  [ T.takeWhile (/= '\'') (T.dropWhile (`elem` ("`'" :: String)) piece)
+  | piece <- drop 1 (T.splitOn "undefined reference to " (T.pack err)) ]
 
 -- | Every C function in a program.
 cfunctions :: Expr -> [Expr]

@@ -23,44 +23,47 @@ jobs:
       uses: actions/checkout@v4
 
     # ==========================================
-    # PATH A: NATIVE BUILDS (MAC & WINDOWS)
+    # NATIVE BUILD (ALL OSes): the binary the tests run
     # ==========================================
-    - name: Setup Haskell (Mac/Windows)
-      if: runner.os != 'Linux'
+    # (on Linux the release binary below is static, and a static binary
+    # cannot load the C code the interpreter compiles: the tests use this)
+    - name: Setup Haskell
       uses: haskell-actions/setup@v2
       with:
         ghc-version: '9.4.7'
         cabal-version: 'latest'
 
-    - name: Cache Cabal store and build directory (Mac/Windows)
-      if: runner.os != 'Linux'
+    - name: Cache Cabal store and build directory
       uses: actions/cache@v4
       with:
         path: |
           ~/.cabal/store
-          dist-newstyle
+          core/dist-newstyle
         key: ${{ runner.os }}-ghc-9.4.7-cabal-${{ hashFiles('**/*.cabal', '**/cabal.project', '**/cabal.project.freeze') }}
         restore-keys: |
           ${{ runner.os }}-ghc-9.4.7-cabal-
 
-    - name: Build native binary (Mac/Windows)
-      if: runner.os != 'Linux'
+    - name: Build native binary
       shell: bash
       run: |
         cabal update
         make
-        mkdir -p out
+        mkdir -p bin out
         BIN_PATH=$(readlink -f milang)
 
         # Ensure Windows gets its .exe extension
         if [[ "${{ runner.os }}" == "Windows" ]]; then
+          cp "$BIN_PATH" bin/milang.exe
           cp "$BIN_PATH" out/milang.exe
         else
+          cp "$BIN_PATH" bin/milang
+        fi
+        if [[ "${{ runner.os }}" == "macOS" ]]; then
           cp "$BIN_PATH" out/milang
         fi
 
     # ==========================================
-    # PATH B: PODMAN STATIC BUILD (LINUX)
+    # PODMAN STATIC BUILD (LINUX): the release binary
     # ==========================================
     - name: Cache Podman base image (Linux)
       if: runner.os == 'Linux'
@@ -68,7 +71,7 @@ jobs:
       uses: actions/cache@v4
       with:
         path: milang-base.tar
-        key: ${{ runner.os }}-podman-base-${{ hashFiles('Dockerfile.base') }}
+        key: ${{ runner.os }}-podman-base-${{ hashFiles('core/Dockerfile.base') }}
 
     - name: Load cached base image (Linux)
       if: runner.os == 'Linux' && steps.cache-podman.outputs.cache-hit == 'true'
@@ -109,7 +112,13 @@ jobs:
       run: |
         echo "Executing tests..."
         if [[ "${{ runner.os }}" == "Windows" ]]; then
-          make test MILANG=out/milang.exe
+          # (Git's ln makes real symbolic links, for world_sys.mi)
+          export MSYS=winsymlinks:nativestrict
+          make test MILANG=bin/milang.exe
         else
-          make test MILANG=out/milang
+          make test MILANG=bin/milang
         fi
+
+    - name: Run compiled-mode tests using the static binary (Linux)
+      if: runner.os == 'Linux'
+      run: python tests/run.py -m out/milang --mode native --cc cc

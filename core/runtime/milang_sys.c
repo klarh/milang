@@ -84,6 +84,24 @@ static int milang_sys_random_bytes(unsigned char *buf, size_t n) {
 
 /* kind: 1 = regular file, 2 = directory, 3 = other. 0 on success. */
 static int milang_sys_stat(const char *path, int64_t *size, int *kind, double *mtime) {
+#ifdef _WIN32
+  /* stat() describes a symbolic link itself: open what it points to */
+  DWORD attrs = GetFileAttributesA(path);
+  if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+    HANDLE h = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    BY_HANDLE_FILE_INFORMATION fi;
+    BOOL ok = GetFileInformationByHandle(h, &fi);
+    CloseHandle(h);
+    if (!ok) return -1;
+    *size = (int64_t)(((uint64_t)fi.nFileSizeHigh << 32) | fi.nFileSizeLow);
+    *kind = (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 2 : 1;
+    uint64_t t = ((uint64_t)fi.ftLastWriteTime.dwHighDateTime << 32) | fi.ftLastWriteTime.dwLowDateTime;
+    *mtime = (double)((t - 116444736000000000ULL) / 10000000ULL);
+    return 0;
+  }
+#endif
   struct stat st;
   if (stat(path, &st) != 0) return -1;
   *size = (int64_t)st.st_size;
@@ -94,10 +112,38 @@ static int milang_sys_stat(const char *path, int64_t *size, int *kind, double *m
 
 /* The target of a symbolic link, into buf (NUL-terminated): its length,
  * or -1 if path is not a link (or cannot be read, or does not fit). */
+#ifdef _WIN32
+/* The symbolic-link part of the reparse data (REPARSE_DATA_BUFFER is in the
+ * driver headers only) */
+typedef struct {
+  ULONG ReparseTag; USHORT ReparseDataLength, Reserved;
+  USHORT SubstituteNameOffset, SubstituteNameLength, PrintNameOffset, PrintNameLength;
+  ULONG Flags;   /* (symbolic links only; mount points have no Flags) */
+  WCHAR PathBuffer[1];
+} milang_sys_reparse;
+#endif
 static int milang_sys_readlink(const char *path, char *buf, int cap) {
 #ifdef _WIN32
-  (void)path; (void)buf; (void)cap;
-  return -1;
+  HANDLE h = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                         OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (h == INVALID_HANDLE_VALUE) return -1;
+  DWORD rcap = 16 * 1024 + 8, got = 0;   /* MAXIMUM_REPARSE_DATA_BUFFER_SIZE */
+  milang_sys_reparse *rd = (milang_sys_reparse *)malloc(rcap);
+  BOOL ok = rd && DeviceIoControl(h, 0x000900A8 /* FSCTL_GET_REPARSE_POINT */,
+                                  NULL, 0, rd, rcap, &got, NULL);
+  CloseHandle(h);
+  if (!ok || rd->ReparseTag != 0xA000000CUL /* IO_REPARSE_TAG_SYMLINK */) { free(rd); return -1; }
+  const WCHAR *name; USHORT nlen;
+  if (rd->PrintNameLength) {
+    name = rd->PathBuffer + rd->PrintNameOffset / sizeof(WCHAR); nlen = rd->PrintNameLength;
+  } else {
+    name = rd->PathBuffer + rd->SubstituteNameOffset / sizeof(WCHAR); nlen = rd->SubstituteNameLength;
+  }
+  int n = WideCharToMultiByte(CP_UTF8, 0, name, (int)(nlen / sizeof(WCHAR)), buf, cap - 1, NULL, NULL);
+  free(rd);
+  if (n <= 0) return -1;
+  buf[n] = 0;
+  return n;
 #else
   ssize_t n = readlink(path, buf, (size_t)cap - 1);
   if (n < 0 || n >= cap - 1) return -1;
@@ -236,15 +282,118 @@ static void milang_sys_buf_add(milang_sys_buf *b, const char *s, size_t n) {
   }
   memcpy(b->buf + b->len, s, n); b->len += n; b->buf[b->len] = 0;
 }
+#ifdef _WIN32
+typedef struct { HANDLE h; char *data; size_t len; milang_sys_buf buf; } milang_sys_pipe_job;
+static DWORD WINAPI milang_sys_pipe_writer(LPVOID arg) {
+  milang_sys_pipe_job *j = (milang_sys_pipe_job *)arg;
+  size_t done = 0; DWORD w;
+  while (done < j->len) {
+    DWORD chunk = j->len - done > 65536 ? 65536 : (DWORD)(j->len - done);
+    if (!WriteFile(j->h, j->data + done, chunk, &w, NULL)) break;   /* (it exited) */
+    done += w;
+  }
+  CloseHandle(j->h);
+  return 0;
+}
+static DWORD WINAPI milang_sys_pipe_reader(LPVOID arg) {
+  milang_sys_pipe_job *j = (milang_sys_pipe_job *)arg;
+  char tmp[65536]; DWORD r;
+  while (ReadFile(j->h, tmp, sizeof tmp, &r, NULL) && r > 0) milang_sys_buf_add(&j->buf, tmp, r);
+  CloseHandle(j->h);
+  return 0;
+}
+#endif
 static int milang_sys_run(char *const *argv, const char *cwd, char *const *env,
                           const char *in, size_t inlen,
                           char **out, size_t *outlen, char **err, size_t *errlen,
                           int *status, const char **msg) {
   *out = NULL; *err = NULL; *outlen = 0; *errlen = 0; *status = -1;
 #ifdef _WIN32
-  (void)argv; (void)cwd; (void)env; (void)in; (void)inlen;
-  *msg = "process.run is not supported on Windows yet";
-  return -1;
+  /* the command line, each argument quoted as the C runtime parses it */
+  milang_sys_buf cl = {0};
+  for (char *const *a = argv; *a; a++) {
+    const char *p = *a;
+    if (a != argv) milang_sys_buf_add(&cl, " ", 1);
+    if (*p && !strpbrk(p, " \t\n\v\"")) { milang_sys_buf_add(&cl, p, strlen(p)); continue; }
+    milang_sys_buf_add(&cl, "\"", 1);
+    for (;;) {
+      size_t bs = 0;
+      while (*p == '\\') { p++; bs++; }
+      if (!*p) { for (size_t i = 0; i < bs * 2; i++) milang_sys_buf_add(&cl, "\\", 1); break; }
+      if (*p == '"') { for (size_t i = 0; i < bs * 2 + 1; i++) milang_sys_buf_add(&cl, "\\", 1); }
+      else { for (size_t i = 0; i < bs; i++) milang_sys_buf_add(&cl, "\\", 1); }
+      milang_sys_buf_add(&cl, p, 1); p++;
+    }
+    milang_sys_buf_add(&cl, "\"", 1);
+  }
+  /* the environment block: the inherited one with env's names replaced */
+  milang_sys_buf eblk = {0};
+  if (env) {
+    size_t nx = 0;
+    while (env[nx]) nx++;
+    char *cur = GetEnvironmentStringsA();
+    for (char *e = cur; e && *e; e += strlen(e) + 1) {
+      const char *eq = strchr(e + 1, '=');   /* (names like "=C:" start with '=') */
+      size_t nl = eq ? (size_t)(eq - e) : strlen(e);
+      int replaced = 0;
+      for (size_t j = 0; j < nx && !replaced; j++)
+        replaced = _strnicmp(env[j], e, nl) == 0 && env[j][nl] == '=';
+      if (!replaced) milang_sys_buf_add(&eblk, e, strlen(e) + 1);
+    }
+    if (cur) FreeEnvironmentStringsA(cur);
+    for (size_t j = 0; j < nx; j++) milang_sys_buf_add(&eblk, env[j], strlen(env[j]) + 1);
+    milang_sys_buf_add(&eblk, "", 1);   /* (the block ends with an empty string) */
+  }
+  SECURITY_ATTRIBUTES sa; sa.nLength = sizeof sa; sa.lpSecurityDescriptor = NULL; sa.bInheritHandle = TRUE;
+  HANDLE inR = NULL, inW = NULL, outR = NULL, outW = NULL, errR = NULL, errW = NULL;
+  if (!CreatePipe(&inR, &inW, &sa, 0) || !CreatePipe(&outR, &outW, &sa, 0) || !CreatePipe(&errR, &errW, &sa, 0)) {
+    HANDLE hs[6] = { inR, inW, outR, outW, errR, errW };
+    for (int i = 0; i < 6; i++) if (hs[i]) CloseHandle(hs[i]);
+    free(cl.buf); free(eblk.buf);
+    *msg = "cannot create pipe"; return -1;
+  }
+  /* (only the child's ends are inherited) */
+  SetHandleInformation(inW, HANDLE_FLAG_INHERIT, 0);
+  SetHandleInformation(outR, HANDLE_FLAG_INHERIT, 0);
+  SetHandleInformation(errR, HANDLE_FLAG_INHERIT, 0);
+  STARTUPINFOA si; memset(&si, 0, sizeof si); si.cb = sizeof si;
+  si.dwFlags = STARTF_USESTDHANDLES; si.hStdInput = inR; si.hStdOutput = outW; si.hStdError = errW;
+  PROCESS_INFORMATION pi; memset(&pi, 0, sizeof pi);
+  fflush(stdout); fflush(stderr);
+  BOOL started = CreateProcessA(NULL, cl.buf, NULL, NULL, TRUE, 0, eblk.buf, cwd, &si, &pi);
+  DWORD lasterr = started ? 0 : GetLastError();
+  CloseHandle(inR); CloseHandle(outW); CloseHandle(errW);
+  free(cl.buf); free(eblk.buf);
+  if (!started) {
+    CloseHandle(inW); CloseHandle(outR); CloseHandle(errR);
+    *msg = lasterr == ERROR_DIRECTORY ? "cannot change to the working directory"
+         : "cannot run the program (not found?)";
+    return -1;
+  }
+  CloseHandle(pi.hThread);
+  /* stdin and stderr in threads of their own, stdout here, so a program
+   * that fills one pipe while we wait on another cannot stall */
+  milang_sys_pipe_job wj = { inW, (char *)in, inlen, {0} };
+  milang_sys_pipe_job ej = { errR, NULL, 0, {0} };
+  HANDLE wt = inlen ? CreateThread(NULL, 0, milang_sys_pipe_writer, &wj, 0, NULL) : NULL;
+  if (!wt) { CloseHandle(inW); wj.h = NULL; }
+  HANDLE et = CreateThread(NULL, 0, milang_sys_pipe_reader, &ej, 0, NULL);
+  milang_sys_buf ob = {0};
+  char tmp[65536]; DWORD r;
+  while (ReadFile(outR, tmp, sizeof tmp, &r, NULL) && r > 0) milang_sys_buf_add(&ob, tmp, r);
+  CloseHandle(outR);
+  if (et) { WaitForSingleObject(et, INFINITE); CloseHandle(et); }
+  else { while (ReadFile(errR, tmp, sizeof tmp, &r, NULL) && r > 0) milang_sys_buf_add(&ej.buf, tmp, r); CloseHandle(errR); }
+  if (wt) { WaitForSingleObject(wt, INFINITE); CloseHandle(wt); }
+  WaitForSingleObject(pi.hProcess, INFINITE);
+  DWORD code = 0;
+  GetExitCodeProcess(pi.hProcess, &code);
+  CloseHandle(pi.hProcess);
+  *status = (int)code;
+  if (!ob.buf) milang_sys_buf_add(&ob, "", 0);
+  if (!ej.buf.buf) milang_sys_buf_add(&ej.buf, "", 0);
+  *out = ob.buf; *outlen = ob.len; *err = ej.buf.buf; *errlen = ej.buf.len;
+  return 0;
 #else
   int pin[2], pout[2], perr[2], pfail[2];
   if (pipe(pin) != 0) { *msg = "cannot create pipe"; return -1; }

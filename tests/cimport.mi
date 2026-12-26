@@ -1,17 +1,12 @@
 -- Test C header import: math.h via import
+-- (only the results are printed: the names math.h declares differ between
+-- C libraries)
 m = import' "math.h" (standard_import = 1)
 
--- sin(1.0) ≈ 0.841471
-a = m.sin 1.0
-main1 :~ [console]
-main1 = world.io.println a
-
--- sqrt(144) = 12
-b = m.sqrt 144.0
-main2 :~ [console]
-main2 = world.io.println b
-
--- pow(2, 10) = 1024
-c = m.pow 2.0 10.0
-main3 :~ [console]
-main3 = world.io.println c
+main world =
+  -- sin(1.0) ≈ 0.841471
+  world.io.println (m.sin 1.0)
+  -- sqrt(144) = 12
+  world.io.println (m.sqrt 144.0)
+  -- pow(2, 10) = 1024
+  world.io.println (m.pow 2.0 10.0)

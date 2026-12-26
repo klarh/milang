@@ -1,0 +1,4 @@
+target: c
+os: darwin
+arch: aarch64
+platform: native

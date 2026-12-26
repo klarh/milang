@@ -7,6 +7,7 @@ import Data.Maybe (mapMaybe)
 import Data.List (isPrefixOf, foldl')
 import qualified Data.Map.Strict as Map
 import Data.Map.Strict (Map)
+import qualified Data.Set as Set
 import Data.Char (isAlpha, isAlphaNum, isSpace, isUpper, isLower, isDigit, isHexDigit, digitToInt)
 import Data.Bits (shiftL, shiftR, (.|.), (.&.), xor, complement)
 import System.Process (readProcess)
@@ -51,10 +52,13 @@ parseCHeader cc path = do
     Left err -> pure $ Left err
     Right output -> do
       -- Extract #define constants via a separate -dM pass
+      -- (only the header's own: not the compiler's predefined macros,
+      -- like MinGW's WIN32, nor those of the system headers it includes)
       defineConsts <- do
         dr <- extractDefines cc ["-E", path] ""
+        origin <- runPreprocessor cc ["-dD", "-E", path] ""
         pure $ case dr of
-          Right dout -> parseDefineConstants dout
+          Right dout -> keepDefinedIn True origin (parseDefineConstants dout)
           Left _     -> []
       let structMap = Map.map TDStruct (parseStructDefs output)
           (enumConsts, enumTypeNames) = parseEnumDefs output
@@ -87,10 +91,12 @@ parseCHeaderInclude cc hdr = do
     Left err -> pure $ Left err
     Right output -> do
       -- Extract #define constants via a separate -dM pass
+      -- (not the compiler's predefined macros)
       defineConsts <- do
         dr <- extractDefines cc ["-E", "-xc", "-"] input
+        origin <- runPreprocessor cc ["-dD", "-E", "-xc", "-"] input
         pure $ case dr of
-          Right dout -> parseDefineConstants dout
+          Right dout -> keepDefinedIn False origin (parseDefineConstants dout)
           Left _     -> []
       let structMap = Map.map TDStruct (parseStructDefs output)
           (enumConsts, enumTypeNames) = parseEnumDefs output
@@ -834,6 +840,35 @@ parseDefineConstants output =
           in if not (null digits)
              then Just (read digits, after)
              else Nothing
+
+-- | The constants whose macros are defined in the preprocessed files, from
+-- `-dD -E` output (all of them when that failed): its line markers
+-- (# LINE "FILE" FLAGS) say where each definition is.  Definitions in
+-- <built-in> and <command-line> are the compiler's own; with userOnly,
+-- those in system headers (flag 3) are left out too.
+keepDefinedIn :: Bool -> Either String String -> [CEnumConst] -> [CEnumConst]
+keepDefinedIn _ (Left _) cs = cs
+keepDefinedIn userOnly (Right out) cs =
+  filter (\c -> Set.member (T.unpack (ceName c)) names) cs
+  where
+    names = go True (lines out)
+    go _ [] = Set.empty
+    go ok (l:ls)
+      | Just ok' <- marker l = go ok' ls
+      | ok, ("#define" : nm : _) <- words l = Set.insert (takeWhile (/= '(') nm) (go ok ls)
+      | otherwise = go ok ls
+    marker l = case l of
+      ('#':' ':rest) | (_:_, ' ':'"':afterQ) <- span isDigit rest ->
+        let (file, rest') = quoted afterQ
+            builtin = file `elem` ["<built-in>", "<command-line>", "<command line>"]
+            system = "3" `elem` words rest'
+        in Just (not builtin && not (userOnly && system))
+      _ -> Nothing
+    quoted str = case str of
+      [] -> ([], [])
+      ('\\':c:r) -> let (a, b) = quoted r in ('\\':c:a, b)
+      ('"':r) -> ([], r)
+      (c:r) -> let (a, b) = quoted r in (c:a, b)
 
 -- | Run gcc -dM -E to extract all macro definitions as text
 extractDefines :: String -> [String] -> String -> IO (Either String String)

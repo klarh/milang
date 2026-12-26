@@ -8,6 +8,10 @@ For each tests/NAME.mi:
   * if NAME.mi.warnings exists, every non-comment line in it must appear in
     stderr as well.
 
+A test whose output is the platform's own (the OS's name, say) keeps it in
+NAME.expected.PLATFORM (PLATFORM as Python's sys.platform: linux, darwin,
+win32), which on that platform is used in place of NAME.expected.
+
 Each test runs under the native backend, the interpreter, or both
 (--mode).  In "both" mode the two backends must also print the same stdout.
 
@@ -82,6 +86,13 @@ def invoke(milang, cc, mode, filename, timeout):
         return None, "", ""
 
 
+def expected_path(filename):
+    """NAME.expected, or NAME.expected.PLATFORM where there is one."""
+    base = os.path.splitext(filename)[0] + ".expected"
+    own = base + "." + sys.platform
+    return own if os.path.exists(own) else base
+
+
 def check_one(label, filename, milang, cc, mode, timeout, compare=True):
     """Run one program in one mode; return (ok, reason, stdout, stderr)."""
     code, out, err = invoke(milang, cc, mode, filename, timeout)
@@ -108,7 +119,7 @@ def check_one(label, filename, milang, cc, mode, timeout, compare=True):
         if missing:
             return False, "missing expected warning: {!r}".format(missing[0]), out, err
 
-    expected_file = os.path.splitext(filename)[0] + ".expected"
+    expected_file = expected_path(filename)
     if compare and os.path.exists(expected_file):
         with open(expected_file) as f:
             expected = f.read()
@@ -204,7 +215,7 @@ def main(n_workers, milang, timeout, test_dir, cc, mode, docs, update, filter, e
         for r in results:
             if r["failures"] or os.path.exists(r["filename"] + ".errors"):
                 continue
-            expected_file = os.path.splitext(r["filename"])[0] + ".expected"
+            expected_file = expected_path(r["filename"])
             old = open(expected_file).read() if os.path.exists(expected_file) else None
             if old != r["native_out"]:
                 with open(expected_file, "w") as f:

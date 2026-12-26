@@ -1,0 +1,4 @@
+target: c
+os: mingw32
+arch: x86_64
+platform: native

@@ -3,6 +3,8 @@ cio = import' "stdio.h" (standard_import = 1; filter = ["puts"])
 
 -- printf returns int, takes const char * format + varargs
 -- We can't do varargs, but puts works with a single string
-result = cio.puts "Hello from C!"
+-- (puts returns some non-negative number on success: which one differs
+-- between C libraries)
+succeeded = cio.puts "Hello from C!" >= 0
 main1 :~ [console]
-main1 = world.io.println result
+main1 = world.io.println succeeded

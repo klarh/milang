@@ -30,6 +30,10 @@ static void *mi_safe_realloc(void *ptr, size_t size) {
 }
 
 // ── Threads ──
+// Threads use pthreads: on Windows, MinGW's winpthreads (gcc -pthread).
+#if !defined(MI_NO_THREADS) && (!defined(_WIN32) || defined(__MINGW32__))
+#define MI_THREADS 1
+#endif
 // Each thread evaluates in a heap of its own: the arena, the GC's roots and
 // the lists of closure environments and managed pointers are per thread
 // (MI_TLS). `par` runs its two halves in fresh heaps (one on a worker
@@ -1608,9 +1612,11 @@ static MiVal mi_pair(MiVal a, MiVal b) {
   return mi_make_rec_s("", 2, mi_names_pair, f);
 }
 
-#if !defined(_WIN32) && !defined(MI_NO_THREADS)
+#ifdef MI_THREADS
 #include <pthread.h>
+#ifndef _WIN32
 #include <sys/resource.h>
+#endif
 typedef struct {
   MiVal thunk, result; MiHeapPkg heap; MiFrozen *frozen;
   int done; pthread_mutex_t mu; pthread_cond_t cv;
@@ -1623,6 +1629,9 @@ static MiWorker *mi_workers = NULL;
 // threads get a stack as large as the main thread's
 static size_t mi_thread_stack_size(void) {
   size_t stack = 8u << 20;
+#ifdef _WIN32
+  return stack;
+#else
   struct rlimit rl;
   if (getrlimit(RLIMIT_STACK, &rl) == 0) {
     if (rl.rlim_cur == RLIM_INFINITY) stack = 1u << 30;
@@ -1630,6 +1639,7 @@ static size_t mi_thread_stack_size(void) {
   }
   if (stack > (1u << 30)) stack = 1u << 30;
   return stack;
+#endif
 }
 static void mi_thread_signal_stack(void) {
 #if (defined(__unix__) || defined(__APPLE__)) && !defined(MI_NO_CRASH_HANDLER)
@@ -1666,7 +1676,13 @@ static void mi_workers_start(void) {
   long n = 0;
   const char *env = getenv("MILANG_THREADS");
   if (env && *env) n = atol(env);
-  else n = sysconf(_SC_NPROCESSORS_ONLN);
+  else {
+#ifdef _WIN32
+    SYSTEM_INFO si; GetSystemInfo(&si); n = (long)si.dwNumberOfProcessors;
+#else
+    n = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+  }
   if (n < 1) n = 1;
   mi_nworkers = (int)n - 1;   // the calling thread works too
   if (mi_nworkers <= 0) { mi_nworkers = 0; return; }
@@ -1692,7 +1708,7 @@ static MiWorker *mi_claim_worker(void) {
 #endif
 
 static MiVal mi_par(MiVal a, MiVal b) {
-#if !defined(_WIN32) && !defined(MI_NO_THREADS)
+#ifdef MI_THREADS
   MiWorker *w = mi_claim_worker();
   if (w) {
     MiParTask t; memset(&t, 0, sizeof t);
@@ -1756,13 +1772,13 @@ typedef struct {
   MiVal fn, world, result; MiHeapPkg pkg; MiFrozen *frozen; MiSeg *seg;
   int64_t id, spawner; int done;
   int orphans;              // it ended with tasks of its own still running
-#if !defined(_WIN32) && !defined(MI_NO_THREADS)
+#ifdef MI_THREADS
   pthread_mutex_t mu; pthread_cond_t cv;
 #endif
 } MiTask;
 static MiTask **mi_tasks = NULL;
 static int64_t mi_tasks_cap = 0, mi_tasks_next = 1;
-#if !defined(_WIN32) && !defined(MI_NO_THREADS)
+#ifdef MI_THREADS
 static pthread_mutex_t mi_tasks_mu = PTHREAD_MUTEX_INITIALIZER;
 #define MI_TASKS_LOCK() pthread_mutex_lock(&mi_tasks_mu)
 #define MI_TASKS_UNLOCK() pthread_mutex_unlock(&mi_tasks_mu)
@@ -1843,7 +1859,7 @@ static void mi_task_body(MiTask *t) {
   mi_heap_leave(&sv, &t->pkg);
   t->result = r;
 }
-#if !defined(_WIN32) && !defined(MI_NO_THREADS)
+#ifdef MI_THREADS
 // Task threads are kept when their task is done, for the next one (a new
 // thread is slow to start allocating: its malloc arena starts cold)
 typedef struct MiTaskThread {
@@ -1909,7 +1925,7 @@ static MiVal mi_task_spawn(MiVal f, MiVal world) {
   mi_tasks[t->id] = t;
   MI_TASKS_UNLOCK();
   int started = 0;
-#if !defined(_WIN32) && !defined(MI_NO_THREADS)
+#ifdef MI_THREADS
   pthread_mutex_init(&t->mu, NULL); pthread_cond_init(&t->cv, NULL);
   started = mi_task_start(t);
 #endif
@@ -1932,7 +1948,7 @@ static MiVal mi_task_await(MiVal h) {
   if (!t) mi_error(NULL, "task.await: no such task (or it was already awaited)");
   if (t->spawner != mi_task_self)
     mi_error(NULL, "task.await: a task can only be awaited by the task that spawned it");
-#if !defined(_WIN32) && !defined(MI_NO_THREADS)
+#ifdef MI_THREADS
   pthread_mutex_lock(&t->mu);
   while (!t->done) pthread_cond_wait(&t->cv, &t->mu);
   pthread_mutex_unlock(&t->mu);
@@ -2038,7 +2054,7 @@ typedef struct MiMsg { MiVal v; MiHeapPkg pkg; struct MiMsg *next; } MiMsg;
 typedef struct {
   MiMsg *head, *tail; int closed;
   int64_t cap, count;       // cap 0: no limit
-#if !defined(_WIN32) && !defined(MI_NO_THREADS)
+#ifdef MI_THREADS
   pthread_mutex_t mu; pthread_cond_t cv;   // cv: a value (or close) arrived
   pthread_cond_t space;                    // space: a value was taken (or close)
 #endif
@@ -2048,7 +2064,7 @@ static int64_t mi_chans_cap = 0, mi_chans_next = 1;
 static MiVal mi_chan_new(int64_t cap) {
   MiChan *c = mi_safe_calloc(1, sizeof(MiChan));
   c->cap = cap;
-#if !defined(_WIN32) && !defined(MI_NO_THREADS)
+#ifdef MI_THREADS
   pthread_mutex_init(&c->mu, NULL); pthread_cond_init(&c->cv, NULL);
   pthread_cond_init(&c->space, NULL);
 #endif
@@ -2079,7 +2095,7 @@ static MiChan *mi_chan_get(MiVal h, const char *fn) {
   if (!c) mi_errorf(NULL, "%s: no such channel", fn);
   return c;
 }
-#if !defined(_WIN32) && !defined(MI_NO_THREADS)
+#ifdef MI_THREADS
 #define MI_CHAN_LOCK(c) pthread_mutex_lock(&(c)->mu)
 #define MI_CHAN_UNLOCK(c) pthread_mutex_unlock(&(c)->mu)
 #else
@@ -2099,7 +2115,7 @@ static MiVal mi_chan_send(MiVal h, MiVal v) {
   mi_heap_leave(&sv, &msg->pkg);
   MI_CHAN_LOCK(c);
   // (a full channel: wait for room)
-#if !defined(_WIN32) && !defined(MI_NO_THREADS)
+#ifdef MI_THREADS
   while (c->cap && c->count >= c->cap && !c->closed) pthread_cond_wait(&c->space, &c->mu);
 #else
   if (c->cap && c->count >= c->cap && !c->closed) {
@@ -2111,7 +2127,7 @@ static MiVal mi_chan_send(MiVal h, MiVal v) {
   if (!closed) {
     if (c->tail) c->tail->next = msg; else c->head = msg;
     c->tail = msg; c->count++;
-#if !defined(_WIN32) && !defined(MI_NO_THREADS)
+#ifdef MI_THREADS
     pthread_cond_signal(&c->cv);
 #endif
   }
@@ -2123,7 +2139,7 @@ static MiVal mi_chan_recv(MiVal h) {
   MI_NO_PAR("task.recv");
   MiChan *c = mi_chan_get(h, "task.recv");
   MI_CHAN_LOCK(c);
-#if !defined(_WIN32) && !defined(MI_NO_THREADS)
+#ifdef MI_THREADS
   while (!c->head && !c->closed) pthread_cond_wait(&c->cv, &c->mu);
 #else
   if (!c->head && !c->closed) mi_error(NULL, "task.recv: the channel is empty, and without threads nothing else can send to it");
@@ -2131,7 +2147,7 @@ static MiVal mi_chan_recv(MiVal h) {
   MiMsg *msg = c->head;
   if (msg) {
     c->head = msg->next; if (!c->head) c->tail = NULL; c->count--;
-#if !defined(_WIN32) && !defined(MI_NO_THREADS)
+#ifdef MI_THREADS
     if (c->cap) pthread_cond_signal(&c->space);
 #endif
   }
@@ -2147,7 +2163,7 @@ static MiVal mi_chan_close(MiVal h) {
   MiChan *c = mi_chan_get(h, "task.close");
   MI_CHAN_LOCK(c);
   c->closed = 1;
-#if !defined(_WIN32) && !defined(MI_NO_THREADS)
+#ifdef MI_THREADS
   pthread_cond_broadcast(&c->cv);
   pthread_cond_broadcast(&c->space);
 #endif
