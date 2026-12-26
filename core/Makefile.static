@@ -14,7 +14,7 @@ $(OUTPUT): builder_img.txt
 	@echo '' >> src/Core/Version.hs
 	@echo 'version :: String' >> src/Core/Version.hs
 	@echo 'version = "'$$(date +%Y%m%d%H%M%S)-$$(git rev-parse --short HEAD)'"' >> src/Core/Version.hs
-	$(PODMAN) build -f Dockerfile.builder --no-cache --output type=local,dest="static_output" .
+	$(PODMAN) build -f "$(CURDIR)/Dockerfile.builder" --no-cache --output type=local,dest="static_output" ..
 	mv static_output/milang "${@}" && rmdir static_output
 
 clean:

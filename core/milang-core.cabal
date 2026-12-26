@@ -64,3 +64,7 @@ executable milang-core
     build-depends:   Win32 >= 2.10
   else
     build-depends:   unix >= 2.7
+  -- GHC 9.4's C stub for a "wrapper" import that returns a pointer stores
+  -- it through an ffi_arg; Apple's clang treats that as an error.
+  if os(darwin)
+    ghc-options:     -optc-Wno-int-conversion

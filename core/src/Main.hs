@@ -1233,8 +1233,10 @@ resolveLocalImport ctx dir pathStr _expectedHash standardImport funFilter = do
                     loadModuleSource ctx relPath src
 
 -- | Bundled standard modules (core/std/NAME.mi), imported as "std/NAME".
+-- Line endings are made LF, as reading a file in text mode does, so a
+-- checkout with CRLF endings (Windows) still parses a trailing `\`.
 stdModules :: [(String, T.Text)]
-stdModules = [ ("std/" ++ dropExtension f, TE.decodeUtf8 bs)
+stdModules = [ ("std/" ++ dropExtension f, T.replace "\r\n" "\n" (TE.decodeUtf8 bs))
              | (f, bs) <- $(embedDir "std"), takeExtension f == ".mi" ]
 
 -- | Parse, resolve, pre-reduce (with the module's own prelude) and cache a

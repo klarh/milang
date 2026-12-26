@@ -1,8 +1,10 @@
 # Dockerfile.builder - build stage that depends on milang-base
 FROM milang-base AS builder
 
-# 5. Copy project sources
+# 5. Copy project sources (the whole repository: the build embeds docs/)
+WORKDIR /milang
 COPY . .
+WORKDIR /milang/core
 
 # 6. Build the final executable (force static linking at linker level)
 RUN cabal update && cabal build --disable-shared --enable-executable-static --enable-static \
