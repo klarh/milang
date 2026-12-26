@@ -79,7 +79,10 @@ def invoke(milang, cc, mode, filename, timeout):
     cmd += [filename]
     try:
         # stdin is empty, so programs that read it see end-of-input
+        # (UTF-8 whatever the locale; a byte that is not UTF-8 shows as \xNN
+        # rather than stopping the run)
         r = subprocess.run(cmd, timeout=timeout, capture_output=True, text=True,
+                           encoding="utf-8", errors="backslashreplace",
                            stdin=subprocess.DEVNULL)
         return r.returncode, r.stdout, r.stderr
     except subprocess.TimeoutExpired:
@@ -101,7 +104,7 @@ def check_one(label, filename, milang, cc, mode, timeout, compare=True):
 
     error_file = filename + ".errors"
     if os.path.exists(error_file):
-        with open(error_file) as f:
+        with open(error_file, encoding="utf-8") as f:
             wanted = [l.strip() for l in f if l.strip() and not l.startswith("#")]
         missing = [w for w in wanted if w not in err]
         if missing:
@@ -113,7 +116,7 @@ def check_one(label, filename, milang, cc, mode, timeout, compare=True):
 
     warning_file = filename + ".warnings"
     if os.path.exists(warning_file):
-        with open(warning_file) as f:
+        with open(warning_file, encoding="utf-8") as f:
             wanted = [l.strip() for l in f if l.strip() and not l.startswith("#")]
         missing = [w for w in wanted if w not in err]
         if missing:
@@ -121,7 +124,7 @@ def check_one(label, filename, milang, cc, mode, timeout, compare=True):
 
     expected_file = expected_path(filename)
     if compare and os.path.exists(expected_file):
-        with open(expected_file) as f:
+        with open(expected_file, encoding="utf-8") as f:
             expected = f.read()
         if out != expected:
             return False, "stdout differs from {}".format(
@@ -157,14 +160,14 @@ def collect_doc_examples(doc_dir, tmp_dir):
             if not fn.endswith(".md"):
                 continue
             path = os.path.join(root, fn)
-            with open(path) as f:
+            with open(path, encoding="utf-8") as f:
                 content = f.read()
             for i, m in enumerate(FENCE_RE.finditer(content)):
                 line = content.count("\n", 0, m.start()) + 1
                 rel = os.path.relpath(path, doc_dir)
                 src = os.path.join(tmp_dir, "{}_{}.mi".format(
                     rel.replace(os.sep, "_").replace(".md", ""), i))
-                with open(src, "w") as f:
+                with open(src, "w", encoding="utf-8") as f:
                     f.write(m.group(1))
                 examples.append(("docs/{}:{}".format(rel, line), src))
     return sorted(examples)
@@ -216,9 +219,9 @@ def main(n_workers, milang, timeout, test_dir, cc, mode, docs, update, filter, e
             if r["failures"] or os.path.exists(r["filename"] + ".errors"):
                 continue
             expected_file = expected_path(r["filename"])
-            old = open(expected_file).read() if os.path.exists(expected_file) else None
+            old = open(expected_file, encoding="utf-8").read() if os.path.exists(expected_file) else None
             if old != r["native_out"]:
-                with open(expected_file, "w") as f:
+                with open(expected_file, "w", encoding="utf-8") as f:
                     f.write(r["native_out"])
                 written += 1
         print("updated {} .expected file(s)".format(written))
