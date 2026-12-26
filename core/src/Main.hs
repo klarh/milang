@@ -480,8 +480,8 @@ buildBinding = mkBind "build" $ Record ""
   , mkBind "arch"   (StringLit (T.pack arch))
   ]
 
--- | The compiler, as code sees it at compile time: its version (0.1, or
--- 0.1-3-g48bde76 between releases), the release that is from as numbers
+-- | The compiler, as code sees it at compile time: its version (0.1.0, or
+-- 0.1.0-3-g48bde76 between releases), the release that is from as numbers
 -- ([0, 1]), its commit, and its features: the names it provides (builtins,
 -- the prelude's, ffi.*, and the world's capabilities, world.fs.read.link),
 -- derived from what it has rather than kept as a list.

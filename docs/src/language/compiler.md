@@ -9,8 +9,8 @@ asking is left in the program that runs.
 Two records describe the compiler and the target:
 
 ```milang,run
-version = milang.version   -- "0.1", or "0.1-3-g48bde76" between releases
-release = milang.release   -- the release that is from: [0, 1]
+version = milang.version   -- "0.1.0", or "0.1.0-3-g48bde76" between releases
+release = milang.release   -- the release that is from: [0, 1, 0]
 os = build.os              -- "linux", "darwin", ...
 arch = build.arch          -- "x86_64", "aarch64", ...
 ```
@@ -44,7 +44,7 @@ Other errors are not caught: they are reported where the code is used.
 The usual use is a fallback for something a compiler may not have:
 
 ```milang,run
--- world.fs.read.link is in milang 0.1; before, there was no way to read one
+-- world.fs.read.link is in milang 0.1.0; before, there was no way to read one
 readLink world path = if (compiles #(world.fs.read.link)) \
   (world.fs.read.link path) \
   (Err (msg = "this milang cannot read links"))
@@ -62,20 +62,20 @@ A package that cannot do without something says so with
 is ordinary milang code over `milang` and `compiles`:
 
 ```milang
-compat = import' "github:klarh/milang-bits/compat@v0.2" (sha256 = "...")
-_ = compat.require [compat.atLeast "0.2", compat.feature "world.fs.read.link"]
+compat = import' "github:klarh/milang-bits/compat@v0.2.0" (sha256 = "...")
+_ = compat.require [compat.atLeast "0.2.0", compat.feature "world.fs.read.link"]
 ```
 
 A requirement that is not met fails the build, at that line:
 
 ```text
-error: lib.mi:2:1: _: needs milang 0.2 or newer (this is milang 0.1)
+error: lib.mi:2:1: _: needs milang 0.2.0 or newer (this is milang 0.1.0)
 ```
 
 `compat.has "world.fs.read.link"` tests for a feature by name, like
 `compiles` for a name or capability; `compat.anyOf [...]` and
 `compat.before "0.3"` combine and bound requirements. (`compat` needs
-`milang` itself, so it works from milang 0.1 on.)
+`milang` itself, so it works from milang 0.1.0 on.)
 
 ## What a package needs
 
@@ -92,13 +92,13 @@ uses:
   world.io.println
 uses when there (behind compiles or has):
   world.fs.read.link
-needs: milang 0.1 or newer
+needs: milang 0.1.0 or newer
 ```
 
 A use inside `compiles #(...)`, or in the branch an `if` takes when such a
 test (or a `has "..."`) holds, is listed as used when there: the module
 works without it. `compat.feature "x"` counts as a use of `x`, and
-`compat.atLeast "0.2"` raises the version needed to 0.2 at least.
+`compat.atLeast "0.2.0"` raises the version needed to 0.2.0 at least.
 
 What a release has comes from `core/features/<version>.txt` in the
 compiler's source, written at each release with `milang api --features`,

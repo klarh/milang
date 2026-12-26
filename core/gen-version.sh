@@ -1,14 +1,14 @@
 #!/bin/sh
 # Write Core/Version.hs (the path given): milang's version, from the newest
-# vX.Y tag before this commit (git describe): 0.1 on a tagged commit,
-# 0.1-3-g48bde76 three commits after it, with -dirty for uncommitted changes.
+# vX.Y.Z tag before this commit (git describe): 0.1.0 on a tagged commit,
+# 0.1.0-3-g48bde76 three commits after it, with -dirty for uncommitted changes.
 # Without a tag (or git), 0.0-g<commit>.
 out="$1"
 commit=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
-desc=$(git describe --tags --match 'v[0-9]*' --dirty 2>/dev/null)
-[ -n "$desc" ] || desc="v0.0-g$(git describe --always --dirty 2>/dev/null || echo unknown)"
+desc=$(git describe --tags --match 'v[0-9]*.[0-9]*.[0-9]*' --dirty 2>/dev/null)
+[ -n "$desc" ] || desc="v0.0.0-g$(git describe --always --dirty 2>/dev/null || echo unknown)"
 version=${desc#v}
-# the release: the tag's numbers (0.1 -> [0, 1])
+# the release: the tag's numbers (0.1.0 -> [0, 1, 0])
 release=$(echo "$version" | sed 's/[^0-9.].*//; s/\.$//; s/\./, /g')
 # the releases' feature lists (core/features), so that adding one rebuilds
 # what embeds them

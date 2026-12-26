@@ -153,14 +153,14 @@ Ensure your mdBook configuration registers the `mdbook-milang.py` preprocessor, 
 
 ## Releasing milang
 
-The version is `git describe` of the newest `vX.Y` tag (`core/gen-version.sh`
-writes it at each build: `0.1`, or `0.1-3-g48bde76` after it). For a
-release:
+Versions are major.minor.bugfix, tagged `vX.Y.Z`. The version is `git
+describe` of the newest such tag (`core/gen-version.sh` writes it at each
+build: `0.1.0`, or `0.1.0-3-g48bde76` after it). For a release:
 
-1. `./milang api --features > core/features/X.Y.txt`, and commit it: what the
+1. `./milang api --features > core/features/X.Y.Z.txt`, and commit it: what the
    release provides, for `milang api --uses` to find the oldest release a
    package works with.
-2. `git tag -a vX.Y`, then `make`: `milang --version` says `X.Y`.
+2. `git tag -a vX.Y.Z`, then `make`: `milang --version` says `X.Y.Z`.
 3. For the standard library, `milang api std/list.mi --since vPREVIOUS` (and
    the others) says whether the release changes what code using it relies on.
 
