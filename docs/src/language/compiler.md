@@ -105,4 +105,6 @@ compiler's source, written at each release with `milang api --features`,
 so the oldest release is found without anyone writing it down. A behaviour
 change (as when `toString` changed how it writes a `Just`) is not a name,
 and is not seen: a package that relies on one requires the version with
-`compat.atLeast`.
+`compat.atLeast`. Nor is new syntax: a file an older compiler cannot parse
+fails to parse there, before any `require` in it runs, so the error is the
+parse error, not what is needed.
