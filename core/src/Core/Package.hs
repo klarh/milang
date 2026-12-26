@@ -124,12 +124,10 @@ versionKey s@(c : _)
   | isDigit c = let (d, rest) = span isDigit s in Left (read d) : versionKey rest
   | otherwise = let (o, rest) = break isDigit s in Right o : versionKey rest
 
--- | The major part of a version tag: its first number, or its first two
--- when that is 0 (0.3 and 0.4 are as incompatible as 1.x and 2.x, as in
--- semver)
+-- | The major part of a version tag: its first number (0.3 and 0.4 are
+-- compatible, as 1.3 and 1.4 are: versions are major.minor.patch)
 majorKey :: String -> [Integer]
 majorKey t = case [ n | Left n <- versionKey t ] of
-  (0 : m : _) -> [0, m]
   (m : _) -> [m]
   [] -> []
 

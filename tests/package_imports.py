@@ -314,6 +314,8 @@ def test_api_uses(e):
           'start world =\n  pr = world.process\n  pr.spawn (cmd = "cat")\n')
     rc, out, err = e.run("api", "--uses", os.path.join(d, "u", "w.mi"))
     assert rc == 0 and "  world.process.spawn\n" in out, out + err
+    rc, out, err = e.run("api", "--features", "--since", "0.1.0")
+    assert rc == 0 and "features since 0.1.0:" in out and "\nrelease: " in out, out + err
     rc, out, err = e.run("api", "--features")
     assert rc == 0 and "world.fs.read.link\n" in out and "std/list.take\n" in out, out[:500] + err
 

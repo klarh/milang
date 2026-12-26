@@ -9,7 +9,7 @@
 --   * only names (or record fields) added -> a minor release;
 --   * neither -> a patch release.
 --
--- (A version 0.y counts y as its major part, as semver's 0.y.z does.)
+-- (The three numbers always mean major.minor.patch, 0.y.z too.)
 --
 -- It works from the source alone, like milang doc: modules a module
 -- imports by relative path (within the same root) are followed, so names
@@ -39,6 +39,7 @@ import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
 import Data.Char (isDigit, isUpper)
 import Data.IORef
+import Control.Monad (when)
 import Data.List (intercalate, isPrefixOf, sortOn, nub)
 import System.Directory (canonicalizePath, doesFileExist, makeAbsolute)
 import System.Exit (ExitCode(..), exitFailure)
@@ -297,14 +298,10 @@ nextVersion b tag = case span (not . isDigit) tag of
     splitDots s = case break (== '.') s of
       (a, []) -> [a]
       (a, _ : r) -> a : splitDots r
-    -- (the part a bump raises: for 0.y.z, the one after the one it
-    -- would be for 1.y.z)
     bump ns =
-      let zero = take 1 ns == [0]
-          i = (case b of { Major -> 0; Minor -> 1; Patch -> 2 }) + (if zero && b /= Patch then 1 else 0)
-          i' = if zero && b == Patch then 2 else i
-          padded = ns ++ replicate (max 0 (max 2 (i' + 1) - length ns)) 0
-      in [ if k < i' then x else if k == i' then x + 1 else 0 | (k, x) <- zip [0 :: Int ..] padded ]
+      let i = case b of { Major -> 0; Minor -> 1; Patch -> 2 }
+          padded = ns ++ replicate (max 0 (max 2 (i + 1) - length ns)) 0
+      in [ if k < i then x else if k == i then x + 1 else 0 | (k, x) <- zip [0 :: Int ..] padded ]
 
 data ApiOpts = ApiOpts
   { apiTargets :: [String]       -- ^ one to show, two to compare
@@ -477,13 +474,39 @@ exprUses aliases special = go
       PList ps r -> Set.unions (map patVarsOf ps) `Set.union` maybe Set.empty Set.singleton r
       _ -> Set.empty
 
+-- | milang api --features --since last (or a release, 0.1.1): what this
+-- compiler has that the release did not (minor) or lost (major), and the
+-- release that calls for. A release's features are core/features/V.txt.
+featuresSince :: ApiEnv -> String -> IO ()
+featuresSince env since = do
+  let releases = sortOn (versionKey . fst) (aeReleases env)
+      wanted = dropWhile (== 'v') since
+  (v, old) <- case (wanted, releases) of
+    ("last", []) -> die' "no release's features are known (core/features)"
+    ("last", _) -> pure (last releases)
+    _ -> maybe (die' ("no features for release " ++ wanted ++ " (core/features/" ++ wanted ++ ".txt)"))
+               (\fs -> pure (wanted, fs)) (lookup wanted releases)
+  let now = Set.fromList (aeFeatures env)
+      added = Set.toList (Set.difference now old)
+      removed = Set.toList (Set.difference old now)
+      b | not (null removed) = Major
+        | not (null added) = Minor
+        | otherwise = Patch
+  putStrLn ("features since " ++ v ++ ":")
+  mapM_ (\f -> putStrLn ("  removed " ++ T.unpack f)) removed
+  mapM_ (\f -> putStrLn ("  added   " ++ T.unpack f)) added
+  when (null added && null removed) $ putStrLn "  no change"
+  putStrLn ("release: " ++ bumpName b ++ maybe "" (\n -> " (v" ++ v ++ " -> " ++ n ++ ")") (nextVersion b ("v" ++ v)))
+
 -- | milang api TARGET: its public names. milang api OLD NEW, or
 -- milang api TARGET --since TAG: what changed, and the release that calls
 -- for. A target is a file, or a package (github:owner/repo/path@tag);
 -- NEW may be just @tag, for OLD's package at another tag. --since last
 -- compares with the newest release tag.
 cmdApi :: Bool -> ApiEnv -> ApiOpts -> IO ()
-cmdApi _ env opts | apiFeatures opts = mapM_ (putStrLn . T.unpack) (aeFeatures env)
+cmdApi _ env opts | apiFeatures opts = case apiSince opts of
+  Nothing -> mapM_ (putStrLn . T.unpack) (aeFeatures env)
+  Just since -> featuresSince env since
 cmdApi noCache env opts | apiUses opts = case apiTargets opts of
   [t] -> withTargetFile noCache t $ \root file -> do
     us <- usesOfFile (aeFeatures env) root file >>= either die' pure

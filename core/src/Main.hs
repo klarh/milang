@@ -296,7 +296,7 @@ apiParser = fmap CmdApi $ ApiOpts
   <$> many (argument str (metavar "TARGET [NEW]" <> help "A file or a package (github:owner/repo/path@tag); with NEW (a file, a package, or @tag), compare the two"))
   <*> optional (strOption (long "since" <> metavar "TAG" <> help "Compare the file with the same file at this tag of its git repository (last: the newest release tag)"))
   <*> switch (long "uses" <> help "List what of the compiler it uses (builtins, world capabilities, std names), and the oldest milang release it works with")
-  <*> switch (long "features" <> help "List this milang's features (what milang.features has)")
+  <*> switch (long "features" <> help "List this milang's features (what milang.features has); with --since last (or a release), what changed since that release, and the release it calls for")
 
 -- | Resolve the C compiler. If explicitly specified via --cc, error if not
 -- found. Otherwise auto-detect from a prioritized list.

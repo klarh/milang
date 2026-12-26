@@ -157,12 +157,22 @@ Versions are major.minor.bugfix, tagged `vX.Y.Z`. The version is `git
 describe` of the newest such tag (`core/gen-version.sh` writes it at each
 build: `0.1.0`, or `0.1.0-3-g48bde76` after it). For a release:
 
-1. `./milang api --features > core/features/X.Y.Z.txt`, and commit it: what the
+1. `./milang api --features --since last` says what the version is: the
+   features added since the last release (a minor release), removed (a
+   major one), or neither (a bugfix release), and the version that makes:
+   ```text
+   features since 0.1.1:
+     added   world.process.spawn
+     ...
+   release: minor (v0.1.1 -> v0.2.0)
+   ```
+   For the standard library, `milang api std/list.mi --since vPREVIOUS` (and
+   the others) says the same of what code using it relies on; the release
+   is the largest of them.
+2. `./milang api --features > core/features/X.Y.Z.txt`, and commit it: what the
    release provides, for `milang api --uses` to find the oldest release a
    package works with.
-2. `git tag -a vX.Y.Z`, then `make`: `milang --version` says `X.Y.Z`.
-3. For the standard library, `milang api std/list.mi --since vPREVIOUS` (and
-   the others) says whether the release changes what code using it relies on.
+3. `git tag -a vX.Y.Z`, then `make`: `milang --version` says `X.Y.Z`.
 
 ## Quick checklist
 

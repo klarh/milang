@@ -77,7 +77,7 @@ cmdAdd noCache opts = do
 
 -- | Move the dependency file's package imports to the newest tag of their
 -- series with the same major version (v1.2 -> v1.10, json-1.2 -> json-1.3,
--- but not v1.2 -> v2.0 without --major; for 0.y, the same 0.y), and those
+-- but not v1.2 -> v2.0 without --major), and those
 -- on a default branch to its newest commit, with new pins. Then the
 -- project's programs (--check, or main.mi) are compiled against them: an
 -- update they do not compile with is undone and reported.
