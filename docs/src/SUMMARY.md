@@ -37,6 +37,7 @@
 - [Partial Evaluation](./language/partial-eval.md)
 - [Thunks & Laziness](./language/thunks.md)
 - [Metaprogramming](./language/metaprogramming.md)
+- [The Compiler, from Code](./language/compiler.md)
 - [User-Defined Operators](./language/user-operators.md)
 - [Security & Capabilities](./language/security.md)
 

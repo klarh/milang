@@ -7,6 +7,7 @@ module Core.Reduce
   , substExpr
   , nativeBuiltinNames
   , builtinNames
+  , worldCapabilities
   ) where
 
 import Core.Builtins (runtimeBuiltinNames)
@@ -51,6 +52,9 @@ data Env = Env
   , envFVCache :: Set.Set Text          -- free vars of values ever inserted (a
                                         -- superset of those of envMap's values;
                                         -- lazy, for capture checks)
+  , envScope :: Set.Set Text            -- names bound by an enclosing lambda or
+                                        -- pattern (unbound in envMap, but
+                                        -- bound): for compiles
   } deriving (Show)
 
 data Warning
@@ -60,7 +64,7 @@ data Warning
   deriving (Show)
 
 emptyEnv :: Env
-emptyEnv = Env Map.empty Set.empty Set.empty Set.empty Map.empty Map.empty [] Map.empty False Nothing Set.empty
+emptyEnv = Env Map.empty Set.empty Set.empty Set.empty Map.empty Map.empty [] Map.empty False Nothing Set.empty Set.empty
 
 -- | Initial env with Builtin entries for all builtin names.
 -- When the prelude is evaluated, its definitions override these entries.
@@ -80,7 +84,7 @@ envInsert n v env = env { envMap = Map.insert n v (envMap env)
                          , envFVCache = Set.union (exprFreeVars v) (envFVCache env) }
 
 envDelete :: Text -> Env -> Env
-envDelete n env = env { envMap = Map.delete n (envMap env) }
+envDelete n env = env { envMap = Map.delete n (envMap env), envScope = Set.insert n (envScope env) }
 
 -- | Whether a name means the builtin of that name: not a definition, a
 -- parameter or a local binding that shadows it (a prelude copy, _S<n>_name,
@@ -452,6 +456,22 @@ reduceD d env (BinOp op l r) =
       With inner _      -> hasQuotedParam inner
       _                 -> False
 
+-- compiles #(expr): whether expr compiles here (True or False, at compile
+-- time): its names are bound, the modules and records it reads have the
+-- fields it reads, the world capabilities it uses exist, and its operands'
+-- types fit. Other errors in it are not caught: they are reported where
+-- the code is used.
+reduceD d env (App f x)
+  | isCompilesRef f = case x of
+      Quote q -> Record (if compilesHere d env q then "True" else "False") []
+      _ -> Error "compiles takes quoted code: compiles #(expr)"
+  where
+    isCompilesRef g = case g of
+      Name n -> stripShadowPrefix n == "compiles"
+                && (isBuiltinRef env n || envLookup n env == Nothing)
+      Builtin "compiles" -> True
+      _ -> False
+
 reduceD d env (App f x) =
   -- Check for single-arg builtins by name before env lookup (e.g. len on strings).
   -- The reduced argument is shared with the paths below, so a builtin that
@@ -644,7 +664,15 @@ reduceD d env (With body bindings) =
       bs' = map (reduceBind d env') bindings
       keepBinding b = isResidual (bindBody b) || envIsImpure (bindName b) env'
       residualBs = filter keepBinding bs'
-      result = if null residualBs then body' else pruneDeadWith (With body' residualBs)
+      result = case body' of
+        -- a block whose result is a binding that is an error, as in
+        -- { _stmt = error "x"; _stmt }, is that error (so a top-level
+        -- one is reported at compile time), when nothing else in it is
+        -- left to run first (a print before it is still made)
+        Name n | (Error m : _) <- [ bindBody b | b <- bs', bindName b == n ]
+               , all (\b -> bindName b == n) residualBs -> Error m
+        _ | null residualBs -> body'
+          | otherwise -> pruneDeadWith (With body' residualBs)
       in result
 
 -- Point (y = 2; x = 1) for a declared constructor: its fields in the
@@ -959,6 +987,12 @@ reduceBind d env b =
 -- ── Application reduction ─────────────────────────────────────────
 
 reduceApp :: Int -> Env -> Expr -> Expr -> Expr
+-- A saturated call of a Builtin node (a builtin as a prelude or module
+-- function's body has it) on known values: computed, whatever the names
+-- in scope here are (the name may not mean the builtin where it was
+-- inlined: slice in startsWith, inlined into a module with its own)
+reduceApp _ _ f x
+  | (Builtin n, args) <- collectApp (App f x), Just r <- foldPrim n args = r
 -- Builtin normalization: convert Builtin to Name for pattern dispatch.
 -- If the result is residual (App), restore Builtin markers so codegen
 -- knows this is a builtin, not a user-defined name.
@@ -1145,6 +1179,7 @@ builtinNames = Set.fromList (map primName prims) <> Set.fromList
   , "replace", "slice", "indexOf", "split", "join"
   , "concat"
   , "error", "byteAt", "fromByte", "bitAnd", "bitOr", "bitXor"
+  , "compiles"
   ]
 
 -- | Builtins implemented by the C runtime (see Core.Builtins).
@@ -1291,6 +1326,59 @@ similarNames field names =
     ns -> " (did you mean " <> T.intercalate ", " ns <> "?)"
 
 -- | Errors for missing module names somewhere in a reduced value
+-- | For compiles: whether an expression compiles in an env (see reduceD)
+-- | The types compiles checks code with: the prelude's (operators, and
+-- builtins as the prelude declares them)
+compilesTypeEnv :: TypeEnv
+compilesTypeEnv = Map.union preludeBuiltinTypes (collectTypeEnv emptyEnv preludeBindings)
+
+compilesHere :: Int -> Env -> Expr -> Bool
+compilesHere d env e =
+  let r = reduceD d env e
+      bound n = Map.member n (envMap env) || Set.member n (envScope env)
+                || n == "world" || isOperatorName n || Set.member n builtinNames
+                || (not (T.null n) && isUpper (T.head n))
+      unbound = filter (not . bound) (Set.toList (exprFreeVars e))
+      -- a field of a record or module known here that it does not have
+      missingField ex = case ex of
+        FieldAccess (Record _ _) _ -> True
+        FieldAccess (Namespace _) _ -> True
+        Quote _ -> False
+        _ -> any missingField (exprChildren ex)
+      -- (in the reduced code, where a parameter given the world is world)
+      worldOk = all (\p -> any (p `isPrefixOf`) (map fst worldCapabilities)) (worldPaths r)
+      worldPaths ex = case fieldChain ex of
+        Just (Name "world", path) -> [path]
+        Just (root, _) -> worldPaths root
+        Nothing -> case ex of
+          Quote _ -> []
+          _ -> concatMap worldPaths (exprChildren ex)
+      fieldChain ex = case ex of
+        FieldAccess inner fld -> Just (go inner [fld])
+        _ -> Nothing
+        where go (FieldAccess i f') acc = go i (f' : acc)
+              go root acc = (root, acc)
+      tenv = compilesTypeEnv
+      -- (with the builtins it names by their own names, whose types are
+      -- the prelude's: toFloat gives a Maybe)
+      builtinsIn ex = foldl (\acc n -> case builtinOf n of
+                         Just b -> substExpr n (Name b) acc
+                         Nothing -> acc) ex (Set.toList (exprFreeVars ex))
+      builtinOf n = case envLookup n env of
+        Just (Builtin b) -> Just b
+        Just (Name m) | isBuiltinRef env m -> Just (stripShadowPrefix m)
+        _ | stripShadowPrefix n /= n, isBuiltinRef env n -> Just (stripShadowPrefix n)
+        _ -> Nothing
+      typeErrs = checkOperands tenv Nothing "compiles" (builtinsIn r)
+                 ++ checkOperands tenv Nothing "compiles" (builtinsIn e)
+      -- (operators the reducer could not apply to the values given)
+      typeError ex = case ex of
+        Error m -> "type error" `T.isPrefixOf` m
+        Quote _ -> False
+        _ -> any typeError (exprChildren ex)
+  in null unbound && null (missingFieldErrors r) && not (missingField r) && worldOk
+     && null typeErrs && not (typeError r)
+
 missingFieldErrors :: Expr -> [Text]
 missingFieldErrors e = case e of
   Error m | missingFieldPrefix `T.isPrefixOf` m -> [m]

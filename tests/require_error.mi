@@ -1,0 +1,3 @@
+-- an error a module's requirement folds to fails the build, at the module
+p = import "lib/requires_pkg.mi"
+main world = world.io.println (toString (p.f 1))

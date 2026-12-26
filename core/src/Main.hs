@@ -35,22 +35,22 @@ import Core.Syntax
 import Core.Parser (parseProgram, parseProgramWith, parseExpr)
 import Core.Lexer (Assoc(..), OpTable)
 import Text.Megaparsec (errorBundlePretty)
-import Core.Reduce (reduce, reduceProgram, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, patVars, substExpr, isPrivateName, chainOpen)
+import Core.Reduce (reduce, reduceProgram, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, patVars, substExpr, isPrivateName, chainOpen, worldCapabilities)
 import Core.Eval (runInterpreted)
 import Core.FFIBridge (ffiHooks)
 import Core.Optimize (optimize)
 import Core.NativeCodegen (nativeCodegen)
 import Core.Builtins (runtimeBuiltinNames)
 import Core.Prim (binopNames)
-import Core.Prelude (preludeBindings, preludeSrc)
+import Core.Prelude (preludeBindings, preludeSrc, ffiNamespace)
 import Core.CHeader (parseCHeader, parseCHeaderInclude, CFunSig(..), CEnumConst(..))
 import Core.Remote (fetchRemote, hashFile, hashBytes, isURL, urlDirName, resolveURL)
 import Core.Package (isGitSpec, parseGitSpec, fetchPackage, packageEntry, packageRootOf)
 import Core.Deps (AddOpts(..), UpdateOpts(..), cmdAdd, cmdUpdate, pinImport)
-import Core.Version (version)
+import Core.Version (version, release, commit, featuresStamp)
 import Core.IR (exprToJSON)
 import Core.Doc (renderDoc)
-import Core.Api (ApiOpts(..), cmdApi)
+import Core.Api (ApiOpts(..), ApiEnv(..), cmdApi)
 import Core.Format (formatSource, sameProgram)
 import Core.LSP (Checker(..), runLsp)
 import Data.FileEmbed (embedFile)
@@ -293,8 +293,10 @@ updateParser = fmap CmdUpdate $ UpdateOpts
 
 apiParser :: Parser Command
 apiParser = fmap CmdApi $ ApiOpts
-  <$> some (argument str (metavar "TARGET [NEW]" <> help "A file or a package (github:owner/repo/path@tag); with NEW (a file, a package, or @tag), compare the two"))
+  <$> many (argument str (metavar "TARGET [NEW]" <> help "A file or a package (github:owner/repo/path@tag); with NEW (a file, a package, or @tag), compare the two"))
   <*> optional (strOption (long "since" <> metavar "TAG" <> help "Compare the file with the same file at this tag of its git repository (last: the newest release tag)"))
+  <*> switch (long "uses" <> help "List what of the compiler it uses (builtins, world capabilities, std names), and the oldest milang release it works with")
+  <*> switch (long "features" <> help "List this milang's features (what milang.features has)")
 
 -- | Resolve the C compiler. If explicitly specified via --cc, error if not
 -- found. Otherwise auto-detect from a prioritized list.
@@ -335,7 +337,7 @@ main = do
     CmdPin opts     -> cmdPin cc nc opts
     CmdAdd opts     -> cmdAdd nc opts
     CmdUpdate opts  -> cmdUpdate nc (checkProgramFile cc nc) opts
-    CmdApi opts     -> cmdApi nc opts
+    CmdApi opts     -> cmdApi nc apiEnv opts
     CmdDoc opts     -> cmdDoc opts
     CmdFmt opts     -> cmdFmt opts
     CmdLsp          -> runLsp Checker
@@ -463,11 +465,11 @@ injectPrelude True (Namespace bs) =
   -- cause infinite PE loops for mutually-recursive prelude functions).
   let preludeBind = Binding Doc "_prelude" [] specialPrelude Nothing
       spreadBind = Binding Value "..." [] (Name "_prelude") Nothing
-  in Namespace ([preludeBind, spreadBind] ++ [buildBinding] ++ bs)
+  in Namespace ([preludeBind, spreadBind] ++ [buildBinding, milangBinding] ++ bs)
 injectPrelude True e =
   let preludeBind = Binding Doc "_prelude" [] specialPrelude Nothing
       spreadBind = Binding Value "..." [] (Name "_prelude") Nothing
-  in Namespace ([preludeBind, spreadBind] ++ [buildBinding] ++ [mkBind "_main" e])
+  in Namespace ([preludeBind, spreadBind] ++ [buildBinding, milangBinding] ++ [mkBind "_main" e])
 injectPrelude False e = e
 
 -- | Compile-time build info record (target, os, arch)
@@ -477,6 +479,37 @@ buildBinding = mkBind "build" $ Record ""
   , mkBind "os"     (StringLit (T.pack os))
   , mkBind "arch"   (StringLit (T.pack arch))
   ]
+
+-- | The compiler, as code sees it at compile time: its version (0.1, or
+-- 0.1-3-g48bde76 between releases), the release that is from as numbers
+-- ([0, 1]), its commit, and its features: the names it provides (builtins,
+-- the prelude's, ffi.*, and the world's capabilities, world.fs.read.link),
+-- derived from what it has rather than kept as a list.
+milangBinding :: Binding
+milangBinding = mkBind "milang" $ Record ""
+  [ mkBind "version"  (StringLit (T.pack version))
+  , mkBind "release"  (ListLit (map IntLit release))
+  , mkBind "commit"   (StringLit (T.pack commit))
+  , mkBind "features" (ListLit (map StringLit milangFeatures))
+  ]
+
+-- | What milang api knows of compilers: this one, and each release's
+-- features (core/features/<version>.txt, written by milang api --features
+-- when the release is made)
+apiEnv :: ApiEnv
+apiEnv = featuresStamp `seq` ApiEnv milangFeatures version
+  [ (dropExtension f, Set.fromList (filter (not . T.null) (map T.strip (T.lines (TE.decodeUtf8 bs)))))
+  | (f, bs) <- $(embedDir "features"), takeExtension f == ".txt" ]
+
+milangFeatures :: [T.Text]
+milangFeatures = Set.toList $ Set.fromList $ filter (not . T.null) $
+  [ n | n <- Set.toList builtinNames ++ [ bindName b | b <- preludeBindings, bindDomain b `elem` [Value, Lazy] ]
+      , not ("_" `T.isPrefixOf` n) ]
+  ++ [ "ffi." <> bindName b | Namespace bs <- [ffiNamespace], b <- bs
+     , bindDomain b `elem` [Value, Lazy], not ("_" `T.isPrefixOf` bindName b) ]
+  ++ [ "world." <> T.intercalate "." path | (path, _) <- worldCapabilities ]
+  ++ [ T.pack m <> "." <> bindName b | (m, src) <- stdModules, Right (Namespace bs) <- [parseProgram m src], b <- bs
+     , bindDomain b `elem` [Value, Lazy], not ("_" `T.isPrefixOf` bindName b) ]
 
 -- | Special import "prelude": all prelude bindings + C builtin wrappers
 specialPrelude :: Expr
@@ -1598,6 +1631,7 @@ scriptHidden file expr = do
       _ -> Set.empty
     isInternal b = isShadowCopy (bindName b)
                 || (bindName b == "build" && bindBody b == bindBody buildBinding)
+                || (bindName b == "milang" && bindPos b == Nothing)  -- (the compiler's: a program's own has a position)
     isShadowCopy n = case T.stripPrefix "_S" n of
       Just rest -> let (ds, after) = T.span isDigit rest
                    in not (T.null ds) && "_" `T.isPrefixOf` after

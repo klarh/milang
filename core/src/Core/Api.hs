@@ -27,6 +27,9 @@ module Core.Api
   , overallBump
   , nextVersion
   , ApiOpts(..)
+  , ApiEnv(..)
+  , Uses(..)
+  , usesOfFile
   , cmdApi
   ) where
 
@@ -47,7 +50,7 @@ import Text.Megaparsec (errorBundlePretty)
 
 import Core.Syntax
 import Core.Parser (parseProgram)
-import Core.Package (isGitSpec, parseGitSpec, fetchPackage, packageEntry, majorKey, matchTag, releaseTags)
+import Core.Package (isGitSpec, parseGitSpec, fetchPackage, packageEntry, majorKey, matchTag, releaseTags, versionKey)
 
 -- | What a public name is
 data Sig
@@ -306,15 +309,170 @@ nextVersion b tag = case span (not . isDigit) tag of
 data ApiOpts = ApiOpts
   { apiTargets :: [String]       -- ^ one to show, two to compare
   , apiSince   :: Maybe String   -- ^ compare with this tag of the file's repository
+  , apiUses    :: Bool           -- ^ what of the compiler it uses, instead
+  , apiFeatures :: Bool          -- ^ list this compiler's features
   }
+
+-- | What milang api knows of compilers: this one's features and version,
+-- and the features of each release ([(version, features)])
+data ApiEnv = ApiEnv
+  { aeFeatures :: [T.Text]
+  , aeVersion  :: String
+  , aeReleases :: [(String, Set.Set T.Text)]
+  }
+
+-- | What of the compiler a package uses: the features it cannot do
+-- without, those it uses only when they are there (behind compiles or
+-- has), and the versions it asks for itself (compat.atLeast "0.2")
+data Uses = Uses
+  { usesRequired :: Set.Set T.Text
+  , usesOptional :: Set.Set T.Text
+  , usesAtLeast  :: [String]
+  } deriving (Show)
+
+-- | The compiler features a module (and the modules of its package it
+-- imports) uses. A feature is a builtin or prelude name (toFloat), an ffi
+-- function (ffi.accessor), a world capability (world.fs.read.link) or a
+-- std module's name (std/list.take). A use is optional in what a
+-- compiles #(...) tests and in the branch an if takes when such a test
+-- (or a has "feature") holds.
+usesOfFile :: [T.Text] -> FilePath -> FilePath -> IO (Either String Uses)
+usesOfFile features root file = do
+  rootC <- canonicalizePath root
+  seen <- newIORef Set.empty
+  let go f = do
+        fc <- canonicalizePath f
+        visited <- readIORef seen
+        if Set.member fc visited then pure (Right []) else do
+          modifyIORef seen (Set.insert fc)
+          src <- TIO.readFile fc
+          case parseProgram fc src of
+            Left err -> pure (Left (errorBundlePretty err))
+            Right prog -> do
+              let bs = case prog of { Namespace xs -> xs; _ -> [] }
+                  locals = [ p | b <- bs, Just (ImportLocal p) <- [importOf (bindBody b)] ]
+                  here = moduleUses bs
+              rest <- mapM (\p -> do
+                         let target = if isAbsolute p then p else takeDirectory fc </> p
+                         ok <- doesFileExist target
+                         tc <- if ok then canonicalizePath target else pure target
+                         if ok && rootC `isPrefixOf` tc then go tc else pure (Right [])) locals
+              pure (concat . (here :) <$> sequence rest)
+  r <- go file
+  pure $ fmap summarize r
+  where
+    featureSet = Set.fromList features
+    summarize us =
+      let named = [ (n', opt) | (n, opt) <- us, Just n' <- [asFeature n] ]
+          req = Set.fromList [ n | (n, False) <- named ]
+          opt = Set.fromList [ n | (n, True) <- named ] `Set.difference` req
+      in Uses req opt (nub [ T.unpack (T.drop (T.length atLeastMark) n) | (n, _) <- us, atLeastMark `T.isPrefixOf` n ])
+    -- a use as the feature it is: a world chain as the capability it
+    -- reaches (world.io.println "x" uses world.io.println), names this
+    -- compiler does not have kept if they look like the compiler's
+    -- (world.*, std/*, ffi.*), dropped otherwise (they are the package's)
+    asFeature n
+      | atLeastMark `T.isPrefixOf` n = Nothing
+      | Set.member n featureSet = Just n
+      | "world." `T.isPrefixOf` n =
+          case [ f | f <- features, "world." `T.isPrefixOf` f, f == n || (f <> ".") `T.isPrefixOf` n ] of
+            (f : _) -> Just f
+            [] | any ((n <> ".") `T.isPrefixOf`) features -> Nothing   -- (a part of the world: world.io)
+               | otherwise -> Just n
+      | any (`T.isPrefixOf` n) ["std/", "ffi."] = Just n
+      | otherwise = Nothing
+
+atLeastMark :: T.Text
+atLeastMark = "\0atLeast "
+
+-- | The uses in one module's bindings: (name, optional)
+moduleUses :: [Binding] -> [(T.Text, Bool)]
+moduleUses bs =
+  let top = Set.fromList [ bindName b | b <- bs, bindDomain b `elem` [Value, Lazy] ]
+      -- names bound to a std module: x = import "std/list", and the
+      -- _destruct_ ones {take} = import "std/list" makes
+      aliases = Map.fromList [ (bindName b, p) | b <- bs, Import p <- [bindBody b], "std/" `T.isPrefixOf` p ]
+      bound = Set.difference top (Map.keysSet aliases)
+  in concat [ exprUses aliases (Set.union bound (Set.fromList (bindParams b))) False (bindBody b)
+            | b <- bs, bindDomain b `elem` [Value, Lazy] ]
+
+exprUses :: Map.Map T.Text T.Text -> Set.Set T.Text -> Bool -> Expr -> [(T.Text, Bool)]
+exprUses aliases = go
+  where
+    go bound opt e = case e of
+      Name n | Set.member n bound -> []
+             | otherwise -> [(n, opt)]
+      -- compiles #(x): what x uses is tested for, not needed
+      App (Name "compiles") q | not (Set.member "compiles" bound) -> go bound True q
+      -- if (a test for a feature) a b: a uses it only when it is there
+      App (App (App (Name "if") c) t) f | not (Set.member "if" bound), isTest bound c ->
+        go bound True c ++ go bound True t ++ go bound opt f
+      -- has "feature", feature "feature", atLeast "0.2" (compat's)
+      App fn (StringLit lit) | Just w <- calleeName fn, w `elem` ["has", "feature", "atLeast"] ->
+        go bound opt fn ++ case w of
+          "has" -> [(lit, True)]
+          "feature" -> [(lit, opt)]
+          _ -> [(atLeastMark <> lit, opt)]
+      FieldAccess _ _ | Just (Name r, path) <- chain e -> rooted bound opt r path
+      Lam p b -> go (Set.insert (lamName p) bound) opt b
+      Case sc alts -> go bound opt sc ++ concat
+        [ maybe [] (go b' opt) g ++ go b' opt body
+        | Alt p g body <- alts, let b' = Set.union bound (patVarsOf p) ]
+      With body bs -> block bound opt bs body
+      Namespace bs -> block bound opt bs (IntLit 0)
+      Record _ bs -> concat [ go (Set.union bound (Set.fromList (bindParams b))) opt (bindBody b) | b <- bs ]
+      _ -> concatMap (go bound opt) (exprChildren e)
+    block bound opt bs body =
+      let bound' = Set.union bound (Set.fromList (map bindName bs))
+      in go bound' opt body ++ concat [ go (Set.union bound' (Set.fromList (bindParams b))) opt (bindBody b) | b <- bs ]
+    rooted bound opt r path
+      -- (world and ffi by those names, also as parameters: main world,
+      -- an annotate hook's ffi)
+      | r == "world" = [("world." <> T.intercalate "." path, opt)]
+      | r == "ffi" = [("ffi." <> head path, opt)]
+      | Set.member r bound = []
+      | Just m <- Map.lookup r aliases = [(m <> "." <> head path, opt)]
+      | otherwise = [(r, opt)]
+    chain ex = case ex of
+      FieldAccess inner f -> Just (down inner [f])
+      _ -> Nothing
+      where down (FieldAccess i f) acc = down i (f : acc)
+            down root acc = (root, acc)
+    calleeName fn = case fn of
+      Name n -> Just n
+      FieldAccess _ n -> Just n
+      _ -> Nothing
+    isTest bound c = any (\x -> case x of
+        App (Name "compiles") _ -> not (Set.member "compiles" bound)
+        App fn (StringLit _) -> calleeName fn == Just "has"
+        _ -> False) (subExprs c)
+    subExprs x = x : concatMap subExprs (exprChildren x)
+    lamName p = maybe p id (T.stripPrefix "#" p)
+    patVarsOf p = case p of
+      PVar v -> Set.singleton v
+      PRec _ fs -> Set.unions [ patVarsOf q | (_, q) <- fs ]
+      PList ps r -> Set.unions (map patVarsOf ps) `Set.union` maybe Set.empty Set.singleton r
+      _ -> Set.empty
 
 -- | milang api TARGET: its public names. milang api OLD NEW, or
 -- milang api TARGET --since TAG: what changed, and the release that calls
 -- for. A target is a file, or a package (github:owner/repo/path@tag);
 -- NEW may be just @tag, for OLD's package at another tag. --since last
 -- compares with the newest release tag.
-cmdApi :: Bool -> ApiOpts -> IO ()
-cmdApi noCache opts = case (apiTargets opts, apiSince opts) of
+cmdApi :: Bool -> ApiEnv -> ApiOpts -> IO ()
+cmdApi _ env opts | apiFeatures opts = mapM_ (putStrLn . T.unpack) (aeFeatures env)
+cmdApi noCache env opts | apiUses opts = case apiTargets opts of
+  [t] -> withTargetFile noCache t $ \root file -> do
+    us <- usesOfFile (aeFeatures env) root file >>= either die' pure
+    let req = usesRequired us
+        list title xs = unless' (Set.null xs) $ do
+          putStrLn title
+          mapM_ (putStrLn . ("  " ++) . T.unpack) (Set.toList xs)
+    list "uses:" req
+    list "uses when there (behind compiles or has):" (usesOptional us)
+    putStrLn ("needs: " ++ minimumCompiler env us)
+  _ -> die' "--uses takes one target"
+cmdApi noCache _ opts = case (apiTargets opts, apiSince opts) of
   ([t], Nothing) -> withTarget t $ \_ es -> mapM_ (putStrLn . renderEntry) es
   ([t], Just tag) | not (isGitSpec t) -> do
     fileAbs <- makeAbsolute t
@@ -349,18 +507,7 @@ cmdApi noCache opts = case (apiTargets opts, apiSince opts) of
       report a b' (tagOf a) oldApi newApi
   _ -> die' "give one target to list its names, or two (or one and --since TAG) to compare them"
   where
-    withTarget t k
-      | isGitSpec t = do
-          gs <- either die' pure (parseGitSpec t)
-          (root, _) <- fetchPackage noCache Nothing gs >>= either die' pure
-          file <- packageEntry gs root >>= either die' pure
-          apiOfFile root file >>= either die' (k t)
-      | otherwise = do
-          fileAbs <- makeAbsolute t
-          exists <- doesFileExist fileAbs
-          unless' exists (die' ("no file " ++ t))
-          top <- gitTopOr (takeDirectory fileAbs)
-          apiOfFile top fileAbs >>= either die' (k t)
+    withTarget t k = withTargetFile noCache t $ \root file -> apiOfFile root file >>= either die' (k t)
     tagOf t = case break (== '@') t of
       (_, '@' : tag) | isGitSpec t -> Just tag
       _ -> Nothing
@@ -380,7 +527,47 @@ cmdApi noCache opts = case (apiTargets opts, apiSince opts) of
       (code, out, err) <- readProcessWithExitCode "git" (["-C", dir] ++ args) ""
       if code == ExitSuccess then pure out else die' ("git " ++ unwords args ++ ": " ++ err)
     trim = reverse . dropWhile (`elem` ("\n\r " :: String)) . reverse
-    unless' c act = if c then pure () else act
+
+-- | A target's root (its package, or the git repository of a file) and file
+withTargetFile :: Bool -> String -> (FilePath -> FilePath -> IO a) -> IO a
+withTargetFile noCache t k
+  | isGitSpec t = do
+      gs <- either die' pure (parseGitSpec t)
+      (root, _) <- fetchPackage noCache Nothing gs >>= either die' pure
+      file <- packageEntry gs root >>= either die' pure
+      k root file
+  | otherwise = do
+      fileAbs <- makeAbsolute t
+      exists <- doesFileExist fileAbs
+      if exists then pure () else die' ("no file " ++ t)
+      (code, out, _) <- readProcessWithExitCode "git" ["-C", takeDirectory fileAbs, "rev-parse", "--show-toplevel"] ""
+      let top = if code == ExitSuccess then reverse (dropWhile (`elem` ("\n\r " :: String)) (reverse out)) else takeDirectory fileAbs
+      k top fileAbs
+
+-- | The oldest release that has every feature a package needs (and is at
+-- least the versions it asks for), or what it needs that no release has
+minimumCompiler :: ApiEnv -> Uses -> String
+minimumCompiler env us =
+  let releases = sortOn (versionKey . fst) (aeReleases env)
+      asked = [ v | v <- usesAtLeast us ]
+      atLeastAsked (v, _) = all (\a -> versionKey v >= versionKey a) asked
+      fits (_, fs) = usesRequired us `Set.isSubsetOf` fs
+      current = Set.fromList (aeFeatures env)
+      notInRelease = case reverse releases of
+        ((_, fs) : _) -> Set.difference (usesRequired us) fs
+        [] -> usesRequired us
+  in case [ r | r <- releases, fits r, atLeastAsked r ] of
+       ((v, _) : _) -> "milang " ++ v ++ " or newer"
+       [] | not (usesRequired us `Set.isSubsetOf` current) ->
+              "features no milang has: " ++ intercalate ", " (map T.unpack (Set.toList (Set.difference (usesRequired us) current)))
+          | null releases -> "this milang (" ++ aeVersion env ++ "); there are no releases to compare with"
+          | otherwise ->
+              "a milang newer than " ++ fst (last releases) ++ " (this one, " ++ aeVersion env ++ ", has "
+              ++ (if Set.null notInRelease then "the versions it asks for: " ++ intercalate ", " asked
+                  else "what no release has yet: " ++ intercalate ", " (map T.unpack (Set.toList notInRelease))) ++ ")"
+
+unless' :: Bool -> IO () -> IO ()
+unless' c act = if c then pure () else act
 
 die' :: String -> IO a
 die' msg = hPutStrLn stderr ("error: " ++ msg) >> exitFailure

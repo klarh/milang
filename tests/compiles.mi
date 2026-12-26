@@ -1,0 +1,27 @@
+-- compiles #(expr): whether expr compiles here, at compile time
+m = import "lib/compiles_mod.mi"
+r = (a = 1)
+inc x = x + 1
+yn b = if b "yes" "no"
+
+-- a fallback for a capability or name that may not be there
+readLink world path = if (compiles #(world.fs.read.link)) "has fs.read.link" "no fs.read.link"
+fly world = if (compiles #(world.fs.read.fly)) (world.fs.read.fly 1) "no fs.read.fly"
+frob x = if (compiles #(frobnicate x)) (frobnicate x) (x + 1)
+half n = if (compiles #(2.0 * toFloat n)) (2.0 * toFloat n) (float n / 2.0)
+
+main world =
+  world.io.println ("bound name: " + yn (compiles #(inc 1)))
+  world.io.println ("unbound name: " + yn (compiles #(nope 1)))
+  world.io.println ("module name: " + yn (compiles #(m.take)))
+  world.io.println ("missing module name: " + yn (compiles #(m.tkae)))
+  world.io.println ("record field: " + yn (compiles #(r.a)))
+  world.io.println ("missing record field: " + yn (compiles #(r.b)))
+  world.io.println ("type mismatch: " + yn (compiles #(2.0 * toFloat 1)))
+  world.io.println ("types fit: " + yn (compiles #(2.0 * float 1)))
+  world.io.println ("parameter: " + yn ((\q -> compiles #(q + 1)) 3))
+  world.io.println ("local binder: " + yn (compiles #(\y -> y + 1)))
+  world.io.println (readLink world "x")
+  world.io.println (fly world)
+  world.io.println (toString (frob 1))
+  world.io.println (toString (half 3))

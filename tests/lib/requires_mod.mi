@@ -1,0 +1,6 @@
+{startsWith} = import "std/string"
+-- (folds at compile time: startsWith's slice is a builtin node there)
+version v = if (startsWith v "v") (slice v 1 (len v)) v
+require ok what =
+  missing = if ok [] [what]
+  if (len missing == 0) 0 (error ("needs " + version what))

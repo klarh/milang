@@ -1,0 +1,3 @@
+r = import "requires_mod.mi"
+_ = r.require (1 > 2) "v9.2"
+f x = x

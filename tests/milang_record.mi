@@ -1,0 +1,10 @@
+-- milang: the compiler as code sees it at compile time
+yn b = if b "yes" "no"
+has f = any (\x -> x == f) milang.features
+main world =
+  world.io.println (yn (len milang.release >= 2))
+  world.io.println (yn (len milang.version > 0))
+  world.io.println (yn (has "world.fs.read.link"))
+  world.io.println (yn (has "ffi.accessor"))
+  world.io.println (yn (has "toFloat"))
+  world.io.println (yn (has "world.fs.read.fly"))

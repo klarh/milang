@@ -1,0 +1,14 @@
+bound name: yes
+unbound name: no
+module name: yes
+missing module name: no
+record field: yes
+missing record field: no
+type mismatch: no
+types fit: yes
+parameter: yes
+local binder: yes
+has fs.read.link
+no fs.read.fly
+2
+1.5

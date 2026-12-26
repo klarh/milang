@@ -18,7 +18,9 @@ Builds a small git repository with tags and checks that
   * milang update compiles the project against the new versions and leaves
     an import that breaks it as it was (and updates the others);
   * milang api lists a package's names and compares two versions, with the
-    release the change calls for, between tags or since a tag.
+    release the change calls for, between tags or since a tag; --uses lists
+    what of the compiler a module uses (what it tests for with compiles
+    apart), with the oldest release it works with.
 
 Usage: python tests/package_imports.py -m path/to/milang [--cc gcc]
 Needs git on PATH.
@@ -283,6 +285,26 @@ def test_api(e):
     assert rc == 0 and "no change to the public names" in out and "release: patch (lib-1.1 -> lib-1.1.1)" in out, out + err
 
 
+def test_api_uses(e):
+    d = os.path.join(e.root, "usesrepo")
+    write(os.path.join(d, "u", "u.mi"),
+          'h = import "helper.mi"\n'
+          '{take} = import "std/list"\n'
+          'half n = 2.0 * float n\n'
+          'link world p = if (compiles #(world.fs.read.fly)) (world.fs.read.fly p) (h.first (take 1 [p]))\n'
+          'main world = world.io.println (toString (half 1))\n')
+    write(os.path.join(d, "u", "helper.mi"), 'first xs = default "" (head xs)\n')
+    rc, out, err = e.run("api", "--uses", os.path.join(d, "u", "u.mi"))
+    assert rc == 0, out + err
+    req, opt = out.split("uses when there")
+    for name in ("float", "head", "default", "std/list.take", "world.io.println"):
+        assert "  " + name + "\n" in req, name + " not in the uses:\n" + out
+    assert "world.fs.read.fly" in opt and "world.fs.read.fly" not in req, out
+    assert "needs: " in out, out
+    rc, out, err = e.run("api", "--features")
+    assert rc == 0 and "world.fs.read.link\n" in out and "std/list.take\n" in out, out[:500] + err
+
+
 def main():
     args = parser.parse_args()
     milang = os.path.abspath(args.milang) if os.path.sep in args.milang else args.milang
@@ -304,6 +326,7 @@ def main():
         ("milang add and milang update", test_add_update),
         ("milang update compiles the project", test_update_check),
         ("milang api", test_api),
+        ("milang api --uses", test_api_uses),
     ]
     failed = 0
     try:

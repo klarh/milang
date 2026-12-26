@@ -20,6 +20,7 @@ This page collects practical tips for building Milang programs and the documenta
   - `milang pin file.mi` — add sha256 pins to URL imports
   - `milang add PACKAGE` / `milang update` — keep `deps.mi`'s package imports (see [Imports](../language/imports.md#keeping-dependencies))
   - `milang api file.mi --since last` — what changed in a module's public names since its last release, and the release that calls for (see [Releasing a package](../language/imports.md#releasing-a-package))
+  - `milang api --uses file.mi` — what of the compiler a module uses, and the oldest milang release it works with (see [The Compiler, from Code](../language/compiler.md))
   - `milang --no-ffi run file.mi` / `milang --no-remote-ffi run file.mi` — refuse C FFI imports everywhere / in remote modules
   - `milang repl` — interactive REPL
 
