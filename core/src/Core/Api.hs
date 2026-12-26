@@ -433,13 +433,27 @@ exprUses aliases special = go
       _ -> go bound opt arg
     block bound opt bs body =
       let bound' = Set.union bound (Set.fromList (map bindName bs))
-      in go bound' opt body ++ concat [ go (Set.union bound' (Set.fromList (bindParams b))) opt (bindBody b) | b <- bs ]
+          -- (a name for a part of the world, pr = world.process: pr.spawn
+          -- is world.process.spawn)
+          worldNames = [ (bindName b, p) | b <- bs, null (bindParams b)
+                       , Just p <- [worldPath bound (bindBody b)] ]
+          go' = if null worldNames then go else
+                  exprUses (Map.union (Map.fromList [ (n, T.intercalate "." ("world" : p)) | (n, p) <- worldNames ]) aliases)
+                           special
+          bound'' = foldr Set.delete bound' (map fst worldNames)
+      in go' bound'' opt body ++ concat [ go' (Set.union bound'' (Set.fromList (bindParams b))) opt (bindBody b) | b <- bs ]
+    -- (world by that name, also as a parameter, as rooted takes it)
+    worldPath _ ex = case ex of
+      Name "world" | "world" `elem` special -> Just []
+      FieldAccess _ _ | Just (Name "world", path) <- chain ex, "world" `elem` special -> Just path
+      _ -> Nothing
     rooted bound opt r path
       -- (world and ffi by those names, also as parameters: main world,
       -- an annotate hook's ffi)
       | r == "world", r `elem` special = [("world." <> T.intercalate "." path, opt)]
       | r == "ffi", r `elem` special = [("ffi." <> head path, opt)]
       | Set.member r bound = []
+      | Just m <- Map.lookup r aliases, "world." `T.isPrefixOf` m || m == "world" = [(m <> "." <> T.intercalate "." path, opt)]
       | Just m <- Map.lookup r aliases = [(m <> "." <> head path, opt)]
       | otherwise = [(r, opt)]
     chain ex = case ex of
