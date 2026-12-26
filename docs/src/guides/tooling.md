@@ -151,6 +151,19 @@ Ensure your mdBook configuration registers the `mdbook-milang.py` preprocessor, 
 - Use `milang reduce --no-reduce` to inspect how the parser grouped expressions if you hit unexpected parse errors.
 
 
+## Releasing milang
+
+The version is `git describe` of the newest `vX.Y` tag (`core/gen-version.sh`
+writes it at each build: `0.1`, or `0.1-3-g48bde76` after it). For a
+release:
+
+1. `./milang api --features > core/features/X.Y.txt`, and commit it: what the
+   release provides, for `milang api --uses` to find the oldest release a
+   package works with.
+2. `git tag -a vX.Y`, then `make`: `milang --version` says `X.Y`.
+3. For the standard library, `milang api std/list.mi --since vPREVIOUS` (and
+   the others) says whether the release changes what code using it relies on.
+
 ## Quick checklist
 
 - `milang reduce --no-reduce` to verify parser grouping
