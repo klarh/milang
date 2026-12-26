@@ -10,7 +10,7 @@ Ok (value = (status = 3; stdout = out
 ))
 Ok (value = (status = 0; stdout = HELLO
 ; stderr = ))
-Ok (value = (status = 0; stdout = root
+Ok (value = (status = 0; stdout = in it
 hi there
 ; stderr = ))
 Ok (value = (status = 0; stdout = $HOME; *

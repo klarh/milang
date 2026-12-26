@@ -11,6 +11,10 @@ main world =
   -- run: no shell; status, stdout and stderr; stdin, cwd and env
   world.io.println (world.process.run (cmd = "sh"; args = ["-c", "echo out; echo err >&2; exit 3"]))
   world.io.println (world.process.run (cmd = "tr"; args = ["a-z", "A-Z"]; stdin = "hello\n"))
-  world.io.println (world.process.run (cmd = "sh"; args = ["-c", "[ \"$(pwd)\" = \"$(cd / && pwd)\" ] && echo root; echo \"$GREETING\""]; cwd = "/"; env = ["GREETING=hi there"]))
+  -- (a directory of its own: both backends run this test at once)
+  dir = "_world_process_" + toString (world.random.seed 0)
+  world.fs.write.mkdir dir
+  world.io.println (world.process.run (cmd = "sh"; args = ["-c", "[ \"$(basename \"$(pwd)\")\" = \"$DIR\" ] && echo in it; echo \"$GREETING\""]; cwd = dir; env = ["GREETING=hi there", "DIR=" + dir]))
+  world.fs.write.remove dir
   world.io.println (world.process.run (cmd = "echo"; args = ["$HOME;", "*"]))
   world.io.println (world.process.run (cmd = "milang-no-such-program"))
