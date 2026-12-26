@@ -301,6 +301,14 @@ def test_api_uses(e):
         assert "  " + name + "\n" in req, name + " not in the uses:\n" + out
     assert "world.fs.read.fly" in opt and "world.fs.read.fly" not in req, out
     assert "needs: " in out, out
+    # a module's own ffi (a C import) is not the compiler's ffi
+    write(os.path.join(d, "u", "c.mi"),
+          'ffi = import\' "c_ffi.h" (src = "c_ffi.c")\n'
+          'twice n = ffi.c_twice n\n')
+    write(os.path.join(d, "u", "c_ffi.h"), 'long c_twice(long n);\n')
+    write(os.path.join(d, "u", "c_ffi.c"), 'long c_twice(long n) { return 2 * n; }\n')
+    rc, out, err = e.run("api", "--uses", os.path.join(d, "u", "c.mi"))
+    assert rc == 0 and "ffi.c_twice" not in out and "no milang has" not in out, out + err
     rc, out, err = e.run("api", "--features")
     assert rc == 0 and "world.fs.read.link\n" in out and "std/list.take\n" in out, out[:500] + err
 

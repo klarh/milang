@@ -393,11 +393,14 @@ moduleUses bs =
       -- _destruct_ ones {take} = import "std/list" makes
       aliases = Map.fromList [ (bindName b, p) | b <- bs, Import p <- [bindBody b], "std/" `T.isPrefixOf` p ]
       bound = Set.difference top (Map.keysSet aliases)
-  in concat [ exprUses aliases (Set.union bound (Set.fromList (bindParams b))) False (bindBody b)
+      -- world and ffi are the compiler's, unless the module binds the
+      -- name itself (ffi = import' "x_ffi.h" ...)
+      special = [ r | r <- ["world", "ffi"], not (Set.member r top) ]
+  in concat [ exprUses aliases special (Set.union bound (Set.fromList (bindParams b))) False (bindBody b)
             | b <- bs, bindDomain b `elem` [Value, Lazy] ]
 
-exprUses :: Map.Map T.Text T.Text -> Set.Set T.Text -> Bool -> Expr -> [(T.Text, Bool)]
-exprUses aliases = go
+exprUses :: Map.Map T.Text T.Text -> [T.Text] -> Set.Set T.Text -> Bool -> Expr -> [(T.Text, Bool)]
+exprUses aliases special = go
   where
     go bound opt e = case e of
       Name n | Set.member n bound -> []
@@ -434,8 +437,8 @@ exprUses aliases = go
     rooted bound opt r path
       -- (world and ffi by those names, also as parameters: main world,
       -- an annotate hook's ffi)
-      | r == "world" = [("world." <> T.intercalate "." path, opt)]
-      | r == "ffi" = [("ffi." <> head path, opt)]
+      | r == "world", r `elem` special = [("world." <> T.intercalate "." path, opt)]
+      | r == "ffi", r `elem` special = [("ffi." <> head path, opt)]
       | Set.member r bound = []
       | Just m <- Map.lookup r aliases = [(m <> "." <> head path, opt)]
       | otherwise = [(r, opt)]
