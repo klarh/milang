@@ -314,7 +314,8 @@ static int milang_sys_run(char *const *argv, const char *cwd, char *const *env,
   for (char *const *a = argv; *a; a++) {
     const char *p = *a;
     if (a != argv) milang_sys_buf_add(&cl, " ", 1);
-    if (*p && !strpbrk(p, " \t\n\v\"")) { milang_sys_buf_add(&cl, p, strlen(p)); continue; }
+    /* (quoted too: wildcards, which MSYS programs would expand) */
+    if (*p && !strpbrk(p, " \t\n\v\"*?[]{}'")) { milang_sys_buf_add(&cl, p, strlen(p)); continue; }
     milang_sys_buf_add(&cl, "\"", 1);
     for (;;) {
       size_t bs = 0;

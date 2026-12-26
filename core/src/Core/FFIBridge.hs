@@ -224,7 +224,11 @@ ffiHooks cc args prog = case Map.toList (Map.fromList [(key e, e) | e <- cfuncti
     pure FFIHooks
       { ffiFunction = \e -> case Map.lookup (key e) index of
           Just mk -> Just <$> (mk >>= cToValue conv)
-          Nothing -> pure Nothing
+          Nothing
+            -- (left out of the library: an error only when it is called)
+            | Map.member (key e) (Map.fromList entries0) -> pure $ Just $ VFun (cfunName e) $ \_ ->
+                throwIO (MiError ("C function " <> cfunName e <> " is declared, but no library defines it"))
+            | otherwise -> pure Nothing
       , ffiGcManage = Just gc
       , ffiFinish = hFlush stdout >> bFinalizeAll b
       }
