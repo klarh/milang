@@ -407,12 +407,12 @@ exprUses aliases = go
       -- if (a test for a feature) a b: a uses it only when it is there
       App (App (App (Name "if") c) t) f | not (Set.member "if" bound), isTest bound c ->
         go bound True c ++ go bound True t ++ go bound opt f
-      -- has "feature", feature "feature", atLeast "0.2" (compat's)
+      -- compat's require [feature "x", atLeast "0.2", ...]: what it
+      -- requires; elsewhere (a test of (atLeast "0.2").ok, has "x") they
+      -- are tests, of what is used only when there
+      App fn arg | Just "require" <- calleeName fn -> go bound opt fn ++ required bound opt arg
       App fn (StringLit lit) | Just w <- calleeName fn, w `elem` ["has", "feature", "atLeast"] ->
-        go bound opt fn ++ case w of
-          "has" -> [(lit, True)]
-          "feature" -> [(lit, opt)]
-          _ -> [(atLeastMark <> lit, opt)]
+        go bound opt fn ++ [ (lit, True) | w /= "atLeast" ]
       FieldAccess _ _ | Just (Name r, path) <- chain e -> rooted bound opt r path
       Lam p b -> go (Set.insert (lamName p) bound) opt b
       Case sc alts -> go bound opt sc ++ concat
@@ -422,6 +422,12 @@ exprUses aliases = go
       Namespace bs -> block bound opt bs (IntLit 0)
       Record _ bs -> concat [ go (Set.union bound (Set.fromList (bindParams b))) opt (bindBody b) | b <- bs ]
       _ -> concatMap (go bound opt) (exprChildren e)
+    required bound opt arg = case arg of
+      ListLit rs -> concatMap (required bound opt) rs
+      App fn (StringLit lit) | Just "feature" <- calleeName fn -> go bound opt fn ++ [(lit, opt)]
+                             | Just "atLeast" <- calleeName fn -> go bound opt fn ++ [(atLeastMark <> lit, opt)]
+      App fn (ListLit rs) | Just "anyOf" <- calleeName fn -> go bound opt fn ++ concatMap (go bound True) rs
+      _ -> go bound opt arg
     block bound opt bs body =
       let bound' = Set.union bound (Set.fromList (map bindName bs))
       in go bound' opt body ++ concat [ go (Set.union bound' (Set.fromList (bindParams b))) opt (bindBody b) | b <- bs ]
@@ -562,9 +568,10 @@ minimumCompiler env us =
               "features no milang has: " ++ intercalate ", " (map T.unpack (Set.toList (Set.difference (usesRequired us) current)))
           | null releases -> "this milang (" ++ aeVersion env ++ "); there are no releases to compare with"
           | otherwise ->
-              "a milang newer than " ++ fst (last releases) ++ " (this one, " ++ aeVersion env ++ ", has "
-              ++ (if Set.null notInRelease then "the versions it asks for: " ++ intercalate ", " asked
-                  else "what no release has yet: " ++ intercalate ", " (map T.unpack (Set.toList notInRelease))) ++ ")"
+              "a milang newer than " ++ fst (last releases)
+              ++ (if Set.null notInRelease then " (it asks for " ++ intercalate ", " asked ++ ")"
+                  else " (this one, " ++ aeVersion env ++ ", has what no release has yet: "
+                       ++ intercalate ", " (map T.unpack (Set.toList notInRelease)) ++ ")")
 
 unless' :: Bool -> IO () -> IO ()
 unless' c act = if c then pure () else act
