@@ -119,7 +119,47 @@ countLines world text =
     Err {msg} = Err msg
 ```
 
-`run` is not yet available on Windows, where it returns `Err`.
+### Programs that keep running
+
+`spawn` starts a program and returns straight away, with a pipe to its
+standard input and one from its standard output (its standard error is
+the program's own). It takes the record `run` takes, without `stdin`, and
+gives `Ok` with a `Process`, or `Err msg`:
+
+```milang
+main world =
+  pr = world.process
+  (pr.spawn (cmd = "bc"; args = ["-q"])) ->
+    Ok {value} =
+      _ = pr.write value "2 ^ 64\n"
+      world.io.println (pr.readLine value)   -- Just "18446744073709551616"
+      pr.wait value                          -- 0: its input closed, it exits
+    Err {msg} = world.io.eprintln msg
+```
+
+| Function | Gives |
+|----------|-------|
+| `write p text` | `Ok 0`, or `Err msg` when it no longer reads its input |
+| `readLine p` | `Just line` (without the newline, or a `\r\n`), `Nothing` at the end of its output |
+| `read p n` | `Just` what it has written, up to `n` bytes, once there is some; `Nothing` at the end |
+| `closeInput p` | `0`: it sees the end of its input |
+| `wait p` | its exit status, once it exits (its input is closed first; what it writes meanwhile is kept for reading) |
+| `kill p` | `0`: it is asked to stop (`SIGTERM`; on Windows it is terminated) |
+
+`readLine`, `read` and `wait` also take `(process = p; timeout = seconds)`
+in place of `p`, and then give `Timeout` when the time passes first:
+
+```milang
+nextEvent world p = (world.process.readLine (process = p; timeout = 0.05)) ->
+  Just {val} = Event val
+  Nothing = Closed
+  Timeout = Idle
+```
+
+Tasks can share a `Process`: one can wait in `readLine` while another
+writes. A program still running when yours exits is stopped then: its
+input is closed and it is asked to stop, and killed if it has not after a
+second.
 
 ## Time
 

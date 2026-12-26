@@ -31,6 +31,7 @@ BOOLEAN NTAPI SystemFunction036(PVOID buffer, ULONG len);
 #include <poll.h>
 #include <signal.h>
 #include <sys/wait.h>
+#include <pthread.h>
 extern char **environ;
 #endif
 
@@ -283,6 +284,42 @@ static void milang_sys_buf_add(milang_sys_buf *b, const char *s, size_t n) {
   memcpy(b->buf + b->len, s, n); b->len += n; b->buf[b->len] = 0;
 }
 #ifdef _WIN32
+/* The command line for argv, each argument quoted as the C runtime parses it */
+static void milang_sys_win_cmdline(char *const *argv, milang_sys_buf *clp) {
+  for (char *const *a = argv; *a; a++) {
+    const char *p = *a;
+    if (a != argv) milang_sys_buf_add(clp, " ", 1);
+    /* (quoted too: wildcards, which MSYS programs would expand) */
+    if (*p && !strpbrk(p, " \t\n\v\"*?[]{}'")) { milang_sys_buf_add(clp, p, strlen(p)); continue; }
+    milang_sys_buf_add(clp, "\"", 1);
+    for (;;) {
+      size_t bs = 0;
+      while (*p == '\\') { p++; bs++; }
+      if (!*p) { for (size_t i = 0; i < bs * 2; i++) milang_sys_buf_add(clp, "\\", 1); break; }
+      if (*p == '"') { for (size_t i = 0; i < bs * 2 + 1; i++) milang_sys_buf_add(clp, "\\", 1); }
+      else { for (size_t i = 0; i < bs; i++) milang_sys_buf_add(clp, "\\", 1); }
+      milang_sys_buf_add(clp, p, 1); p++;
+    }
+    milang_sys_buf_add(clp, "\"", 1);
+  }
+}
+/* The environment block: the inherited one with env's names replaced */
+static void milang_sys_win_envblock(char *const *env, milang_sys_buf *eblkp) {
+  size_t nx = 0;
+  while (env[nx]) nx++;
+  char *cur = GetEnvironmentStringsA();
+  for (char *e = cur; e && *e; e += strlen(e) + 1) {
+    const char *eq = strchr(e + 1, '=');   /* (names like "=C:" start with '=') */
+    size_t nl = eq ? (size_t)(eq - e) : strlen(e);
+    int replaced = 0;
+    for (size_t j = 0; j < nx && !replaced; j++)
+      replaced = _strnicmp(env[j], e, nl) == 0 && env[j][nl] == '=';
+    if (!replaced) milang_sys_buf_add(eblkp, e, strlen(e) + 1);
+  }
+  if (cur) FreeEnvironmentStringsA(cur);
+  for (size_t j = 0; j < nx; j++) milang_sys_buf_add(eblkp, env[j], strlen(env[j]) + 1);
+  milang_sys_buf_add(eblkp, "", 1);   /* (the block ends with an empty string) */
+}
 typedef struct { HANDLE h; char *data; size_t len; milang_sys_buf buf; } milang_sys_pipe_job;
 static DWORD WINAPI milang_sys_pipe_writer(LPVOID arg) {
   milang_sys_pipe_job *j = (milang_sys_pipe_job *)arg;
@@ -303,48 +340,39 @@ static DWORD WINAPI milang_sys_pipe_reader(LPVOID arg) {
   return 0;
 }
 #endif
+#ifndef _WIN32
+/* The environment for a child: the inherited one with env's names replaced
+ * (NULL when env is NULL: the child inherits ours). The caller frees the
+ * array (not its strings). */
+static char **milang_sys_child_env(char *const *env) {
+  if (!env) return NULL;
+  size_t ne = 0, nx = 0;
+  while (environ[ne]) ne++;
+  while (env[nx]) nx++;
+  char **cenv = (char **)malloc((ne + nx + 1) * sizeof(char *));
+  size_t k = 0;
+  for (size_t i = 0; i < ne; i++) {
+    const char *eq = strchr(environ[i], '=');
+    size_t nl = eq ? (size_t)(eq - environ[i]) : strlen(environ[i]);
+    int replaced = 0;
+    for (size_t j = 0; j < nx && !replaced; j++)
+      replaced = strncmp(env[j], environ[i], nl) == 0 && env[j][nl] == '=';
+    if (!replaced) cenv[k++] = environ[i];
+  }
+  for (size_t j = 0; j < nx; j++) cenv[k++] = env[j];
+  cenv[k] = NULL;
+  return cenv;
+}
+#endif
 static int milang_sys_run(char *const *argv, const char *cwd, char *const *env,
                           const char *in, size_t inlen,
                           char **out, size_t *outlen, char **err, size_t *errlen,
                           int *status, const char **msg) {
   *out = NULL; *err = NULL; *outlen = 0; *errlen = 0; *status = -1;
 #ifdef _WIN32
-  /* the command line, each argument quoted as the C runtime parses it */
-  milang_sys_buf cl = {0};
-  for (char *const *a = argv; *a; a++) {
-    const char *p = *a;
-    if (a != argv) milang_sys_buf_add(&cl, " ", 1);
-    /* (quoted too: wildcards, which MSYS programs would expand) */
-    if (*p && !strpbrk(p, " \t\n\v\"*?[]{}'")) { milang_sys_buf_add(&cl, p, strlen(p)); continue; }
-    milang_sys_buf_add(&cl, "\"", 1);
-    for (;;) {
-      size_t bs = 0;
-      while (*p == '\\') { p++; bs++; }
-      if (!*p) { for (size_t i = 0; i < bs * 2; i++) milang_sys_buf_add(&cl, "\\", 1); break; }
-      if (*p == '"') { for (size_t i = 0; i < bs * 2 + 1; i++) milang_sys_buf_add(&cl, "\\", 1); }
-      else { for (size_t i = 0; i < bs; i++) milang_sys_buf_add(&cl, "\\", 1); }
-      milang_sys_buf_add(&cl, p, 1); p++;
-    }
-    milang_sys_buf_add(&cl, "\"", 1);
-  }
-  /* the environment block: the inherited one with env's names replaced */
-  milang_sys_buf eblk = {0};
-  if (env) {
-    size_t nx = 0;
-    while (env[nx]) nx++;
-    char *cur = GetEnvironmentStringsA();
-    for (char *e = cur; e && *e; e += strlen(e) + 1) {
-      const char *eq = strchr(e + 1, '=');   /* (names like "=C:" start with '=') */
-      size_t nl = eq ? (size_t)(eq - e) : strlen(e);
-      int replaced = 0;
-      for (size_t j = 0; j < nx && !replaced; j++)
-        replaced = _strnicmp(env[j], e, nl) == 0 && env[j][nl] == '=';
-      if (!replaced) milang_sys_buf_add(&eblk, e, strlen(e) + 1);
-    }
-    if (cur) FreeEnvironmentStringsA(cur);
-    for (size_t j = 0; j < nx; j++) milang_sys_buf_add(&eblk, env[j], strlen(env[j]) + 1);
-    milang_sys_buf_add(&eblk, "", 1);   /* (the block ends with an empty string) */
-  }
+  milang_sys_buf cl = {0}, eblk = {0};
+  milang_sys_win_cmdline(argv, &cl);
+  if (env) milang_sys_win_envblock(env, &eblk);
   SECURITY_ATTRIBUTES sa; sa.nLength = sizeof sa; sa.lpSecurityDescriptor = NULL; sa.bInheritHandle = TRUE;
   HANDLE inR = NULL, inW = NULL, outR = NULL, outW = NULL, errR = NULL, errW = NULL;
   if (!CreatePipe(&inR, &inW, &sa, 0) || !CreatePipe(&outR, &outW, &sa, 0) || !CreatePipe(&errR, &errW, &sa, 0)) {
@@ -410,24 +438,7 @@ static int milang_sys_run(char *const *argv, const char *cwd, char *const *env,
   fcntl(pfail[1], F_SETFD, FD_CLOEXEC);
   /* the child's environment, built here: between fork and exec the child
    * may only make async-signal-safe calls (the parent can have threads) */
-  char **cenv = NULL;
-  if (env) {
-    size_t ne = 0, nx = 0;
-    while (environ[ne]) ne++;
-    while (env[nx]) nx++;
-    cenv = (char **)malloc((ne + nx + 1) * sizeof(char *));
-    size_t k = 0;
-    for (size_t i = 0; i < ne; i++) {
-      const char *eq = strchr(environ[i], '=');
-      size_t nl = eq ? (size_t)(eq - environ[i]) : strlen(environ[i]);
-      int replaced = 0;
-      for (size_t j = 0; j < nx && !replaced; j++)
-        replaced = strncmp(env[j], environ[i], nl) == 0 && env[j][nl] == '=';
-      if (!replaced) cenv[k++] = environ[i];
-    }
-    for (size_t j = 0; j < nx; j++) cenv[k++] = env[j];
-    cenv[k] = NULL;
-  }
+  char **cenv = milang_sys_child_env(env);
   fflush(stdout); fflush(stderr);
   pid_t pid = fork();
   if (pid < 0) {
@@ -499,4 +510,386 @@ static int milang_sys_run(char *const *argv, const char *cwd, char *const *env,
   *out = ob.buf; *outlen = ob.len; *err = eb.buf; *errlen = eb.len;
   return 0;
 #endif
+}
+
+/* ── Programs that keep running (process.spawn) ──────────────────────────
+ *
+ * A table of the programs started, by id (from 1). Each has a pipe to its
+ * standard input and one from its standard output (its standard error is
+ * ours), and a buffer of output read but not yet taken. Reads take a
+ * timeout (seconds; < 0: none). What is still running when the program
+ * exits is stopped (atexit): its input closed, asked to stop, and killed if
+ * it has not after a second. */
+typedef struct {
+#ifdef _WIN32
+  HANDLE in, out, proc;
+  SRWLOCK inmu, outmu;   /* (writing and reading, separately: a task can
+                            write while another waits for output) */
+#else
+  int in, out;
+  pid_t pid;
+  pthread_mutex_t inmu, outmu;
+#endif
+  char *buf; size_t start, len, cap;   /* output read, from buf + start */
+  int eof, exited, status;
+} milang_sys_proc;
+
+static milang_sys_proc **milang_sys_procs = NULL;
+static int milang_sys_nprocs = 0;
+#ifdef _WIN32
+static SRWLOCK milang_sys_procs_mu = SRWLOCK_INIT;
+#define MILANG_SYS_TABLE_LOCK() AcquireSRWLockExclusive(&milang_sys_procs_mu)
+#define MILANG_SYS_TABLE_UNLOCK() ReleaseSRWLockExclusive(&milang_sys_procs_mu)
+#define MILANG_SYS_PROC_LOCK(p, m) AcquireSRWLockExclusive(&(p)->m)
+#define MILANG_SYS_PROC_UNLOCK(p, m) ReleaseSRWLockExclusive(&(p)->m)
+#else
+static pthread_mutex_t milang_sys_procs_mu = PTHREAD_MUTEX_INITIALIZER;
+#define MILANG_SYS_TABLE_LOCK() pthread_mutex_lock(&milang_sys_procs_mu)
+#define MILANG_SYS_TABLE_UNLOCK() pthread_mutex_unlock(&milang_sys_procs_mu)
+#define MILANG_SYS_PROC_LOCK(p, m) pthread_mutex_lock(&(p)->m)
+#define MILANG_SYS_PROC_UNLOCK(p, m) pthread_mutex_unlock(&(p)->m)
+#endif
+
+static milang_sys_proc *milang_sys_proc_get(int id) {
+  milang_sys_proc *p = NULL;
+  MILANG_SYS_TABLE_LOCK();
+  if (id >= 1 && id <= milang_sys_nprocs) p = milang_sys_procs[id - 1];
+  MILANG_SYS_TABLE_UNLOCK();
+  return p;
+}
+
+/* Whether the program has exited (recording its status); does not wait */
+static int milang_sys_proc_poll_exit(milang_sys_proc *p) {
+  if (p->exited) return 1;
+#ifdef _WIN32
+  if (WaitForSingleObject(p->proc, 0) != WAIT_OBJECT_0) return 0;
+  DWORD code = 0; GetExitCodeProcess(p->proc, &code);
+  p->status = (int)code;
+#else
+  int ws = 0;
+  pid_t r = waitpid(p->pid, &ws, WNOHANG);
+  if (r == 0 || (r < 0 && errno == EINTR)) return 0;
+  p->status = r < 0 ? -1 : WIFEXITED(ws) ? WEXITSTATUS(ws) : WIFSIGNALED(ws) ? 128 + WTERMSIG(ws) : -1;
+#endif
+  p->exited = 1;
+  return 1;
+}
+
+static void milang_sys_proc_cleanup(void);
+
+/* Start argv[0] with arguments argv[1..], in cwd (or ours) with env added
+ * to our environment (see milang_sys_run). 0 with *id set, or -1 with a
+ * static message in *msg. */
+static int milang_sys_spawn(char *const *argv, const char *cwd, char *const *env,
+                            int *id, long long *pidout, const char **msg) {
+  milang_sys_proc *p = (milang_sys_proc *)calloc(1, sizeof *p);
+#ifdef _WIN32
+  milang_sys_buf cl = {0}, eblk = {0};
+  milang_sys_win_cmdline(argv, &cl);
+  if (env) milang_sys_win_envblock(env, &eblk);
+  SECURITY_ATTRIBUTES sa; sa.nLength = sizeof sa; sa.lpSecurityDescriptor = NULL; sa.bInheritHandle = TRUE;
+  HANDLE inR = NULL, inW = NULL, outR = NULL, outW = NULL;
+  if (!CreatePipe(&inR, &inW, &sa, 0) || !CreatePipe(&outR, &outW, &sa, 0)) {
+    HANDLE hs[4] = { inR, inW, outR, outW };
+    for (int i = 0; i < 4; i++) if (hs[i]) CloseHandle(hs[i]);
+    free(cl.buf); free(eblk.buf); free(p);
+    *msg = "cannot create pipe"; return -1;
+  }
+  SetHandleInformation(inW, HANDLE_FLAG_INHERIT, 0);
+  SetHandleInformation(outR, HANDLE_FLAG_INHERIT, 0);
+  STARTUPINFOA si; memset(&si, 0, sizeof si); si.cb = sizeof si;
+  si.dwFlags = STARTF_USESTDHANDLES; si.hStdInput = inR; si.hStdOutput = outW;
+  si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+  PROCESS_INFORMATION pi; memset(&pi, 0, sizeof pi);
+  fflush(stdout); fflush(stderr);
+  BOOL started = CreateProcessA(NULL, cl.buf, NULL, NULL, TRUE, 0, eblk.buf, cwd, &si, &pi);
+  DWORD lasterr = started ? 0 : GetLastError();
+  CloseHandle(inR); CloseHandle(outW);
+  free(cl.buf); free(eblk.buf);
+  if (!started) {
+    CloseHandle(inW); CloseHandle(outR); free(p);
+    *msg = lasterr == ERROR_DIRECTORY ? "cannot change to the working directory"
+         : "cannot run the program (not found?)";
+    return -1;
+  }
+  CloseHandle(pi.hThread);
+  p->in = inW; p->out = outR; p->proc = pi.hProcess;
+  InitializeSRWLock(&p->inmu); InitializeSRWLock(&p->outmu);
+  *pidout = (long long)pi.dwProcessId;
+#else
+  int pin[2], pout[2], pfail[2];
+  if (pipe(pin) != 0) { free(p); *msg = "cannot create pipe"; return -1; }
+  if (pipe(pout) != 0) { close(pin[0]); close(pin[1]); free(p); *msg = "cannot create pipe"; return -1; }
+  if (pipe(pfail) != 0) {
+    close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]); free(p);
+    *msg = "cannot create pipe"; return -1;
+  }
+  /* (our ends are not inherited by this program or any started later: a
+   * later one holding this one's input open would keep it from ending) */
+  fcntl(pin[1], F_SETFD, FD_CLOEXEC);
+  fcntl(pout[0], F_SETFD, FD_CLOEXEC);
+  fcntl(pfail[1], F_SETFD, FD_CLOEXEC);
+  fcntl(pin[1], F_SETFL, fcntl(pin[1], F_GETFL) | O_NONBLOCK);
+  char **cenv = milang_sys_child_env(env);
+  fflush(stdout); fflush(stderr);
+  pid_t pid = fork();
+  if (pid < 0) {
+    close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]);
+    close(pfail[0]); close(pfail[1]); free(cenv); free(p);
+    *msg = "cannot fork"; return -1;
+  }
+  if (pid == 0) {
+    dup2(pin[0], 0); dup2(pout[1], 1);
+    close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]); close(pfail[0]);
+    int code = 0;
+    if (cwd && chdir(cwd) != 0) code = 1;
+    if (!code && cenv) environ = cenv;
+    if (!code) { execvp(argv[0], argv); code = 2; }
+    (void)!write(pfail[1], &code, sizeof code);
+    _exit(127);
+  }
+  close(pin[0]); close(pout[1]); close(pfail[1]);
+  free(cenv);
+  int failcode = 0;
+  ssize_t fr;
+  while ((fr = read(pfail[0], &failcode, sizeof failcode)) < 0 && errno == EINTR) {}
+  close(pfail[0]);
+  if (fr == (ssize_t)sizeof failcode) {
+    int ws;
+    while (waitpid(pid, &ws, 0) < 0 && errno == EINTR) {}
+    close(pin[1]); close(pout[0]); free(p);
+    *msg = failcode == 1 ? "cannot change to the working directory" : "cannot run the program (not found?)";
+    return -1;
+  }
+  p->in = pin[1]; p->out = pout[0]; p->pid = pid;
+  pthread_mutex_init(&p->inmu, NULL); pthread_mutex_init(&p->outmu, NULL);
+  *pidout = (long long)pid;
+#endif
+  MILANG_SYS_TABLE_LOCK();
+  if (milang_sys_nprocs == 0) atexit(milang_sys_proc_cleanup);
+  milang_sys_procs = (milang_sys_proc **)realloc(milang_sys_procs, (size_t)(milang_sys_nprocs + 1) * sizeof *milang_sys_procs);
+  milang_sys_procs[milang_sys_nprocs++] = p;
+  *id = milang_sys_nprocs;
+  MILANG_SYS_TABLE_UNLOCK();
+  return 0;
+}
+
+/* Write data to the program's input, waiting up to timeout seconds (< 0:
+ * no limit; 0: only what fits at once). 0 once all is written, 2 on
+ * timeout with *written set to what was, -1 with *msg. (Unix: the pipe is
+ * non-blocking, so the interpreter's tasks can take turns; on Windows a
+ * write waits until it fits.) */
+static int milang_sys_proc_write(int id, const char *data, size_t len, double timeout,
+                                 size_t *written, const char **msg) {
+  milang_sys_proc *p = milang_sys_proc_get(id);
+  *written = 0;
+  if (!p) { *msg = "no such process"; return -1; }
+  int rc = 0;
+  MILANG_SYS_PROC_LOCK(p, inmu);
+#ifdef _WIN32
+  (void)timeout;
+  if (!p->in) { *msg = "its input is closed"; rc = -1; }
+  size_t done = 0;
+  while (rc == 0 && done < len) {
+    DWORD w = 0, chunk = len - done > 65536 ? 65536 : (DWORD)(len - done);
+    if (!WriteFile(p->in, data + done, chunk, &w, NULL)) { *msg = "it is no longer reading its input"; rc = -1; }
+    done += w;
+  }
+#else
+  if (p->in < 0) { *msg = "its input is closed"; rc = -1; }
+  double deadline = timeout < 0 ? -1 : milang_sys_time_monotonic() + timeout;
+  /* writing to a program that exited must not kill us with SIGPIPE */
+  struct sigaction ign, old;
+  memset(&ign, 0, sizeof ign); ign.sa_handler = SIG_IGN; sigemptyset(&ign.sa_mask);
+  sigaction(SIGPIPE, &ign, &old);
+  size_t done = 0;
+  while (rc == 0 && done < len) {
+    ssize_t w = write(p->in, data + done, len - done);
+    if (w > 0) { done += (size_t)w; continue; }
+    if (w < 0 && errno == EINTR) continue;
+    if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) { *msg = "it is no longer reading its input"; rc = -1; break; }
+    /* (full: wait for room, up to the deadline) */
+    int ms = -1;
+    if (deadline >= 0) {
+      double left = deadline - milang_sys_time_monotonic();
+      if (left <= 0) { rc = 2; break; }
+      ms = (int)(left * 1000.0) + 1;
+    }
+    struct pollfd fd; fd.fd = p->in; fd.events = POLLOUT; fd.revents = 0;
+    if (poll(&fd, 1, ms) == 0) { rc = 2; break; }
+  }
+  sigaction(SIGPIPE, &old, NULL);
+#endif
+  *written = done;
+  MILANG_SYS_PROC_UNLOCK(p, inmu);
+  return rc;
+}
+
+static void milang_sys_proc_close_input_locked(milang_sys_proc *p) {
+#ifdef _WIN32
+  if (p->in) { CloseHandle(p->in); p->in = NULL; }
+#else
+  if (p->in >= 0) { close(p->in); p->in = -1; }
+#endif
+}
+
+/* Read more output into the buffer, waiting until the deadline (a
+ * monotonic time; < 0: none). 1: read some, 0: end of output, 2: timeout */
+static int milang_sys_proc_fill(milang_sys_proc *p, double deadline) {
+  if (p->eof) return 0;
+  char tmp[65536];
+#ifdef _WIN32
+  for (;;) {
+    DWORD avail = 0;
+    if (!PeekNamedPipe(p->out, NULL, 0, NULL, &avail, NULL)) { p->eof = 1; return 0; }
+    if (avail > 0 || deadline < 0) {
+      DWORD r = 0, want = avail > 0 && avail < sizeof tmp ? avail : (DWORD)sizeof tmp;
+      if (!ReadFile(p->out, tmp, want, &r, NULL) || r == 0) { p->eof = 1; return 0; }
+      milang_sys_buf b = { p->buf, p->len + p->start, p->cap };
+      milang_sys_buf_add(&b, tmp, r);
+      p->buf = b.buf; p->cap = b.cap; p->len = b.len - p->start;
+      return 1;
+    }
+    if (milang_sys_time_monotonic() >= deadline) return 2;
+    Sleep(2);
+  }
+#else
+  for (;;) {
+    int ms = -1;
+    if (deadline >= 0) {
+      double left = deadline - milang_sys_time_monotonic();
+      ms = left <= 0 ? 0 : (int)(left * 1000.0) + 1;
+    }
+    struct pollfd fd; fd.fd = p->out; fd.events = POLLIN; fd.revents = 0;
+    int pr = poll(&fd, 1, ms);
+    if (pr < 0) { if (errno == EINTR) continue; p->eof = 1; return 0; }
+    if (pr == 0) return 2;
+    ssize_t r = read(p->out, tmp, sizeof tmp);
+    if (r < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+    if (r <= 0) { p->eof = 1; return 0; }
+    milang_sys_buf b = { p->buf, p->len + p->start, p->cap };
+    milang_sys_buf_add(&b, tmp, (size_t)r);
+    p->buf = b.buf; p->cap = b.cap; p->len = b.len - p->start;
+    return 1;
+  }
+#endif
+}
+
+/* Take output: a line (line != 0: up to a newline, which is dropped, as is a
+ * \r before it; the rest at the end of output), or what is there, up to max
+ * bytes, once there is some. Waits up to timeout seconds (< 0: no limit).
+ * 1 with *out (malloc'd) and *outlen, 0 at the end of output, 2 on timeout,
+ * -1 when there is no such process. */
+static int milang_sys_proc_read(int id, int line, size_t max, double timeout,
+                                char **out, size_t *outlen) {
+  milang_sys_proc *p = milang_sys_proc_get(id);
+  if (!p) return -1;
+  double deadline = timeout < 0 ? -1 : milang_sys_time_monotonic() + timeout;
+  int rc;
+  MILANG_SYS_PROC_LOCK(p, outmu);
+  size_t scanned = 0;
+  for (;;) {
+    char *s = p->buf ? p->buf + p->start : NULL;
+    size_t take = 0, drop = 0;
+    if (line) {
+      char *nl = p->len > scanned ? memchr(s + scanned, '\n', p->len - scanned) : NULL;
+      if (nl) { take = (size_t)(nl - s); drop = 1; }
+      else if (p->eof && p->len > 0) take = p->len;
+      else scanned = p->len;
+    } else if (p->len > 0) take = p->len < max ? p->len : max;
+    if (take > 0 || drop > 0) {
+      size_t n = take;
+      if (line && drop && n > 0 && s[n - 1] == '\r') n--;
+      *out = (char *)malloc(n + 1);
+      memcpy(*out, s, n); (*out)[n] = 0; *outlen = n;
+      p->start += take + drop; p->len -= take + drop;
+      if (p->len == 0) p->start = 0;
+      rc = 1; break;
+    }
+    if (p->eof) { rc = 0; break; }
+    int f = milang_sys_proc_fill(p, deadline);
+    if (f == 2) { rc = 2; break; }
+  }
+  MILANG_SYS_PROC_UNLOCK(p, outmu);
+  return rc;
+}
+
+/* Close the program's input (it sees the end of its input). */
+static int milang_sys_proc_close_input(int id) {
+  milang_sys_proc *p = milang_sys_proc_get(id);
+  if (!p) return -1;
+  MILANG_SYS_PROC_LOCK(p, inmu);
+  milang_sys_proc_close_input_locked(p);
+  MILANG_SYS_PROC_UNLOCK(p, inmu);
+  return 0;
+}
+
+/* Close its input and wait for it to exit, up to timeout seconds (< 0: no
+ * limit), keeping what it writes meanwhile for later reads. 1 with *status
+ * (its exit code; 128 + n when killed by signal n), 2 on timeout, -1 when
+ * there is no such process. */
+static int milang_sys_proc_wait(int id, double timeout, int *status) {
+  milang_sys_proc *p = milang_sys_proc_get(id);
+  if (!p) return -1;
+  double deadline = timeout < 0 ? -1 : milang_sys_time_monotonic() + timeout;
+  int rc;
+  MILANG_SYS_PROC_LOCK(p, inmu);
+  milang_sys_proc_close_input_locked(p);
+  MILANG_SYS_PROC_UNLOCK(p, inmu);
+  MILANG_SYS_PROC_LOCK(p, outmu);
+  for (;;) {
+    if (milang_sys_proc_poll_exit(p)) { *status = p->status; rc = 1; break; }
+    double now = milang_sys_time_monotonic();
+    if (!p->eof) {
+      /* (reading what it writes, so it cannot block on a full pipe) */
+      double step = now + 0.05;
+      if (milang_sys_proc_fill(p, deadline >= 0 && deadline < step ? deadline : step) == 1) continue;
+    } else if (deadline < 0 || now < deadline) {
+      milang_sys_sleep(0.005);
+    }
+    if (deadline >= 0 && milang_sys_time_monotonic() >= deadline) {
+      if (milang_sys_proc_poll_exit(p)) { *status = p->status; rc = 1; } else rc = 2;
+      break;
+    }
+  }
+  MILANG_SYS_PROC_UNLOCK(p, outmu);
+  return rc;
+}
+
+/* Ask the program to stop (SIGTERM; on Windows, terminate it). */
+static int milang_sys_proc_kill(int id) {
+  milang_sys_proc *p = milang_sys_proc_get(id);
+  if (!p) return -1;
+  /* (without its lock: a read in another task may be holding it) */
+  if (p->exited) return 0;
+#ifdef _WIN32
+  TerminateProcess(p->proc, 1);
+#else
+  kill(p->pid, SIGTERM);
+#endif
+  return 0;
+}
+
+/* At exit: stop every program still running. */
+static void milang_sys_proc_cleanup(void) {
+  int n = milang_sys_nprocs;
+  for (int i = 0; i < n; i++) {
+    milang_sys_proc *p = milang_sys_procs[i];
+    if (p->exited || milang_sys_proc_poll_exit(p)) continue;
+    milang_sys_proc_close_input_locked(p);
+#ifdef _WIN32
+    TerminateProcess(p->proc, 1);
+    WaitForSingleObject(p->proc, 1000);
+#else
+    kill(p->pid, SIGTERM);
+    double until = milang_sys_time_monotonic() + 1.0;
+    while (!milang_sys_proc_poll_exit(p) && milang_sys_time_monotonic() < until) milang_sys_sleep(0.005);
+    if (!p->exited) {
+      kill(p->pid, SIGKILL);
+      int ws;
+      while (waitpid(p->pid, &ws, 0) < 0 && errno == EINTR) {}
+      p->exited = 1;
+    }
+#endif
+  }
 }

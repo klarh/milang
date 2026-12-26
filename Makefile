@@ -20,6 +20,9 @@ GHC_OPTIONS:=-Wall -O2 ${DYNAMIC_${DYNAMIC}}
 
 all:
 	@sh core/gen-version.sh core/src/Core/Version.hs
+	@# (cbits/milang_prim.c includes runtime/milang_sys.c, which cabal does not
+	@# track: rebuild it when that changes)
+	@[ core/cbits/milang_prim.c -nt core/runtime/milang_sys.c ] || touch core/cbits/milang_prim.c
 	cd core && cabal build --ghc-options="${GHC_OPTIONS}"
 	ln -sf "$$(cd core && cabal list-bin -v0 exe:milang-core | tr -d '\r' | tr '\\' '/')" "$(MILANG)"
 

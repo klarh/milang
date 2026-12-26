@@ -3281,6 +3281,146 @@ static MiVal mi_world_run(MiVal spec, void *env) {
   return mi_ok(res);
 }
 
+// spawn (cmd = "wish"; args = [...]; cwd = "."; env = ["K=v"]): a program
+// that keeps running, its input and output piped to us (its errors go to
+// ours); the platform code (milang_sys.c) keeps a table of them, and stops
+// those still running when we exit. Ok (Process (id; pid)), or Err message.
+static double mi_expect_seconds(MiVal v, const char *fn);
+static const char *mi_process_names[] = { "id", "pid" };
+static MiVal mi_world_spawn(MiVal spec, void *env) {
+  MI_NO_PAR("process.spawn");
+  (void)env;
+  int rc = mi_gc_root_count;
+  spec = mi_force(spec, NULL);
+  mi_gc_root_push(&spec);
+  if (spec.type != MI_RECORD) mi_errorf(NULL, "type error: process.spawn expects a record (cmd = ...; args = [...]), got %s", mi_type_name(spec));
+  MiVal v = mi_int(0), cur = mi_int(0);
+  mi_gc_root_push(&v); mi_gc_root_push(&cur);
+  if (!mi_rec_find(spec, "cmd", &v)) mi_errorf(NULL, "process.spawn: the record needs a cmd field");
+  char *cmd = strdup(mi_expect_string(v, "process.spawn cmd").as.str.data);
+  int argc = 1, cap = 8;
+  char **argv = mi_safe_malloc(cap * sizeof(char *));
+  argv[0] = cmd;
+  if (mi_rec_find(spec, "args", &cur)) {
+    while (mi_is_tag(cur, "Cons")) {
+      char *a = strdup(mi_expect_string(cur.as.rec.fields[0], "process.spawn args").as.str.data);
+      if (argc + 2 > cap) { cap *= 2; argv = mi_safe_realloc(argv, cap * sizeof(char *)); }
+      argv[argc++] = a;
+      cur = mi_force(cur.as.rec.fields[1], NULL);
+    }
+  }
+  argv[argc] = NULL;
+  char *cwd = NULL;
+  if (mi_rec_find(spec, "cwd", &v)) cwd = strdup(mi_expect_string(v, "process.spawn cwd").as.str.data);
+  char **envs = NULL;
+  if (mi_rec_find(spec, "env", &cur)) {
+    int n = 0, ecap = 8;
+    envs = mi_safe_malloc(ecap * sizeof(char *));
+    while (mi_is_tag(cur, "Cons")) {
+      char *e = strdup(mi_expect_string(cur.as.rec.fields[0], "process.spawn env").as.str.data);
+      if (!strchr(e, '=')) mi_errorf(NULL, "process.spawn: env entries are \"NAME=value\", got \"%s\"", e);
+      if (n + 2 > ecap) { ecap *= 2; envs = mi_safe_realloc(envs, ecap * sizeof(char *)); }
+      envs[n++] = e;
+      cur = mi_force(cur.as.rec.fields[1], NULL);
+    }
+    envs[n] = NULL;
+  }
+  mi_gc_root_count = rc;
+  int id = 0; long long pid = 0; const char *msg = NULL;
+  int r = milang_sys_spawn(argv, cwd, envs, &id, &pid, &msg);
+  char buf[1024];
+  if (r != 0) snprintf(buf, sizeof(buf), "%s: %s", msg, cmd);
+  for (int i = 0; i < argc; i++) free(argv[i]);
+  free(argv); free(cwd);
+  if (envs) { for (char **e = envs; *e; e++) free(*e); free(envs); }
+  if (r != 0) return mi_err(buf);
+  MiVal fields[2]; fields[0] = mi_int(id); fields[1] = mi_int(pid);
+  return mi_ok(mi_make_rec_s("Process", 2, mi_process_names, fields));
+}
+// A Process, or (process = p; timeout = seconds): its id, and the timeout
+// (negative: none)
+static int mi_process_of(MiVal h, const char *fn, double *timeout) {
+  h = mi_force(h, NULL);
+  *timeout = -1;
+  MiVal v;
+  if (h.type == MI_RECORD && strcmp(h.as.rec.tag, "Process") == 0 && mi_rec_find(h, "id", &v))
+    return (int)mi_expect_index(v, fn);
+  if (h.type == MI_RECORD && mi_rec_find(h, "process", &v)) {
+    double ignored;
+    int id = mi_process_of(v, fn, &ignored);
+    MiVal t;
+    if (mi_rec_find(h, "timeout", &t)) { *timeout = mi_expect_seconds(t, fn); if (*timeout < 0) *timeout = 0; }
+    return id;
+  }
+  mi_errorf(NULL, "type error: %s expects a Process (or (process = p; timeout = seconds)), got %s", fn, mi_type_name(h));
+}
+static MiVal mi_timeout(void) {
+  MiVal r; r.type = MI_RECORD; r.as.rec.fixed_names = 0; r.as.rec.tag = "Timeout"; r.as.rec.nfields = 0; r.as.rec.names = NULL; r.as.rec.fields = NULL; return r;
+}
+struct mi_proc_env { MiVal h; };
+static MiVal mi_world_proc_write2(MiVal s, void *env) {
+  MI_NO_PAR("process.write");
+  double t;
+  int id = mi_process_of(((struct mi_proc_env *)env)->h, "process.write", &t);
+  s = mi_expect_string(s, "process.write");
+  const char *msg = NULL; size_t written = 0;
+  if (milang_sys_proc_write(id, s.as.str.data, (size_t)s.as.str.len, -1, &written, &msg) != 0) {
+    if (strcmp(msg, "no such process") == 0) mi_error(NULL, "process.write: no such process");
+    return mi_err(msg);
+  }
+  return mi_ok(mi_int(0));
+}
+static MiVal mi_world_proc_write(MiVal h, void *env) {
+  (void)env; struct mi_proc_env *e = mi_nenv_alloc(sizeof(struct mi_proc_env));
+  e->h = h; return mi_native_env_n(mi_world_proc_write2, e, 1);
+}
+static MiVal mi_proc_read(MiVal h, int line, int64_t max, const char *fn) {
+  MI_NO_PAR(fn);
+  double t;
+  int id = mi_process_of(h, fn, &t);
+  char *out = NULL; size_t len = 0;
+  int r = milang_sys_proc_read(id, line, (size_t)(max < 1 ? 1 : max), t, &out, &len);
+  if (r < 0) mi_errorf(NULL, "%s: no such process", fn);
+  if (r == 0) return mi_nothing();
+  if (r == 2) return mi_timeout();
+  MiVal s = mi_stringn(out, (int)len);
+  free(out);
+  return mi_just(s);
+}
+static MiVal mi_world_proc_readLine(MiVal h, void *env) { (void)env; return mi_proc_read(h, 1, 1, "process.readLine"); }
+static MiVal mi_world_proc_read2(MiVal n, void *env) {
+  return mi_proc_read(((struct mi_proc_env *)env)->h, 0, mi_expect_index(n, "process.read"), "process.read");
+}
+static MiVal mi_world_proc_read(MiVal h, void *env) {
+  (void)env; struct mi_proc_env *e = mi_nenv_alloc(sizeof(struct mi_proc_env));
+  e->h = h; return mi_native_env_n(mi_world_proc_read2, e, 1);
+}
+static MiVal mi_world_proc_closeInput(MiVal h, void *env) {
+  MI_NO_PAR("process.closeInput");
+  (void)env; double t;
+  if (milang_sys_proc_close_input(mi_process_of(h, "process.closeInput", &t)) != 0)
+    mi_error(NULL, "process.closeInput: no such process");
+  return mi_int(0);
+}
+static MiVal mi_world_proc_wait(MiVal h, void *env) {
+  MI_NO_PAR("process.wait");
+  (void)env; double t;
+  int id = mi_process_of(h, "process.wait", &t);
+  fflush(stdout);
+  int status = 0;
+  int r = milang_sys_proc_wait(id, t, &status);
+  if (r < 0) mi_error(NULL, "process.wait: no such process");
+  if (r == 2) return mi_timeout();
+  return mi_int(status);
+}
+static MiVal mi_world_proc_kill(MiVal h, void *env) {
+  MI_NO_PAR("process.kill");
+  (void)env; double t;
+  if (milang_sys_proc_kill(mi_process_of(h, "process.kill", &t)) != 0)
+    mi_error(NULL, "process.kill: no such process");
+  return mi_int(0);
+}
+
 static MiVal mi_world_exit(MiVal code, void *env) {
   MI_NO_PAR("process.exit");
   (void)env;
@@ -3457,12 +3597,19 @@ static MiVal mi_build_world(int argc, char **argv) {
   fs_names[1] = "write"; fs_fields[1] = fsw_rec;
   MiVal fs_rec = mi_make_record("_fs_", fs_n, fs_names, fs_fields);
 
-  const int proc_n = 3;
+  const int proc_n = 10;
   const char **proc_names = mi_alloc(proc_n * sizeof(const char*));
   MiVal *proc_fields = mi_alloc(proc_n * sizeof(MiVal));
   proc_names[0] = "exec"; proc_fields[0] = mi_native(mi_world_exec);
   proc_names[1] = "exit"; proc_fields[1] = mi_native(mi_world_exit);
   proc_names[2] = "run";  proc_fields[2] = mi_native(mi_world_run);
+  proc_names[3] = "spawn"; proc_fields[3] = mi_native(mi_world_spawn);
+  proc_names[4] = "write"; proc_fields[4] = mi_native(mi_world_proc_write);
+  proc_names[5] = "readLine"; proc_fields[5] = mi_native(mi_world_proc_readLine);
+  proc_names[6] = "read"; proc_fields[6] = mi_native(mi_world_proc_read);
+  proc_names[7] = "closeInput"; proc_fields[7] = mi_native(mi_world_proc_closeInput);
+  proc_names[8] = "wait"; proc_fields[8] = mi_native(mi_world_proc_wait);
+  proc_names[9] = "kill"; proc_fields[9] = mi_native(mi_world_proc_kill);
   MiVal proc_rec = mi_make_record("_process_", proc_n, proc_names, proc_fields);
 
   const int time_n = 3;

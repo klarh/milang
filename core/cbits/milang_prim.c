@@ -46,6 +46,20 @@ int milang_run(char *const *argv, const char *cwd, char *const *env,
                int *status, const char **msg) {
   return milang_sys_run(argv, cwd, env, in, inlen, out, outlen, err, errlen, status, msg);
 }
+/* process.spawn and the rest for the interpreter: see milang_sys_spawn. */
+int milang_spawn(char *const *argv, const char *cwd, char *const *env,
+                 int *id, long long *pid, const char **msg) {
+  return milang_sys_spawn(argv, cwd, env, id, pid, msg);
+}
+int milang_proc_write(int id, const char *data, size_t len, double timeout, size_t *written, const char **msg) {
+  return milang_sys_proc_write(id, data, len, timeout, written, msg);
+}
+int milang_proc_read(int id, int line, size_t max, double timeout, char **out, size_t *outlen) {
+  return milang_sys_proc_read(id, line, max, timeout, out, outlen);
+}
+int milang_proc_close_input(int id) { return milang_sys_proc_close_input(id); }
+int milang_proc_wait(int id, double timeout, int *status) { return milang_sys_proc_wait(id, timeout, status); }
+int milang_proc_kill(int id) { return milang_sys_proc_kill(id); }
 /* Directory listing: names joined with NUL bytes, total length in *len.
  * Returns NULL on error; the caller frees with free(). */
 int milang_readlink(const char *path, char *buf, int cap) {

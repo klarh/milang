@@ -5,12 +5,13 @@
 module Core.Sys
   ( sysTimeNow, sysTimeMonotonic, sysSleep
   , sysRandomBytes, sysStat, sysReadLink, sysMkdirs, sysListDir, sysRun
+  , SysRead(..), sysSpawn, sysProcWrite, sysProcRead, sysProcCloseInput, sysProcWait, sysProcKill
   ) where
 
 import qualified Data.ByteString as BS
 import Data.Int (Int64)
 import Foreign.C.String (CString, peekCString)
-import Foreign.C.Types (CDouble(..), CInt(..), CSize(..))
+import Foreign.C.Types (CDouble(..), CInt(..), CSize(..), CLLong(..))
 import Foreign.Marshal.Alloc (alloca, allocaBytes, free)
 import Foreign.Marshal.Array (withArray0)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
@@ -28,6 +29,16 @@ foreign import ccall unsafe "milang_list_dir" c_list_dir :: CString -> Ptr CInt 
 foreign import ccall safe "milang_run" c_run
   :: Ptr CString -> CString -> Ptr CString -> CString -> CSize
   -> Ptr CString -> Ptr CSize -> Ptr CString -> Ptr CSize -> Ptr CInt -> Ptr CString -> IO CInt
+
+foreign import ccall safe "milang_spawn" c_spawn
+  :: Ptr CString -> CString -> Ptr CString -> Ptr CInt -> Ptr CLLong -> Ptr CString -> IO CInt
+foreign import ccall safe "milang_proc_write" c_proc_write
+  :: CInt -> CString -> CSize -> CDouble -> Ptr CSize -> Ptr CString -> IO CInt
+foreign import ccall safe "milang_proc_read" c_proc_read
+  :: CInt -> CInt -> CSize -> CDouble -> Ptr CString -> Ptr CSize -> IO CInt
+foreign import ccall safe "milang_proc_close_input" c_proc_close_input :: CInt -> IO CInt
+foreign import ccall safe "milang_proc_wait" c_proc_wait :: CInt -> CDouble -> Ptr CInt -> IO CInt
+foreign import ccall safe "milang_proc_kill" c_proc_kill :: CInt -> IO CInt
 
 sysTimeNow :: IO Double
 sysTimeNow = realToFrac <$> c_time_now
@@ -104,3 +115,74 @@ sysRun argv cwd env input =
     maybeCString (Just s) k = BS.useAsCString s k
     maybeCStrings Nothing k = k nullPtr
     maybeCStrings (Just ss) k = withCStrings ss k
+
+-- | Start a program that keeps running (process.spawn): argv, working
+-- directory, extra environment. Right (id, pid), or Left why it could not.
+sysSpawn :: [BS.ByteString] -> Maybe BS.ByteString -> Maybe [BS.ByteString]
+         -> IO (Either String (Int, Int64))
+sysSpawn argv cwd env =
+  withCStrings argv $ \pArgv ->
+  maybeCString cwd $ \pCwd ->
+  maybeCStrings env $ \pEnv ->
+  alloca $ \pId -> alloca $ \pPid -> alloca $ \pMsg -> do
+    r <- c_spawn pArgv pCwd pEnv pId pPid pMsg
+    if r /= 0 then Left <$> (peek pMsg >>= peekCString) else do
+      i <- peek pId
+      pid <- peek pPid
+      pure (Right (fromIntegral i, fromIntegral pid))
+  where
+    withCStrings ss k = go ss []
+      where go [] acc = withArray0 nullPtr (reverse acc) k
+            go (x:xs) acc = BS.useAsCString x $ \c -> go xs (c : acc)
+    maybeCString Nothing k = k nullPtr
+    maybeCString (Just s') k = BS.useAsCString s' k
+    maybeCStrings Nothing k = k nullPtr
+    maybeCStrings (Just ss) k = withCStrings ss k
+
+-- | Write to a spawned program's input, waiting up to the timeout
+-- (negative: no limit): Right Nothing once all is written, Right (Just n)
+-- on timeout after n bytes, Left why not
+sysProcWrite :: Int -> BS.ByteString -> Double -> IO (Either String (Maybe Int))
+sysProcWrite i bytes timeout =
+  BS.useAsCStringLen bytes $ \(p, n) -> alloca $ \pWritten -> alloca $ \pMsg -> do
+    r <- c_proc_write (fromIntegral i) p (fromIntegral n) (realToFrac timeout) pWritten pMsg
+    case r of
+      0 -> pure (Right Nothing)
+      2 -> Right . Just . fromIntegral <$> peek pWritten
+      _ -> Left <$> (peek pMsg >>= peekCString)
+
+-- | What a read of a spawned program's output gave
+data SysRead = SysGot BS.ByteString | SysEnd | SysTimeout | SysNoProc
+
+-- | Read a line (True) or up to n bytes, waiting up to the timeout
+-- (seconds; negative: no limit)
+sysProcRead :: Int -> Bool -> Int -> Double -> IO SysRead
+sysProcRead i line n timeout =
+  alloca $ \pOut -> alloca $ \pLen -> do
+    r <- c_proc_read (fromIntegral i) (if line then 1 else 0) (fromIntegral (max 1 n)) (realToFrac timeout) pOut pLen
+    case r of
+      1 -> do
+        buf <- peek pOut
+        len <- peek pLen
+        bytes <- BS.packCStringLen (buf, fromIntegral len)
+        free buf
+        pure (SysGot bytes)
+      0 -> pure SysEnd
+      2 -> pure SysTimeout
+      _ -> pure SysNoProc
+
+sysProcCloseInput :: Int -> IO Bool
+sysProcCloseInput i = (== 0) <$> c_proc_close_input (fromIntegral i)
+
+-- | Wait for a spawned program to exit: Just (Just status), Just Nothing on
+-- timeout, Nothing when there is no such program
+sysProcWait :: Int -> Double -> IO (Maybe (Maybe Int))
+sysProcWait i timeout = alloca $ \pStatus -> do
+  r <- c_proc_wait (fromIntegral i) (realToFrac timeout) pStatus
+  case r of
+    1 -> Just . Just . fromIntegral <$> peek pStatus
+    2 -> pure (Just Nothing)
+    _ -> pure Nothing
+
+sysProcKill :: Int -> IO Bool
+sysProcKill i = (== 0) <$> c_proc_kill (fromIntegral i)

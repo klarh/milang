@@ -1,0 +1,72 @@
+-- world.process.spawn: programs that keep running, with their input and
+-- output piped to us
+{last} = import "std/list"
+
+-- every line until the end of its output
+readAll p acc w = (w.process.readLine p) ->
+  Just {val} = readAll p (concat acc [val]) w
+  _ = acc
+
+-- every byte until the end of its output, counted
+count p n w = (w.process.read p 100000) ->
+  Just {val} = count p (n + len val) w
+  _ = n
+
+writeAll p n w = if (n == 0) 0 \
+  ((w.process.write p (toString n + "\n")) -> _ = writeAll p (n - 1) w)
+
+main world =
+  pr = world.process
+  -- lines in and out; a line not yet ended waits (here, for the timeout)
+  (pr.spawn (cmd = "cat")) ->
+    Ok {value} =
+      p = value
+      _ = pr.write p "hello\nwor"
+      world.io.println (pr.readLine p)
+      world.io.println (pr.readLine (process = p; timeout = 0.2))
+      _ = pr.write p "ld\r\nlast"
+      world.io.println (pr.readLine p)
+      -- the end of its input: it ends its output, and exits
+      _ = pr.closeInput p
+      world.io.println (pr.readLine p)
+      world.io.println (pr.readLine p)
+      world.io.println (pr.wait p)
+      world.io.println (pr.write p "more")
+    Err {msg} = world.io.println msg
+  -- bytes; its exit status; what it wrote is kept for reading after wait
+  (pr.spawn (cmd = "sh"; args = ["-c", "printf abc; exit 3"])) ->
+    Ok {value} =
+      world.io.println (pr.read value 2)
+      world.io.println (pr.wait value)
+      world.io.println (pr.read value 10)
+      world.io.println (pr.read value 10)
+    Err {msg} = world.io.println msg
+  -- its environment and working directory, as with run
+  (pr.spawn (cmd = "sh"; args = ["-c", "echo \"$GREETING\""]; env = ["GREETING=hi there"])) ->
+    Ok {value} = world.io.println (pr.readLine value)
+    Err {msg} = world.io.println msg
+  world.io.println (pr.spawn (cmd = "milang-no-such-program"))
+  -- waiting with a timeout, and stopping it
+  (pr.spawn (cmd = "sleep"; args = ["30"])) ->
+    Ok {value} =
+      world.io.println (pr.wait (process = value; timeout = 0.1))
+      _ = pr.kill value
+      world.io.println (pr.wait value /= 0)
+    Err {msg} = world.io.println msg
+  -- more than a pipe holds, written before it exits: wait reads it meanwhile
+  (pr.spawn (cmd = "sh"; args = ["-c", "head -c 300000 /dev/zero; exit 7"])) ->
+    Ok {value} =
+      world.io.println (pr.wait value)
+      world.io.println (count value 0 world)
+    Err {msg} = world.io.println msg
+  -- a task reading while we write
+  (pr.spawn (cmd = "cat")) ->
+    Ok {value} =
+      reader = world.task.spawn (readAll value [])
+      _ = writeAll value 2000 world
+      _ = pr.closeInput value
+      lines = world.task.await reader
+      world.io.println [len lines, default 0 (toInt (default "" (head lines))), default 0 (toInt (default "" (last lines)))]
+    Err {msg} = world.io.println msg
+  -- (a program still running when we exit is stopped)
+  (pr.spawn (cmd = "sleep"; args = ["30"])) -> _ = 0

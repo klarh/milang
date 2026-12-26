@@ -688,6 +688,13 @@ buildWorld argv = world
   , ("process", VRec "_process_"
       [ ("exec", ioFn2 "process.exec" execV)
       , ("run", ioFn "process.run" runV)
+      , ("spawn", ioFn "process.spawn" spawnProcV)
+      , ("write", ioFn2 "process.write" procWriteV)
+      , ("readLine", ioFn "process.readLine" (procReadV "process.readLine" True (pure 0)))
+      , ("read", ioFn2 "process.read" (\h n -> procReadV "process.read" False (expectCount "process.read" n) h))
+      , ("closeInput", ioFn "process.closeInput" procCloseInputV)
+      , ("wait", ioFn "process.wait" procWaitV)
+      , ("kill", ioFn "process.kill" procKillV)
       , ("exit", ioFn "process.exit" $ \c -> do
             v <- forceV c
             code <- case v of
@@ -793,6 +800,131 @@ runV spec0 = do
       case v of
         VRec "Cons" ((_, h) : (_, t) : _) -> (h :) <$> listItems t
         _ -> pure []
+
+-- | spawn (cmd = ...; args = [...]; cwd = ...; env = ["K=v"]): a program
+-- that keeps running, its input and output piped to us (its errors go to
+-- ours). Ok (Process (id; pid)), or Err why it could not start.
+spawnProcV :: Value -> IO Value
+spawnProcV spec0 = do
+  spec <- forceV spec0
+  fields <- case spec of
+    VRec _ fs -> pure fs
+    _ -> failV ("type error: process.spawn expects a record (cmd = ...; args = [...]), got " <> typeName spec)
+  let field n = traverse forceV (lookup n fields)
+      str what v = expectStr ("process.spawn " <> what) v
+      strs what v = listItems v >>= mapM (str what)
+  cmd <- field "cmd" >>= maybe (failV "process.spawn: the record needs a cmd field") (str "cmd")
+  args <- field "args" >>= maybe (pure []) (strs "args")
+  cwd <- field "cwd" >>= traverse (str "cwd")
+  env <- field "env" >>= traverse (strs "env")
+  forM_ (concat env) $ \e -> unless (BC.elem '=' e) $
+    failV ("process.spawn: env entries are \"NAME=value\", got \"" <> TE.decodeUtf8With TEE.lenientDecode e <> "\"")
+  hFlush stdout
+  r <- sysSpawn (cmd : args) cwd env
+  pure $ case r of
+    Left msg -> mkErr (BC.pack msg <> ": " <> cmd)
+    Right (i, pid) -> mkOk (VRec "Process" [("id", VInt (fromIntegral i)), ("pid", VInt (fromIntegral pid))])
+  where
+    listItems v0 = do
+      v <- forceV v0
+      case v of
+        VRec "Cons" ((_, h) : (_, t) : _) -> (h :) <$> listItems t
+        _ -> pure []
+
+-- | A Process, or (process = p; timeout = seconds): its id and the timeout
+-- (negative: none)
+procOf :: Text -> Value -> IO (Int, Double)
+procOf fn v0 = do
+  v <- forceV v0
+  case v of
+    VRec "Process" fs | Just i <- lookup "id" fs -> (\n -> (n, -1)) <$> idOf i
+    VRec _ fs | Just p <- lookup "process" fs -> do
+      (n, _) <- procOf fn p
+      t <- maybe (pure (-1)) (expectSeconds fn) (lookup "timeout" fs)
+      pure (n, max 0 t)
+    _ -> failV (T.concat ["type error: ", fn, " expects a Process (or (process = p; timeout = seconds)), got ", typeName v])
+  where
+    idOf i = forceV i >>= \x -> case x of
+      VInt n -> pure (fromIntegral n)
+      _ -> failV (fn <> ": not a Process")
+
+noProc :: Text -> IO a
+noProc fn = failV (fn <> ": no such process")
+
+-- (The interpreter runs tasks as green threads in one OS thread, so it
+-- never blocks in C waiting on a program: it asks with no wait, and waits
+-- here between asks, letting the other tasks run.)
+pollWait :: Double -> Int -> IO Bool
+pollWait deadline tries = do
+  now <- sysTimeMonotonic
+  if deadline >= 0 && now >= deadline then pure False else do
+    threadDelay (min 10000 (500 * (tries + 1)))
+    pure True
+
+deadlineOf :: Double -> IO Double
+deadlineOf t = if t < 0 then pure (-1) else (+ t) <$> sysTimeMonotonic
+
+procWriteV :: Value -> Value -> IO Value
+procWriteV h s = do
+  (i, _) <- procOf "process.write" h
+  bytes <- expectStr "process.write" s
+  let go b tries = do
+        r <- sysProcWrite i b 0
+        case r of
+          Left "no such process" -> noProc "process.write"
+          Left msg -> pure (mkErr (BC.pack msg))
+          Right Nothing -> pure (mkOk (VInt 0))
+          Right (Just n) -> do
+            _ <- pollWait (-1) (if n > 0 then 0 else tries)
+            go (BS.drop n b) (if n > 0 then 0 else tries + 1)
+  go bytes 0
+
+-- | readLine p / read p n: Just what it wrote, Nothing at the end of its
+-- output, Timeout when a timeout was given and passed
+procReadV :: Text -> Bool -> IO Int -> Value -> IO Value
+procReadV fn line count h = do
+  (i, t) <- procOf fn h
+  n <- count
+  deadline <- deadlineOf t
+  let go tries = do
+        r <- sysProcRead i line n 0
+        case r of
+          SysGot bytes -> pure (mkJust (VStr bytes))
+          SysEnd -> pure mkNothing
+          SysNoProc -> noProc fn
+          SysTimeout -> do
+            more <- pollWait deadline tries
+            if more then go (tries + 1) else pure (VRec "Timeout" [])
+  go (0 :: Int)
+
+procCloseInputV :: Value -> IO Value
+procCloseInputV h = do
+  (i, _) <- procOf "process.closeInput" h
+  ok <- sysProcCloseInput i
+  if ok then pure (VInt 0) else noProc "process.closeInput"
+
+-- | wait p: its input closed, its exit status once it exits (Timeout when a
+-- timeout was given and passed)
+procWaitV :: Value -> IO Value
+procWaitV h = do
+  (i, t) <- procOf "process.wait" h
+  hFlush stdout
+  deadline <- deadlineOf t
+  let go tries = do
+        r <- sysProcWait i 0
+        case r of
+          Just (Just status) -> pure (VInt (fromIntegral status))
+          Nothing -> noProc "process.wait"
+          Just Nothing -> do
+            more <- pollWait deadline tries
+            if more then go (tries + 1) else pure (VRec "Timeout" [])
+  go (0 :: Int)
+
+procKillV :: Value -> IO Value
+procKillV h = do
+  (i, _) <- procOf "process.kill" h
+  ok <- sysProcKill i
+  if ok then pure (VInt 0) else noProc "process.kill"
 
 -- | The process status for an integer (C's (int) conversion).
 exitCodeOf :: Integer -> Int

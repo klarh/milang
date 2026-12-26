@@ -1,0 +1,18 @@
+Just (val = hello)
+Timeout
+Just (val = world)
+Just (val = last)
+Nothing
+0
+Err (msg = its input is closed)
+Just (val = ab)
+3
+Just (val = c)
+Nothing
+Just (val = hi there)
+Err (msg = cannot run the program (not found?): milang-no-such-program)
+Timeout
+1
+7
+300000
+[2000, 2000, 1]
