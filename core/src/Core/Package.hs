@@ -18,6 +18,7 @@ module Core.Package
   , newestTag
   , releaseTags
   , versionKey
+  , majorKey
   , fetchPackage
   , packageEntry
   , packageCacheDir
@@ -122,6 +123,15 @@ versionKey [] = []
 versionKey s@(c : _)
   | isDigit c = let (d, rest) = span isDigit s in Left (read d) : versionKey rest
   | otherwise = let (o, rest) = break isDigit s in Right o : versionKey rest
+
+-- | The major part of a version tag: its first number, or its first two
+-- when that is 0 (0.3 and 0.4 are as incompatible as 1.x and 2.x, as in
+-- semver)
+majorKey :: String -> [Integer]
+majorKey t = case [ n | Left n <- versionKey t ] of
+  (0 : m : _) -> [0, m]
+  (m : _) -> [m]
+  [] -> []
 
 -- | The newest tag of the same series as a tag, if newer than it: the
 -- series is the tags with the same text before the first digit (v, json-,

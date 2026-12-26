@@ -18,6 +18,8 @@ This page collects practical tips for building Milang programs and the documenta
   - `milang fmt -w file.mi ...` — format files in place (see below)
   - `milang lsp` — language server for editors (see below)
   - `milang pin file.mi` — add sha256 pins to URL imports
+  - `milang add PACKAGE` / `milang update` — keep `deps.mi`'s package imports (see [Imports](../language/imports.md#keeping-dependencies))
+  - `milang api file.mi --since last` — what changed in a module's public names since its last release, and the release that calls for (see [Releasing a package](../language/imports.md#releasing-a-package))
   - `milang --no-ffi run file.mi` / `milang --no-remote-ffi run file.mi` — refuse C FFI imports everywhere / in remote modules
   - `milang repl` — interactive REPL
 

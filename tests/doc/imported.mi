@@ -4,3 +4,9 @@
 
 -- the first n items
 front n xs = drop 0 (take n xs)
+
+list = import "std/list"
+
+-- list's drop, under another name (a name of the module's own, unlike
+-- those picked out of the import above)
+skip = list.drop

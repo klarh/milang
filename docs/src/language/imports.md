@@ -115,6 +115,8 @@ deps = import "deps.mi"
 main world = world.io.println (deps.md.toHtml "# Hello")
 ```
 
+### Keeping dependencies
+
 Two commands keep that file:
 
 ```bash
@@ -122,13 +124,47 @@ $ milang add github:owner/bits/json          # newest release, pinned
 Added json = github:owner/bits/json@json-1.3
 $ milang add github:owner/bits/markdown@v1.2 --as md
 $ milang update --dry-run                    # what would change
-json: up to date (json-1.3)
+json: up to date (json-1.3); json-2.0 is out (a new major version: milang update --major json)
 md: v1.2 -> v1.10
 $ milang update                              # or: milang update md
+json: up to date (json-1.3); json-2.0 is out (a new major version: milang update --major json)
+md: v1.2 -> v1.10
+(compiled main.mi with the new versions)
 ```
 
 - **`milang add PACKAGE`** fetches the package, checks it has a module, and appends a pinned import to `deps.mi` (created if needed; `--file` names another). The name is the package's own (`--as` chooses another). Without a tag, it takes the newest release: tags that are a version, after the package's name and `-` (`json-1.3`) or, if the repository has none of those, after nothing or `v` (`v1.3`). With no release tags at all, it uses the default branch.
-- **`milang update [NAME...]`** moves each import (or the ones named) to the newest tag of its series: the tags with the same text before the version (`v1.2` → `v1.10`, `json-1.2` → `json-1.3`; versions compare by number, and `v1.3-rc1` is not newer than `v1.2`). It writes the new tag the way the old one was written (`@1.2` → `@1.10`) and the new pin. An import of a default branch is pinned to that branch's newest commit. `--dry-run` only shows what would change.
+- **`milang update [NAME...]`** moves each import (or the ones named) to the newest tag of its series with the same major version: the tags with the same text before the version (`v1.2` → `v1.10`, `json-1.2` → `json-1.3`; versions compare by number, and `v1.3-rc1` is not newer than `v1.2`). A new major version (`v2.0` for `v1.2`; for a version 0.y, as in semver, a new y: `0.4` for `0.3`) is only reported; `--major` takes it. It writes the new tag the way the old one was written (`@1.2` → `@1.10`) and the new pin. An import of a default branch is pinned to that branch's newest commit. `--dry-run` only shows what would change.
+- **Then `milang update` compiles the project against the new versions**: `main.mi` next to `deps.mi`, or the programs named with `--check FILE` (as many as you like). An update a program does not compile with (a name the package no longer has, a type that no longer fits) is undone, with the errors, and the others are kept; the command fails. `--no-check` skips this. Compiling is not testing: run the project's tests too.
+
+A version number is the package author's promise; compiling your own code against the new version checks the part of it you rely on.
+
+### Releasing a package
+
+`milang api` lists a module's public names (the ones not starting with `_`, including the modules of the same package it imports, and the C names an `import'` picks with `filter`), with each function's parameters, each union's constructors and fields, each record's fields and each `::` annotation:
+
+```bash
+$ milang api json/json.mi
+parse text
+render value  :: Json : Str
+Json = {JNull; JBool b; JNum n; JStr s; JArr items; JObj fields}
+```
+
+Given two versions, it says what changed and the release that calls for:
+
+```bash
+$ milang api json/json.mi --since last         # the newest release tag of json
+json/json.mi at json-1.3 -> json/json.mi now
+major render: takes 2 arguments (was 1): value -> opts value
+minor renderPretty: added
+release: major (json-1.3 -> json-2.0)
+$ milang api github:owner/bits/json@1.2 @1.3   # two releases of a package
+```
+
+- **major**: a name removed; a function taking more or fewer arguments; a changed `::` annotation; a union constructor removed, added (code matching on every constructor must handle it) or given other fields; a name becoming another kind of thing.
+- **minor**: names (or record fields) added; an annotation added or removed.
+- **patch**: no change to the public names.
+
+`--since` takes a tag (or its end, as imports do), `last` for the newest release tag, or any commit (`HEAD`). The comparison is of the source alone, so it cannot see a change in what a function does, or in a type the checker cannot tell from the code; a patch release still needs its tests, and an unannotated function's type changes are only seen through its parameters.
 
 ## C Header Imports
 

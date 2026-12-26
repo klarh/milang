@@ -12,8 +12,13 @@ Builds a small git repository with tags and checks that
   * an import leaving the package's repository is refused;
   * a package may compile its own C sources, and --no-remote-ffi refuses them;
   * milang add picks a package's newest release (its own tags first) and
-    pins it; milang update moves imports to the newest tag of their series,
-    keeping how the tag was written, and --dry-run changes nothing.
+    pins it; milang update moves imports to the newest tag of their series
+    with the same major version (--major to cross it), keeping how the tag
+    was written, and --dry-run changes nothing;
+  * milang update compiles the project against the new versions and leaves
+    an import that breaks it as it was (and updates the others);
+  * milang api lists a package's names and compares two versions, with the
+    release the change calls for, between tags or since a tag.
 
 Usage: python tests/package_imports.py -m path/to/milang [--cc gcc]
 Needs git on PATH.
@@ -201,14 +206,81 @@ def test_add_update(e):
     assert "json-2.0 -> json-2.10" in out, out
     assert open(deps).read() == text, "--dry-run changed the file"
     out = run("update", "json", "oldutil")
-    assert "json-2.0 -> json-2.10" in out and "v1.0 -> v11.0" in out, out
+    # (v11.0 is a new major version: not taken without --major)
+    assert "json-2.0 -> json-2.10" in out and "up to date (v1.0); v11.0 is out" in out, out
     text2 = open(deps).read()
-    assert "//json@json-2.10\"" in text2 and "//util@11.0\"" in text2, text2
+    assert "//json@json-2.10\"" in text2 and "//util@1.0\"" in text2, text2
+    out = run("update", "--major", "oldutil")
+    assert "v1.0 -> v11.0" in out, out
+    text2 = open(deps).read()
+    assert "//util@11.0\"" in text2, text2
     assert "//greet@v2.0\"" in text2, "update of named imports changed another:\n" + text2
     write(os.path.join(proj, "main.mi"),
           'deps = import "deps.mi"\nmain world = world.io.println (toString deps.json.v)\n')
     rc, out, err = e.run("run", os.path.join(proj, "main.mi"))
     assert rc == 0 and out.strip() == "3", out + err
+
+
+def setup_lib(e):
+    """A package lib with releases lib-1.0 and lib-1.1, which (wrongly, for
+    a minor release) renames add to plus."""
+    lib = os.path.join(e.repo, "lib", "lib.mi")
+    write(lib, 'add a b = a + b\nShape = {Circle r; Square s}\nname = "lib"\n')
+    git(e.repo, "add", "-A")
+    git(e.repo, "commit", "-qm", "lib 1.0")
+    git(e.repo, "tag", "lib-1.0")
+    write(lib, 'plus a b = a + b\nShape = {Circle r; Square s}\nname = "lib"\n')
+    git(e.repo, "commit", "-qam", "lib 1.1")
+    git(e.repo, "tag", "lib-1.1")
+    return lib
+
+
+def test_update_check(e):
+    setup_lib(e)
+    proj = os.path.join(e.root, "proj2")
+    os.makedirs(proj)
+    deps = os.path.join(proj, "deps.mi")
+    for spec in ("//lib@lib-1.0", "//json@json-2.0"):
+        rc, out, err = e.run("add", e.url + spec, "--file", deps)
+        assert rc == 0, out + err
+    write(os.path.join(proj, "main.mi"),
+          'deps = import "deps.mi"\nmain world = world.io.println (toString (deps.lib.add deps.json.v 1))\n')
+    before = open(deps).read()
+    rc, out, err = e.run("update", "--file", deps)
+    assert rc != 0, out + err
+    assert "lib-1.0 -> lib-1.1 breaks the build" in err and "the module has no add" in err, out + err
+    assert "json-2.0 -> json-2.10" in out, out + err
+    text = open(deps).read()
+    assert "//lib@lib-1.0\"" in text and "//json@json-2.10\"" in text, text
+    assert text.count("sha256") == 2 and text != before, text
+    rc, out, err = e.run("run", os.path.join(proj, "main.mi"))
+    assert rc == 0 and out.strip() == "4", out + err
+    # --no-check takes it anyway
+    rc, out, err = e.run("update", "--file", deps, "--no-check", "lib")
+    assert rc == 0 and "lib-1.0 -> lib-1.1" in out, out + err
+
+
+def test_api(e):
+    lib = os.path.join(e.repo, "lib", "lib.mi")
+    rc, out, err = e.run("api", e.url + "//lib@lib-1.0")
+    assert rc == 0, out + err
+    assert out.splitlines() == ["add a b", "Shape = {Circle r; Square s}", "name"], out
+    rc, out, err = e.run("api", e.url + "//lib@lib-1.0", "@lib-1.1")
+    assert rc == 0, out + err
+    assert "major add: removed" in out and "minor plus: added" in out, out
+    assert "release: major (lib-1.0 -> lib-2.0)" in out, out
+    # since a tag, for a file in a git repository: names added, and a
+    # constructor added (a major change: matches on Shape must handle it)
+    write(lib, 'plus a b = a + b\nminus a b = a - b\nShape = {Circle r; Square s}\nname = "lib"\n')
+    rc, out, err = e.run("api", lib, "--since", "last")
+    assert rc == 0, out + err
+    assert "minor minus: added" in out and "release: minor (lib-1.1 -> lib-1.2)" in out, out
+    write(lib, 'plus a b = a + b\nShape = {Circle r; Square s; Dot}\nname = "lib"\n')
+    rc, out, err = e.run("api", lib, "--since", "lib-1.1")
+    assert rc == 0 and "major Shape: constructor Dot added" in out, out + err
+    git(e.repo, "checkout", "-q", "--", "lib/lib.mi")
+    rc, out, err = e.run("api", lib, "--since", "lib-1.1")
+    assert rc == 0 and "no change to the public names" in out and "release: patch (lib-1.1 -> lib-1.1.1)" in out, out + err
 
 
 def main():
@@ -230,6 +302,8 @@ def main():
         ("import leaving the repository", test_escape_refused),
         ("package C sources and --no-remote-ffi", test_ffi),
         ("milang add and milang update", test_add_update),
+        ("milang update compiles the project", test_update_check),
+        ("milang api", test_api),
     ]
     failed = 0
     try:

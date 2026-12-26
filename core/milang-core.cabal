@@ -32,6 +32,7 @@ executable milang-core
                   , Core.FFIBridge
                   , Core.Sys
                   , Core.Doc
+                  , Core.Api
                   , Core.Format
                   , Core.LSP
                   , Core.TestRunner

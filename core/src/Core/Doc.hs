@@ -32,7 +32,7 @@ renderDoc title includePrivate src prog =
     public n = includePrivate || not ("_" `T.isPrefixOf` n)
     -- (names picked out of an import, {a; b} = import "m", are the
     -- imported module's, not this one's)
-    importTmps = [ bindName b | b <- bindings, isImport (bindBody b) ]
+    importTmps = [ bindName b | b <- bindings, isImport (bindBody b), "_destruct_" `T.isPrefixOf` bindName b ]
     fromImport e = isImport e || case e of
       FieldAccess (Name t) _ -> t `elem` importTmps
       _ -> False

@@ -11,3 +11,12 @@ front n xs
 
 the first n items
 
+## `skip`
+
+```milang
+skip
+```
+
+list's drop, under another name (a name of the module's own, unlike
+those picked out of the import above)
+

@@ -50,6 +50,7 @@ import Core.Deps (AddOpts(..), UpdateOpts(..), cmdAdd, cmdUpdate, pinImport)
 import Core.Version (version)
 import Core.IR (exprToJSON)
 import Core.Doc (renderDoc)
+import Core.Api (ApiOpts(..), cmdApi)
 import Core.Format (formatSource, sameProgram)
 import Core.LSP (Checker(..), runLsp)
 import Data.FileEmbed (embedFile)
@@ -97,6 +98,7 @@ data Command
   | CmdPin PinOpts
   | CmdAdd AddOpts
   | CmdUpdate UpdateOpts
+  | CmdApi ApiOpts
   | CmdDoc DocOpts
   | CmdFmt FmtOpts
   | CmdLsp
@@ -190,6 +192,8 @@ commandParser = hsubparser
        (progDesc "Add a package import (git+URL//path@tag or github:owner/repo/path@tag) to deps.mi, pinned"))
   <> command "update" (info updateParser
        (progDesc "Move deps.mi's package imports to their newest tags, with new pins"))
+  <> command "api" (info apiParser
+       (progDesc "List a module's public names, or compare two versions and suggest the release (major, minor, patch)"))
   <> command "doc" (info docParser
        (progDesc "Write Markdown reference docs for a module (:? docs, or the -- comments above each binding)"))
   <> command "fmt" (info fmtParser
@@ -283,6 +287,14 @@ updateParser = fmap CmdUpdate $ UpdateOpts
   <$> many (argument str (metavar "NAME..." <> help "Imports to update (default: all)"))
   <*> strOption (long "file" <> metavar "FILE" <> value "deps.mi" <> showDefault <> help "Dependency file")
   <*> switch (long "dry-run" <> help "Show what would change, changing nothing")
+  <*> switch (long "major" <> help "Also move to a new major version (v1.x -> v2.0; 0.3 -> 0.4)")
+  <*> many (strOption (long "check" <> metavar "FILE" <> help "A program to compile against the new versions (default: main.mi, if there is one)"))
+  <*> switch (long "no-check" <> help "Don't compile anything against the new versions")
+
+apiParser :: Parser Command
+apiParser = fmap CmdApi $ ApiOpts
+  <$> some (argument str (metavar "TARGET [NEW]" <> help "A file or a package (github:owner/repo/path@tag); with NEW (a file, a package, or @tag), compare the two"))
+  <*> optional (strOption (long "since" <> metavar "TAG" <> help "Compare the file with the same file at this tag of its git repository (last: the newest release tag)"))
 
 -- | Resolve the C compiler. If explicitly specified via --cc, error if not
 -- found. Otherwise auto-detect from a prioritized list.
@@ -322,7 +334,8 @@ main = do
     CmdReduce opts  -> cmdReduce cc nc opts
     CmdPin opts     -> cmdPin cc nc opts
     CmdAdd opts     -> cmdAdd nc opts
-    CmdUpdate opts  -> cmdUpdate nc opts
+    CmdUpdate opts  -> cmdUpdate nc (checkProgramFile cc nc) opts
+    CmdApi opts     -> cmdApi nc opts
     CmdDoc opts     -> cmdDoc opts
     CmdFmt opts     -> cmdFmt opts
     CmdLsp          -> runLsp Checker
@@ -502,6 +515,24 @@ loadAndReduce cc noCache file = do
       hPutStrLn stderr $ show (length msgs) ++ " error(s)"
       exitFailure
     else pure (reduced, li)
+
+-- | Compile a program as far as its errors (for milang update): Left with
+-- them, if it has any.
+checkProgramFile :: String -> Bool -> FilePath -> IO (Either String ())
+checkProgramFile cc noCache file = do
+  exists <- doesFileExist file
+  if not exists then pure (Left ("no file " ++ file)) else do
+    src <- TIO.readFile file
+    case parseProgram file src of
+      Left err -> pure (Left (errorBundlePretty err))
+      Right ast -> do
+        r <- resolveAndPin cc noCache False (Just src) file ast
+        pure $ case r of
+          Left err -> Left err
+          Right (resolved, _, _) ->
+            let (msgs, _, _) = checkResolved file resolved
+            in if null msgs then Right ()
+               else Left (unlines [ "error: " ++ fmtLoc file pos ++ ": " ++ m | (pos, m) <- msgs ])
 
 -- | A program whose imports are resolved: its errors, its warnings, and
 -- the program reduced.

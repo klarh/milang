@@ -13,13 +13,14 @@ module Core.Deps
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
-import Control.Monad (forM, unless, when)
+import Control.Exception (onException)
+import Control.Monad (foldM, forM, unless, when)
 import Data.Char (isAlphaNum, isDigit, isLower, isSpace, toLower)
 import Data.IORef
 import Data.List (isPrefixOf, isSuffixOf, nub)
 import System.Directory (doesFileExist)
 import System.Exit (exitFailure)
-import System.FilePath (takeFileName, dropTrailingPathSeparator)
+import System.FilePath (takeFileName, takeDirectory, dropTrailingPathSeparator, (</>))
 import System.IO (hPutStrLn, stderr)
 import Text.Megaparsec (errorBundlePretty)
 
@@ -37,6 +38,9 @@ data UpdateOpts = UpdateOpts
   { updNames  :: [String]
   , updFile   :: FilePath
   , updDryRun :: Bool
+  , updMajor  :: Bool        -- ^ also move to a new major version
+  , updCheck  :: [FilePath]  -- ^ programs to compile against the new versions
+  , updNoCheck :: Bool
   }
 
 -- | Add a package import to the dependency file: without a tag, the
@@ -72,10 +76,13 @@ cmdAdd noCache opts = do
   unless exists $ putStrLn ("Created " ++ file ++ "; use it with deps = import \"" ++ file ++ "\", then deps." ++ name)
 
 -- | Move the dependency file's package imports to the newest tag of their
--- series (v1.2 -> v1.10, json-1.2 -> json-1.3), and those on a default
--- branch to its newest commit, with new pins.
-cmdUpdate :: Bool -> UpdateOpts -> IO ()
-cmdUpdate noCache opts = do
+-- series with the same major version (v1.2 -> v1.10, json-1.2 -> json-1.3,
+-- but not v1.2 -> v2.0 without --major; for 0.y, the same 0.y), and those
+-- on a default branch to its newest commit, with new pins. Then the
+-- project's programs (--check, or main.mi) are compiled against them: an
+-- update they do not compile with is undone and reported.
+cmdUpdate :: Bool -> (FilePath -> IO (Either String ())) -> UpdateOpts -> IO ()
+cmdUpdate noCache checkProgram opts = do
   let file = updFile opts
   exists <- doesFileExist file
   unless exists $ die' ("no " ++ file ++ " here (milang add creates it)")
@@ -119,31 +126,74 @@ cmdUpdate noCache opts = do
         tagsE <- tagsOf (gsRepo gs)
         case tagsE >>= \tags -> (,) tags <$> matchTag suffix tags of
           Left err -> pure (name, Left err)
-          Right (tags, cur) -> case newestTag cur tags of
+          Right (tags, cur) -> let
+              compatible = [ t | t <- tags, updMajor opts || majorKey t == majorKey cur ]
+              -- (a newer major version left alone)
+              beyond = case newestTag cur tags of
+                Just t | majorKey t /= majorKey cur, not (updMajor opts) ->
+                  "; " ++ t ++ " is out (a new major version: milang update --major " ++ name ++ ")"
+                _ -> ""
+            in case newestTag cur compatible of
             Nothing
-              | oldHash /= Nothing || updDryRun opts -> pure (name, Right (Nothing, "up to date (" ++ cur ++ ")"))
+              | oldHash /= Nothing || updDryRun opts -> pure (name, Right (Nothing, "up to date (" ++ cur ++ ")" ++ beyond))
               | otherwise -> do
                   r <- fetchOf gs
-                  pure (name, fmap (\h -> (Just (spec, h), "pinned (" ++ cur ++ ")")) r)
+                  pure (name, fmap (\h -> (Just (spec, h), "pinned (" ++ cur ++ ")" ++ beyond)) r)
             Just new -> do
               let newSuffix = suffixFor suffix cur new tags
                   newSpec = take (length spec - length suffix) spec ++ newSuffix
-                  msg = cur ++ " -> " ++ new
+                  msg = cur ++ " -> " ++ new ++ beyond
               if updDryRun opts
                 then pure (name, Right (Nothing, msg))
                 else do
                   r <- fetchOf gs { gsTag = Just new }
                   pure (name, fmap (\h -> (Just (newSpec, h), msg)) r)
-  let changes = [ (spec, new) | (name, Right (Just new, _)) <- results
-                              , Just (spec, _) <- [lookup name entries] ]
-      src' = foldl (\t (old, (newSpec, h)) -> rewriteImport t old newSpec h) src (nub changes)
+  let changes = [ (name, (spec, new)) | (name, Right (Just new, _)) <- results
+                                      , Just (spec, _) <- [lookup name entries] ]
+      apply t cs = foldl (\acc (old, (newSpec, h)) -> rewriteImport acc old newSpec h) t (nub (map snd cs))
+  checks <- if updNoCheck opts || null changes then pure [] else
+    if null (updCheck opts) then do
+      let dflt = takeDirectory file </> "main.mi"
+      e <- doesFileExist dflt
+      unless e $ putStrLn ("(no main.mi next to " ++ file ++ " to compile against the new versions; name programs with --check)")
+      pure [ dflt | e ]
+    else pure (updCheck opts)
+  let checkAll = do
+        rs <- forM checks $ \f -> fmap indent . either Just (const Nothing) <$> checkProgram f
+        pure [ r | Just r <- rs ]
+      indent = unlines . map ("    " ++) . take 12 . lines
+  -- write the new pins, compile, and undo the ones that break a program
+  -- (all at once first; if that fails, one at a time)
+  failed <- if null checks then do
+      when (apply src changes /= src) $ TIO.writeFile file (apply src changes)
+      pure []
+    else flip onException (TIO.writeFile file src) $ do
+      TIO.writeFile file (apply src changes)
+      errs <- checkAll
+      if null errs then pure [] else
+        if length changes == 1 then do
+          TIO.writeFile file src
+          pure [ (fst c, concat errs) | c <- changes ]
+        else do
+          TIO.writeFile file src
+          (_, bad) <- foldM (\(t, bad) c -> do
+              let t' = apply t [c]
+              TIO.writeFile file t'
+              es <- checkAll
+              if null es then pure (t', bad) else do
+                TIO.writeFile file t
+                pure (t, bad ++ [(fst c, concat es)])) (src, []) changes
+          pure bad
   mapM_ (\(name, r) -> case r of
            Left err -> hPutStrLn stderr (name ++ ": " ++ err)
-           Right (_, msg) -> putStrLn (name ++ ": " ++ msg)) results
-  when (src' /= src) $ TIO.writeFile file src'
+           Right (_, msg) -> case lookup name failed of
+             Nothing -> putStrLn (name ++ ": " ++ msg)
+             Just errs -> hPutStrLn stderr (name ++ ": " ++ msg ++ " breaks the build, so it is left as it was:\n" ++ errs)) results
+  unless (null checks || length failed == length changes) $
+    putStrLn ("(compiled " ++ unwords checks ++ " with the new versions)")
   when (updDryRun opts && any (either (const False) (const True) . snd) results) $
     putStrLn "(dry run: nothing changed)"
-  unless (all (either (const False) (const True) . snd) results) exitFailure
+  unless (all (either (const False) (const True) . snd) results && null failed) exitFailure
 
 -- | The suffix to write for a new tag in the style the old one was written:
 -- the whole tag if it was, else what follows the same leading text (so
