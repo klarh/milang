@@ -57,6 +57,18 @@ a = summary (Ok "abc")
 b = summary (Err "missing")
 ```
 
+An alternative's body can itself be a match, with its alternatives indented
+under it (or inline after its `->`):
+
+```milang,run
+zipSum a b = a ->
+  [] = 0
+  [x, ...xs] = b ->
+    [] = 0
+    [y, ...ys] = x + y + zipSum xs ys
+c = zipSum [1, 2, 3] [10, 20]
+```
+
 A match can also be a statement of its own in a block, as `main`'s steps
 often are:
 

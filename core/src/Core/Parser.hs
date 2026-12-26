@@ -398,10 +398,11 @@ pMatchAlt = try pGuardAlt <|> pPatternAlt
 
 pGuardAlt :: Parser Alt
 pGuardAlt = do
+  col <- L.indentLevel
   _ <- symbol "|"
   cond <- pExpr
   _ <- symbol "="
-  body <- pExpr
+  body <- pExpr >>= pAltMatch col
   let guard' = case cond of { Name "_" -> Nothing; _ -> Just cond }
   pure $ Alt PWild guard' body
 
@@ -411,8 +412,21 @@ pPatternAlt = do
   pat <- pPattern
   mGuard <- optional (try (symbol "|" *> pExpr))
   _ <- symbol "="
-  body <- pExpr <|> pAltBlock col
+  body <- (pExpr >>= pAltMatch col) <|> pAltBlock col
   pure $ Alt pat mGuard body
+
+-- | An alternative's body that is itself a match, as a binding's can be:
+--   [x, ...xs] = b ->
+--     [] = x
+--     [y, ...ys] = x + y
+-- (the inner alternatives inline after the arrow, or indented past the
+-- alternative's column)
+pAltMatch :: Pos -> Expr -> Parser Expr
+pAltMatch col e = do
+  mMatch <- optional (try pMatchArrow)
+  case mMatch of
+    Nothing -> pure e
+    Just alts -> pIndentedChildren col (Just (Case e alts))
 
 -- | An alternative's body as an indented block, when nothing follows its
 -- `=` on the line:
