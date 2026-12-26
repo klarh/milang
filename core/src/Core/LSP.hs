@@ -24,7 +24,7 @@ import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Char8 as BC
 import qualified Data.ByteString.Lazy as BL
-import Data.Char (isAlphaNum, isAscii, isDigit, isUpper, ord)
+import Data.Char (isAlpha, isAlphaNum, isAscii, isDigit, isUpper, ord)
 import Data.IORef
 import Data.List (sortOn, maximumBy)
 import qualified Data.List.NonEmpty as NE
@@ -42,6 +42,7 @@ import System.Directory (makeAbsolute)
 import System.Exit (exitWith, ExitCode(..))
 import System.FilePath (isAbsolute, takeDirectory, (</>), normalise)
 import System.IO
+import System.Info (os)
 import System.Timeout (timeout)
 import Text.Megaparsec (ParseErrorBundle(..), errorOffset, parseErrorTextPretty)
 
@@ -397,11 +398,14 @@ nameAt line i0 =
 
 -- ── URIs ────────────────────────────────────────────────────────────
 
+-- (A Windows path's URI is file:///C:/dir/file: the drive after a slash.)
 uriToPath :: Text -> FilePath
 uriToPath u = case T.stripPrefix "file://" u of
-  Just rest -> T.unpack (TE.decodeUtf8With (\_ _ -> Just '?') (B.pack (decode (T.unpack rest))))
+  Just rest -> dropDriveSlash (T.unpack (TE.decodeUtf8With (\_ _ -> Just '?') (B.pack (decode (T.unpack rest)))))
   Nothing -> T.unpack u
   where
+    dropDriveSlash ('/' : d : ':' : r) | onWindows && isAlpha d = d : ':' : r
+    dropDriveSlash p = p
     decode ('%' : a : b : r) | Just n <- readHex2 [a, b] = fromIntegral n : decode r
     decode (ch : r) = B.unpack (TE.encodeUtf8 (T.singleton ch)) ++ decode r
     decode [] = []
@@ -412,10 +416,18 @@ uriToPath u = case T.stripPrefix "file://" u of
               | ch >= 'a' = ord ch - ord 'a' + 10
               | otherwise = ord ch - ord 'A' + 10
 
+onWindows :: Bool
+onWindows = os == "mingw32"
+
 pathToUri :: FilePath -> Text
-pathToUri p = "file://" <> T.pack (concatMap enc p)
+pathToUri p = "file://" <> T.pack (concatMap enc (slashes p))
   where
+    slashes path | not onWindows = path
+                 | otherwise = case map (\ch -> if ch == '\\' then '/' else ch) path of
+      d : ':' : r | isAlpha d -> '/' : d : ':' : r
+      path' -> path'
     enc ch | isAscii ch && (isAlphaNum ch || ch `elem` ("/-._~" :: String)) = [ch]
+           | ch == ':' = [ch]
            | otherwise = concat [ '%' : pad (showHex w "")
                                 | w <- B.unpack (TE.encodeUtf8 (T.singleton ch)) ]
     pad s = if length s < 2 then '0' : s else s

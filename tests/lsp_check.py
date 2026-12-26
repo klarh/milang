@@ -2,7 +2,7 @@
 """milang lsp: a client session over tests/lsp/ (diagnostics, hover,
 definition, symbols, formatting, shutdown), checked against what the
 server should answer."""
-import argparse, json, os, subprocess, sys
+import argparse, json, os, pathlib, subprocess, sys
 
 ap = argparse.ArgumentParser()
 ap.add_argument('-m', '--milang', default='./milang')
@@ -58,9 +58,9 @@ def expect(what, got, want):
         failures.append(f'{what}:\n  got  {got!r}\n  want {want!r}')
 
 path = os.path.join(proj, 'main.mi')
-uri = 'file://' + path
+uri = pathlib.Path(path).as_uri()
 text = open(path).read()
-caps = request('initialize', {'processId': None, 'rootUri': 'file://' + proj, 'capabilities': {}})['capabilities']
+caps = request('initialize', {'processId': None, 'rootUri': pathlib.Path(proj).as_uri(), 'capabilities': {}})['capabilities']
 expect('capabilities', sorted(caps), ['definitionProvider', 'documentFormattingProvider',
                                       'documentSymbolProvider', 'hoverProvider', 'textDocumentSync'])
 send('initialized', {}, False)
