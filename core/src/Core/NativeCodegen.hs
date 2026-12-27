@@ -199,6 +199,11 @@ inferType _  (SizedFloat _ w) | w == 64 = NFloat
 inferType _  (SizedFloat {}) = NUnknown  -- MI_FLOAT32
 inferType _  (StringLit _) = NString
 inferType _  (Lam _ _)     = NClosure
+-- (an extended operator on numbers is the primitive: see opOrView)
+inferType st e@(App _ _)
+  | Just (op, _, l, r) <- opOrView e
+  , inferType st l `elem` [NInt, NFloat], inferType st r `elem` [NInt, NFloat]
+  = inferType st (BinOp op l r)
 inferType st (Name n)      = Map.findWithDefault NUnknown n (ncgKnownTypes st)
 -- (each operand's type is found once: asking again in each guard took time
 -- exponential in the depth of nested arithmetic)
@@ -350,6 +355,48 @@ nExprToC0 st (Builtin n) =
     Just cexpr -> pure cexpr
     Nothing    -> nExprToC st (Name n)  -- fallback for non-native builtins
 
+-- An extended operator that leaves numbers to the primitive (opOrView):
+-- the primitive when the operands are known numbers, otherwise checked
+nExprToC0 st e@(App _ _)
+  | Just (op, g, l, r) <- opOrView e = do
+    let num t = t `elem` [NInt, NFloat]
+        lt = inferType st l
+        rt = inferType st r
+    if num lt && num rt
+      then nExprToC0 st (BinOp op l r)
+      else do
+        lc <- nExprToC st l
+        rc <- nExprToC st r
+        gc <- nExprToC st g
+        oid <- freshId st
+        let a = "_oa_" ++ show oid
+            b = "_ob_" ++ show oid
+            res = "_or_" ++ show oid
+            isNum v = "(" ++ v ++ ".type == MI_INT || " ++ v ++ ".type == MI_FLOAT || "
+                      ++ v ++ ".type == MI_FLOAT32 || " ++ v ++ ".type == MI_SIZED_INT)"
+            -- (roots only where a collection may happen: computing the
+            -- right operand, and the call of the extension)
+            -- (a name is read after the right operand, as its variable is
+            -- rooted already)
+            lName = case l of
+              Name _ -> True
+              _ -> False
+            gcR = mayTriggerGC r && not lName
+            operands
+              | lName = "MiVal " ++ b ++ " = " ++ rc ++ "; MiVal " ++ a ++ " = " ++ lc ++ "; "
+              | otherwise = "MiVal " ++ a ++ " = " ++ lc ++ "; "
+                  ++ (if gcR then "mi_gc_root_push(&" ++ a ++ "); " else "")
+                  ++ "MiVal " ++ b ++ " = " ++ rc ++ "; "
+                  ++ (if gcR then "mi_gc_root_count--; " else "")
+        pure $ "({ " ++ operands
+            ++ "MiVal " ++ res ++ "; "
+            ++ "if (__builtin_expect(" ++ intercalate " && " ([isNum a | not (num lt)] ++ [isNum b | not (num rt)]) ++ ", 1)) "
+            ++ res ++ " = " ++ nativeBinopT lt rt op a b ++ "; "
+            ++ "else { mi_gc_root_push(&" ++ a ++ "); mi_gc_root_push(&" ++ b ++ "); "
+            ++ "MiVal " ++ res ++ "_g = " ++ gc ++ "; "
+            ++ res ++ " = mi_apply(mi_apply(" ++ res ++ "_g, " ++ a ++ "), " ++ b ++ "); "
+            ++ "mi_gc_root_count -= 2; } "
+            ++ res ++ "; })"
 nExprToC0 st (BinOp op l r)
   | isBuiltinOp op = do
     let lt = inferType st l
@@ -624,9 +671,12 @@ nExprToC0 st (With body bindings)
         nparams = length params
         -- Check if this loop can be fully unboxed (int64_t / double variables)
         paramSet = Set.fromList params
-        bodyIsInt = isIntBody paramSet loopName nparams loopBody
+        -- (an unboxed loop's operands are numbers: an extended operator in
+        -- it is the primitive, see opOrView)
+        numBody = opOrToBinOp loopBody
+        bodyIsInt = isIntBody paramSet loopName nparams numBody
         bodyIsFloat = not bodyIsInt &&
-                      isFloatBody paramSet loopName nparams loopBody
+                      isFloatBody paramSet loopName nparams numBody
         arenaMarkVar = label ++ "_am"
         -- Evaluate the initial arguments into rooted MiVal variables (rooted
         -- interleaved so a later init arg can't collect an earlier one).
@@ -658,8 +708,8 @@ nExprToC0 st (With body bindings)
               { ncgUnboxed = Set.union paramSet (ncgUnboxed bodyScope)
               , ncgDeopt = if bodyIsInt then Just deopt else ncgDeopt bodyScope }
         bodyC <- if bodyIsInt
-          then nTailBodyToIntC unboxedScope loopName nparams paramVars label loopBody
-          else nTailBodyToFloatC unboxedScope loopName nparams paramVars label loopBody
+          then nTailBodyToIntC unboxedScope loopName nparams paramVars label numBody
+          else nTailBodyToFloatC unboxedScope loopName nparams paramVars label numBody
         genericC <- genericLoop (map (const NUnknown) params) initVars
         pure $ "({ " ++ initDecls ++ "MiVal " ++ resultVar ++ "; " ++
                "if (" ++ guardC ++ ") { " ++ unboxDecls ++
@@ -1200,11 +1250,11 @@ emitFlatFnNew st topLevel name allParams innerBody cacheKey = do
   let outerWorkers = Map.filterWithKey (\n _ -> isEffectiveGlobal n) (ncgWorkers st)
   workerGuard <- case (topLevel, Map.lookup name (ncgWorkers st)) of
     (True, Just (wname, _)) ->
-      emitWorker st wname name allParams paramCVars (ncgWorkers st) innerBody
+      emitWorker st wname name allParams paramCVars (ncgWorkers st) (opOrToBinOp innerBody)
     (False, _) | null capturedNames -> do
-      mine <- planWorkers st outerWorkers [(name, allParams, innerBody)] []
+      mine <- planWorkers st outerWorkers [(name, allParams, opOrToBinOp innerBody)] []
       case Map.lookup name mine of
-        Just (wname, _) -> emitWorker st wname name allParams paramCVars (Map.union mine outerWorkers) innerBody
+        Just (wname, _) -> emitWorker st wname name allParams paramCVars (Map.union mine outerWorkers) (opOrToBinOp innerBody)
         Nothing -> pure ""
     _ -> pure ""
 
@@ -2428,7 +2478,9 @@ nativeNamespaceToC st hidden allBindings = do
             (if not hasMainWithArg then [("world", cVarName "world")] else [])
       stG = withGlobals (withScope st globalScope) allGlobalNames
   workers <- planWorkers stG Map.empty
-    [ (bindName b, ps, inner) | b <- liveBs, bindDomain b /= Lazy
+    -- (a worker's values are numbers: an extended operator in it is the
+    -- primitive, see opOrView)
+    [ (bindName b, ps, opOrToBinOp inner) | b <- liveBs, bindDomain b /= Lazy
     , let (ps, inner) = unwrapLams (foldr Lam (bindBody b) (bindParams b)) ]
     [ foldr Lam (bindBody b) (bindParams b) | b <- liveBs ]
   -- (after the global scope: withScope drops names it binds)

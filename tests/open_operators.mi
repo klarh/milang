@@ -1,0 +1,17 @@
+-- Extending the builtin operators for a type: numbers still use the primitive
+V = {V x y}
+(+) a b = a -> V = V (a.x + b.x) (a.y + b.y)
+(==) a b = a -> V = a.x == b.x && a.y == b.y
+local n =
+  (*) a b = a -> V = V (a.x * b) (a.y * b)
+  V 1 2 * n
+main world =
+  n = len world.argv
+  world.io.println (toString (V 1 2 + V 3 4))
+  world.io.println (toString (V 1 2 == V 1 2))
+  world.io.println (toString (V 1 2 == V 1 3))
+  world.io.println (toString (local 3))
+  world.io.println (toString (n + 1 == 1))
+  world.io.println (toString ("a" + "b"))
+  world.io.println (toString (world.task.try (\w -> V 1 2 * 2)))
+  world.io.println (toString (fold (+) (V 0 0) [V 1 1, V 2 2]))

@@ -50,6 +50,12 @@ A `:!` declaration in the importing file overrides the module's. A module
 that imports an operator passes its fixity on (or its own override), so an
 operator keeps it however many modules it travels through.
 
+## Extending the built-in operators
+
+`+`, `==` and the other arithmetic and comparison operators can be extended
+for your own types, as open functions: see
+[Operators](open-functions.md#operators).
+
 ## Operators as first-class values
 
 Wrapping a built-in or user-defined operator in parentheses gives you a function

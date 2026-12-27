@@ -2,7 +2,7 @@
 module Core.Reduce
   ( reduce, reduceProgram, reduceWithEnv, Env, emptyEnv, builtinEnv
   , Warning(..), warnings
-  , exprFreeVars, patVars, exprSize, isIfCase, isPrivateName, chainOpen
+  , exprFreeVars, patVars, exprSize, isIfCase, isPrivateName, chainOpen, primOperatorsToBinOps
   , envInsert, envMap, envLookup
   , substExpr
   , nativeBuiltinNames
@@ -445,6 +445,19 @@ reduceD d env (BinOp "<-" l r) =
       r' = reduceD d env r
   in reduceRecordUpdate l' r'
 
+-- A builtin operator defined (extended) in scope is a call of that
+-- definition, which falls back to the primitive
+reduceD d env (BinOp op l r)
+  | op `elem` openOperators, Just v <- envLookup op env, not (isBuiltinValue v) =
+      -- (an extension that only matches constructors leaves numbers to the
+      -- primitive: _opOr says so, for code that knows its operands are
+      -- numbers to use the primitive directly)
+      if numbersFallThrough op v
+        then reduceD d env (opOr op l r)
+        else reduceD d env (App (App (Name op) l) r)
+  where isBuiltinValue v = case v of
+          Builtin _ -> True
+          _ -> False
 reduceD d env (BinOp op l r) =
   let l' = forceThunk d env (reduceD d env l)
       r' = forceThunk d env (reduceD d env r)
@@ -962,8 +975,17 @@ evalSCC d env (AcyclicSCC b) =
                in case chainOpen newBody oldExpr of
                     Just merged -> b { bindBody = merged, bindParams = [] }
                     Nothing     -> b
+             -- (an extension of a builtin operator extends the primitive)
+             Nothing | name `elem` openOperators ->
+               case chainOpen (wrapLambda (bindParams b) (bindBody b)) (primOperator name) of
+                 Just merged -> b { bindBody = merged, bindParams = [] }
+                 Nothing     -> b
              Nothing -> b
-      body = wrapLambda (bindParams b') (bindBody b')
+      body = selfCalls (wrapLambda (bindParams b') (bindBody b'))
+      -- (a definition of a builtin operator calls itself where its body
+      -- uses the operator: it is recursive, as a function is)
+      selfCalls e | name `elem` openOperators = operatorCalls name (numbersFallThrough name e) e
+                  | otherwise = e
       val = if bindDomain b' == Lazy
             then bindBody b'
             else reduceD d env body
@@ -995,9 +1017,13 @@ evalSCC d env (AcyclicSCC b) =
         With (Lam _ _) _ -> True
         Name _ -> True
         _ -> False
+      -- (a definition of a builtin operator is recursive: a call of it
+      -- whose operands are not known stays a call, and is not inlined)
+      env4 | name `elem` openOperators, isFunctionValue val = env3 { envRec = Set.insert name (envRec env3) }
+           | otherwise = env3
   in case val of
-       Error _ -> env3  -- don't insert error nodes (type mismatches, etc.)
-       _       -> envInsert name val env3
+       Error _ -> env4  -- don't insert error nodes (type mismatches, etc.)
+       _       -> envInsert name val env4
 
 evalSCC _ env (CyclicSCC bs) =
   let recNames = Set.fromList (map bindName bs)
@@ -1032,6 +1058,25 @@ reduceBind d env b =
 -- ── Application reduction ─────────────────────────────────────────
 
 reduceApp :: Int -> Env -> Expr -> Expr -> Expr
+-- _opOr op f a b (see opOr): the primitive for known numbers, the call of f
+-- for a known non-number, otherwise left to run time
+reduceApp d env f x
+  | (Builtin "_opOr", [StringLit op, g, l, r]) <- collectApp (App f x) =
+      let known e = isConcrete e
+          isNum e = case e of
+            IntLit _ -> True
+            FloatLit _ -> True
+            _ -> False
+      in if isNum l && isNum r then reduceBinOp op l r
+         else if (known l && not (isNum l)) || (known r && not (isNum r))
+           then reduceD d env (App (App g l) r)
+           else App (App (App (App (Builtin "_opOr") (StringLit op)) g) l) r
+-- A primitive operator (an extended operator's fallback): computed when
+-- the operands are known, otherwise left as the primitive's call
+reduceApp _ _ (App (Builtin op) l) r
+  | op `elem` openOperators = case reduceBinOp op l r of
+      BinOp _ l' r' -> App (App (Builtin op) l') r'
+      v -> v
 -- A saturated call of a Builtin node (a builtin as a prelude or module
 -- function's body has it) on known values: computed, whatever the names
 -- in scope here are (the name may not mean the builtin where it was
@@ -2319,6 +2364,11 @@ mergeOpenDefs bindings =
     merge bodyMap (seen, acc) b =
       let name = bindName b
       in case Map.lookup name seen of
+        -- (the first extension of a builtin operator extends the primitive)
+        Nothing | name `elem` openOperators
+                , Just body' <- chainOpen (wrapLambda (bindParams b) (bindBody b)) (primOperator name) ->
+          let b1 = b { bindBody = body', bindParams = [] }
+          in (Map.insert name b1 seen, b1 : acc)
         Nothing -> (Map.insert name b seen, b : acc)
         Just old ->
           let oldBody = resolveAlias bodyMap (wrapLambda (bindParams old) (bindBody old))
@@ -2333,6 +2383,66 @@ mergeOpenDefs bindings =
       Just body -> resolveAlias bodyMap body
       Nothing   -> Name n
     resolveAlias _ e = e
+
+-- | The builtin operators a program can extend, as open functions: an
+-- extension (a match without a catch-all) falls back to the primitive
+openOperators :: [Text]
+openOperators = ["+", "-", "*", "/", "%", "**", "==", "/=", "<", ">", "<=", ">="]
+
+-- | The primitive operator, as a function. Its calls are Builtin
+-- applications, not BinOp: a BinOp is looked up in scope again (it would
+-- reach the extension), and these become BinOp only after reduction.
+primOperator :: Text -> Expr
+primOperator op = Lam "_a" (Lam "_b" (App (App (Builtin op) (Name "_a")) (Name "_b")))
+
+-- | _opOr op (op's definition) a b: the primitive op of a and b when both
+-- are numbers, otherwise the definition's call. (For an extension that
+-- numbers fall through: see numbersFallThrough.)
+opOr :: Text -> Expr -> Expr -> Expr
+opOr op l r = App (App (App (App (Builtin "_opOr") (StringLit op)) (Name op)) l) r
+
+-- | Whether a definition of operator op gives the primitive for any two
+-- numbers: each of its matches, on a parameter, has only constructor
+-- patterns (not True or False, which match 1 and 0) without guards, and
+-- falls back to the primitive or to another such match
+numbersFallThrough :: Text -> Expr -> Bool
+numbersFallThrough op v = case v of
+  Lam a (Lam b body) -> go [a, b] body
+  _ -> False
+  where
+    go ps e = case e of
+      Case (Name s) alts | s `elem` ps, not (null alts) ->
+        let (tagged, rest) = splitAt (length alts - 1) alts
+        in all ctorAlt tagged && all (\(Alt p g b) -> fallback p g && go ps b) rest
+      App (App (Builtin o) (Name x)) (Name y) -> o == op && [x, y] == ps
+      _ -> False
+    ctorAlt (Alt p g _) = g == Nothing && case p of
+      PRec t _ -> t `notElem` ["True", "False"]
+      _ -> False
+    fallback p g = g == Nothing && case p of
+      PWild -> True
+      _ -> False
+
+-- | The uses of operator op in e as calls of its definition (op a b), or
+-- with checked, when numbers fall through it, as opOr's
+operatorCalls :: Text -> Bool -> Expr -> Expr
+operatorCalls op checked = go
+  where
+    go e = case e of
+      BinOp o l r | o == op ->
+        if checked then opOr op (go l) (go r) else App (App (Name op) (go l)) (go r)
+      -- (a lambda or let that binds the name means its own)
+      Lam p _ | p == op -> e
+      _ -> mapChildren go e
+
+-- | Builtin operator applications (primOperator's) back to BinOp, once a
+-- program is reduced
+primOperatorsToBinOps :: Expr -> Expr
+primOperatorsToBinOps = go
+  where
+    go e = case e of
+      App (App (Builtin op) l) r | op `elem` openOperators -> BinOp op (go l) (go r)
+      _ -> mapChildren go e
 
 -- | Open function chaining: a redefined *function* whose match has no
 -- catch-all extends the earlier definition.  Plain values never chain: a

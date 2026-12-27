@@ -1,0 +1,2 @@
+(x + x)
+Err (msg = type error: cannot apply operator + to Sym and Int)

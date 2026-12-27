@@ -1,0 +1,5 @@
+-- (open_operators_import: + extended for a symbolic expression type)
+E = {Sym name; Add l r}
+(+) a b = a -> Sym = Add a b; Add = Add a b
+show e = e -> Sym = e.name; Add = "(" + show e.l + " + " + show e.r + ")"; _ = toString e
+twice x = x + x
