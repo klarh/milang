@@ -1,0 +1,10 @@
+Lam (param = x; body = Op (op = +; left = Op (op = *; left = Float (val = 3); right = Op (op = *; left = Var (name = x); right = Var (name = x))); right = Float (val = 2)))
+[]
+Lam (param = x; body = Op (op = +; left = Op (op = *; left = Var (name = n); right = Var (name = x)); right = Int (val = 1)))
+[n]
+Lam (param = k; body = Op (op = +; left = App (fn = Var (name = fact); arg = Var (name = k)); right = Int (val = 1)))
+[fact]
+Lam
+Lam (param = y; body = Op (op = -; left = Var (name = y); right = Int (val = 1)))
+2
+14

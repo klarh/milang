@@ -292,6 +292,8 @@ compileName cx sc n
         Just v -> \_ -> pure v
         Nothing
           | Just (c, _) <- T.uncons n, isUpper c -> \_ -> pure (VRec n [])
+          -- (reflect left to run time: in a function that was not inlined)
+          | n == "reflect" -> \_ -> throwIn lbl "reflect needs a function known at compile time"
           | otherwise -> \_ -> throwIn lbl ("unbound variable: " <> n)
   where lbl = cxLabel cx
 

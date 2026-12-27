@@ -1,0 +1,6 @@
+-- reflect of a function chosen at run time is a compile error (nothing is
+-- printed: the program does not run)
+main world =
+  world.io.println "not printed"
+  f = if (len world.argv > 5) (\x -> x) (\x -> x + 1)
+  world.io.println (toString (reflect f).code)

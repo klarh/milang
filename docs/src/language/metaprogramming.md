@@ -25,7 +25,7 @@ Each syntactic form maps to a specific record `tag`:
 | `#x` | `Var (name = "x")` |
 | `#(f x)` | `App (fn = Var (name = "f"); arg = Var (name = "x"))` |
 | `#(a + b)` | `Op (op = "+"; left = ...; right = ...)` |
-| `#(\x -> x)` | `Fn (param = "x"; body = ...)` |
+| `#(\x -> x)` | `Lam (param = "x"; body = ...)` |
 
 Because quoted ASTs are ordinary records you can inspect their `fields`, pass them
 to functions, and build new ASTs by constructing records directly.
@@ -133,6 +133,54 @@ AST, which can be inspected, transformed, or conditionally evaluated. For
 simple conditional laziness (like `if`), the effect is the same — but
 auto-quote opens the door to user-defined control flow, macros that inspect
 their arguments, and other metaprogramming patterns.
+
+## Reflect: a function's code after reduction
+
+`#expr` captures code as written: the names in it are just names. `reflect f`
+instead gives a function's code **after partial evaluation**, at compile time:
+constants are folded in and the helpers it calls are inlined, so what is left
+is the function itself. This lets a library compile ordinary milang functions
+to something else (GPU kernels, SQL, another language) without asking its users
+to write quoted code.
+
+`reflect f` is a record with three fields:
+
+| Field | What it holds |
+|---|---|
+| `code` | The function, quoted (a `Lam` record, as `#` gives) |
+| `env` | A record of the values of the names `code` uses that are only known at run time |
+| `defs` | A record of the quoted definitions of the functions `code` calls that could not be inlined (recursive ones), and of those they call in turn |
+
+```milang,run
+sq x = x * x
+scale = 3.0
+poly a = \x -> scale * sq x + a
+fact n = if (n <= 1) 1 (n * fact (n - 1))
+
+main world =
+  n = len world.argv
+  world.io.println (toString (reflect (poly 2.0)).code)
+  r = reflect (\x -> n * x + fact x)
+  world.io.println (toString r.code)
+  world.io.println (toString (fieldNames r.env))
+  world.io.println (toString (fieldNames r.defs))
+```
+
+`poly 2.0` reflects with `scale`, `sq` and `a` already inlined. In the
+second function, `n` is only known at run time, so its value is in `env`, and
+`fact` is recursive, so its reduced definition is in `defs`.
+
+`f` must be a function known at compile time. Reflecting a function chosen at
+run time is a compile error. A function of your own can call `reflect` on its
+parameter: the call is resolved where that function is used, once the
+argument is known.
+
+```milang
+codeOf f = (reflect f).code
+k = codeOf (\x -> x + 1)    -- Lam (param = x; body = Op ...)
+```
+
+Since `code` is an ordinary quoted function, `$r.code` splices it back.
 
 ## Inspection commands
 

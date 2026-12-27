@@ -335,6 +335,9 @@ nExprToC0 st (Name n) =
       -- Auto-constructor for capitalized names (Just, Cons, etc.)
       | not (T.null n) && let c = T.head n in c >= 'A' && c <= 'Z' ->
         pure $ "mi_auto_ctor(" ++ cStringLit (T.unpack n) ++ ")"
+      -- (reflect left to run time: in a function that was not inlined)
+      | n == "reflect" ->
+        pure "(mi_error(NULL, \"reflect needs a function known at compile time\"), mi_int(0))"
       | otherwise ->
         -- Variable not in scope — should have been captured.
         -- Emit a runtime error for debugging.
