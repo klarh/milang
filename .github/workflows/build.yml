@@ -104,6 +104,19 @@ jobs:
         restore-keys: |
           ${{ runner.os }}-milang-bin-
 
+    # Imports by URL the tests download (tests/url_import.mi), kept between
+    # runs so a GitHub hiccup (a 503 from raw.githubusercontent.com) does
+    # not fail CI. They are pinned by sha256, which milang checks on a
+    # cached copy too; the key changes with the test that names them.
+    - name: Cache imports by URL
+      uses: actions/cache@v4
+      with:
+        path: |
+          ${{ runner.temp }}/xdg-cache/milang
+          !${{ runner.temp }}/xdg-cache/milang/bin
+          !${{ runner.temp }}/xdg-cache/milang/bin-sources
+        key: ${{ runner.os }}-milang-url-imports-${{ hashFiles('tests/url_import.mi') }}
+
     - name: Run Tests using compiled binary
       shell: bash
       env:
@@ -165,5 +178,20 @@ jobs:
         path: out/*
         if-no-files-found: error
 
+    # Imports by URL the tests download (tests/url_import.mi), kept between
+    # runs so a GitHub hiccup (a 503 from raw.githubusercontent.com) does
+    # not fail CI. They are pinned by sha256, which milang checks on a
+    # cached copy too; the key changes with the test that names them.
+    - name: Cache imports by URL
+      uses: actions/cache@v4
+      with:
+        path: |
+          ${{ runner.temp }}/xdg-cache/milang
+          !${{ runner.temp }}/xdg-cache/milang/bin
+          !${{ runner.temp }}/xdg-cache/milang/bin-sources
+        key: ${{ runner.os }}-milang-url-imports-${{ hashFiles('tests/url_import.mi') }}
+
     - name: Run compiled-mode tests using the static binary
+      env:
+        XDG_CACHE_HOME: ${{ runner.temp }}/xdg-cache
       run: python tests/run.py -m out/milang --mode native --cc cc
