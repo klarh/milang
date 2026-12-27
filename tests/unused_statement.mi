@@ -1,0 +1,17 @@
+-- A line indented under a binding is a statement of its block, not a
+-- continuation of the expression above it: here f is join ",", and the
+-- list is a statement whose value is never used. That is warned about.
+f x = join ","
+  [ "a"
+  , x ]
+-- (continued with \, or in parentheses, it is one expression)
+g x = join "," \
+  [ "a"
+  , x ]
+h x = join "," (
+  [ "a"
+  , x ])
+main world =
+  world.io.println (typeOf (f "b"))
+  world.io.println (g "c")
+  world.io.println (h "d")
