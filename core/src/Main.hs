@@ -130,6 +130,7 @@ data ReduceOpts = ReduceOpts
   , reduceJSON      :: Bool
   , reduceNoPrelude :: Bool
   , reduceNoReduce  :: Bool
+  , reduceOwn       :: Bool
   , reduceOut       :: Maybe FilePath
   }
 
@@ -237,6 +238,7 @@ reduceParser = fmap CmdReduce $ ReduceOpts
   <*> switch (long "json" <> help "Output structured JSON IR")
   <*> switch (long "no-prelude" <> help "Skip prelude injection")
   <*> switch (long "no-reduce" <> help "Show parsed AST without reduction")
+  <*> switch (long "own" <> help "Show only the file's own bindings (not the prelude's)")
   <*> optional (strOption (short 'o' <> long "output" <> metavar "FILE"
         <> help "Write output to file (default: stdout)"))
 
@@ -247,6 +249,7 @@ dumpParser = fmap CmdReduce $ ReduceOpts
   <*> switch (long "json" <> help "Output structured JSON IR")
   <*> pure False
   <*> pure True  -- --no-reduce is always on for dump
+  <*> pure False
   <*> optional (strOption (short 'o' <> long "output" <> metavar "FILE"
         <> help "Write output to file (default: stdout)"))
 
@@ -255,6 +258,7 @@ rawReduceParser = fmap CmdReduce $ ReduceOpts
   <$> argument str (metavar "FILE" <> help "Milang source file")
   <*> switch (long "json" <> help "Output structured JSON IR")
   <*> pure True  -- --no-prelude is always on for raw-reduce
+  <*> pure False
   <*> pure False
   <*> optional (strOption (short 'o' <> long "output" <> metavar "FILE"
         <> help "Write output to file (default: stdout)"))
@@ -1724,9 +1728,17 @@ cmdReduce cc noCache opts = do
         -- Full reduce with prelude and imports
         (reduced, _) <- loadAndReduce cc noCache file
         pure reduced
-  let output = if reduceJSON opts
-        then BSL.unpack (encodePretty (exprToJSON result))
-        else prettyExpr 0 result
+  -- (--own: the bindings the file itself makes, in its order)
+  let ownNames = case ast of
+        Namespace bs -> [ bindName b | b <- bs ]
+        _ -> []
+      result' = case result of
+        Namespace bs | reduceOwn opts ->
+          Namespace [ b | n <- ownNames, b <- take 1 [ b' | b' <- bs, bindName b' == n ] ]
+        _ -> result
+      output = if reduceJSON opts
+        then BSL.unpack (encodePretty (exprToJSON result'))
+        else prettyExpr 0 result'
   case reduceOut opts of
     Nothing -> putStrLn output
     Just f  -> writeFile f (output ++ "\n")

@@ -16,7 +16,7 @@ import qualified Data.Text as T
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Graph (stronglyConnComp, SCC(..))
-import Data.List (isPrefixOf, foldl', nub)
+import Data.List (isPrefixOf, foldl', nub, partition)
 import Text.Read (readMaybe)
 import Data.Char (isAlpha, isDigit, isUpper, ord)
 import Data.Text.Encoding (encodeUtf8, decodeUtf8')
@@ -665,7 +665,20 @@ reduceD d env (With body bindings) =
       body' = reduceD d env' body
       bs' = map (reduceBind d env') bindings
       keepBinding b = isResidual (bindBody b) || envIsImpure (bindName b) env'
-      residualBs = filter keepBinding bs'
+      residualBs0 = filter keepBinding bs'
+      -- (a binding whose value is known is dropped: not while what is left
+      -- still refers to it by name)
+      dropped0 = filter (not . keepBinding) bs'
+      residualBs
+        | null dropped0 = residualBs0
+        | otherwise =
+            let needs = Set.unions (exprFreeVars body' : map (exprFreeVars . bindBody) residualBs0)
+                grow need dropped =
+                  let (add, rest) = partition (\b -> bindName b `Set.member` need) dropped
+                  in if null add then [] else
+                       add ++ grow (Set.unions (need : map (exprFreeVars . bindBody) add)) rest
+                restored = Set.fromList (map bindName (grow needs dropped0))
+            in filter (\b -> keepBinding b || bindName b `Set.member` restored) bs'
       result = case body' of
         -- a block whose result is a binding that is an error, as in
         -- { _stmt = error "x"; _stmt }, is that error (so a top-level
@@ -949,9 +962,17 @@ evalSCC d env (AcyclicSCC b) =
       -- propagate envRec status so the alias is also treated as recursive.
       -- This prevents the App handler from inlining the recursive body
       -- when the alias name is used (e.g. shadow-renamed builtins).
+      -- (only for functions: a constructor's binding, True = True (), counts
+      -- as recursive by its tag, and an alias of it, as in a block's last
+      -- statement, is just the value)
       env3 = case body of
-        Name m | Set.member m (envRec env2) -> env2 { envRec = Set.insert name (envRec env2) }
+        Name m | Set.member m (envRec env2), isFunctionValue val -> env2 { envRec = Set.insert name (envRec env2) }
         _      -> env2
+      isFunctionValue v = case v of
+        Lam _ _ -> True
+        With (Lam _ _) _ -> True
+        Name _ -> True
+        _ -> False
   in case val of
        Error _ -> env3  -- don't insert error nodes (type mismatches, etc.)
        _       -> envInsert name val env3

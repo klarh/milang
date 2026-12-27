@@ -320,6 +320,22 @@ def test_api_uses(e):
     assert rc == 0 and "world.fs.read.link\n" in out and "std/list.take\n" in out, out[:500] + err
 
 
+def test_reduce_own(e):
+    path = os.path.join(e.root, "own", "own.mi")
+    write(path, 'square x = x * x\n'
+                'answer = square 6 + square 2\n'
+                'evens = filter (\\x -> x % 2 == 0) (range 0 7)\n'
+                'main world = world.io.println answer\n')
+    rc, out, err = e.run("reduce", "--own", path)
+    assert rc == 0, out + err
+    names = re.findall(r"^  (\w+) =", out, re.M)
+    assert names == ["square", "answer", "evens", "main"], out
+    assert "answer = 40" in out, out
+    assert "evens = [0, 2, 4, 6]" in out, out
+    rc, out, err = e.run("reduce", path)
+    assert rc == 0 and "toString" in out, "without --own, the prelude is shown too"
+
+
 def main():
     args = parser.parse_args()
     milang = os.path.abspath(args.milang) if os.path.sep in args.milang else args.milang
@@ -342,6 +358,7 @@ def main():
         ("milang update compiles the project", test_update_check),
         ("milang api", test_api),
         ("milang api --uses", test_api_uses),
+        ("milang reduce --own", test_reduce_own),
     ]
     failed = 0
     try:

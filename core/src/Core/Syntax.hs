@@ -146,8 +146,14 @@ prettyExpr i (App f x)       =
   "(" ++ prettyExpr i f ++ " " ++ prettyExpr i x ++ ")"
 prettyExpr i (Lam p b)       =
   "(\\" ++ T.unpack p ++ " -> " ++ prettyExpr i b ++ ")"
-prettyExpr i (Record tag bs) =
-  (if T.null tag then "" else T.unpack tag ++ " ") ++ "(" ++ prettyBindings i bs ++ ")"
+prettyExpr i e@(Record tag bs)
+  -- (a list whose cells are all known: as written, [a, b])
+  | Just xs <- consList e = "[" ++ intercalate ", " (map (prettyExpr i) xs) ++ "]"
+  | otherwise = (if T.null tag then "" else T.unpack tag ++ " ") ++ "(" ++ prettyBindings i bs ++ ")"
+  where
+    consList (Record "Nil" []) = Just []
+    consList (Record "Cons" [Binding _ "head" [] h _, Binding _ "tail" [] t _]) = (h :) <$> consList t
+    consList _ = Nothing
 prettyExpr i (FieldAccess e f) =
   prettyExpr i e ++ "." ++ T.unpack f
 prettyExpr i (Namespace bs)  =

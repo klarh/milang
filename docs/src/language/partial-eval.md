@@ -81,6 +81,7 @@ milang ships two commands for inspecting what the compiler sees:
 ```bash
 milang dump file.mi      -- parsed AST (before reduction)
 milang reduce file.mi    -- AST after partial evaluation (what codegen sees)
+milang reduce --own file.mi  -- the same, the file's own bindings only
 ```
 
 Comparing the two on the same file shows exactly which expressions were

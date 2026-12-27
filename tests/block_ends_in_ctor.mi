@@ -1,0 +1,21 @@
+-- A block whose last statement is a constructor of the prelude's unions
+-- (True, False, Nothing, Nil), inside a match and on its own
+
+stopped st = st ->
+  Timeout =
+    a = 1
+    True
+  _ = False
+
+none x =
+  y = x + 1
+  Nothing
+
+empty x =
+  y = x
+  Nil
+
+main world =
+  world.io.println [stopped Timeout, stopped 3]
+  world.io.println (none 1)
+  world.io.println (empty 2)

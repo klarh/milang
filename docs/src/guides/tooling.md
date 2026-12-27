@@ -11,6 +11,7 @@ This page collects practical tips for building Milang programs and the documenta
   - `milang run --keep-c file.mi` — compile and run, keeping the generated C file
   - `milang compile file.mi -o output.c` — emit standalone C
   - `milang reduce file.mi` — show partially-evaluated AST (what the codegen sees)
+  - `milang reduce --own file.mi` — the same, only the file's own bindings (not the prelude's)
   - `milang reduce --no-reduce file.mi` — show parsed AST before reduction (formerly `dump`)
   - `milang reduce --no-prelude file.mi` — reduce without prelude injection (formerly `raw-reduce`)
   - `milang reduce --json file.mi` — output structured JSON IR for use in external backends
