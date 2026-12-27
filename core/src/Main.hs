@@ -684,7 +684,7 @@ checkResolved file resolved =
       msgs = dedupByLine (map fmtWarn userWarns ++ privateAccessErrors resolved
                           ++ (if null modErrs then unboundNameErrors resolved reduced else modErrs)
                           ++ targetWorldErrors reduced ++ reflectErrors reduced)
-  in (msgs, dedupByLine (preludeShadowWarnings resolved), reduced)
+  in (msgs, dedupByLine (sourceWarnings resolved), reduced)
 
 -- | Uses of reflect left unresolved in the program's own bindings after
 -- reduction: on a value that is not a function known at compile time.
@@ -864,6 +864,46 @@ privateAccessErrors _ = []
 -- its own parameters, unchanged, back to the name (recursion through it on
 -- smaller data, like an iterator's `map f rest`, is fine). Each namespace
 -- is checked on its own.
+-- | Warnings about a program's (or a module's) own code
+sourceWarnings :: Expr -> [(Maybe SrcPos, String)]
+sourceWarnings e = preludeShadowWarnings e ++ unusedStatementWarnings e
+
+-- | Statements of a block whose value is not used and that only compute
+-- data (a list, a record, a literal, a lambda, an operator): most often a
+-- line meant to continue the expression above it, as in
+--   f x = join ","
+--     [a, b]
+-- where the indented line is a statement of f's block, and f is join ",".
+-- (Not the modules a program imports: they are checked as they load.)
+unusedStatementWarnings :: Expr -> [(Maybe SrcPos, String)]
+unusedStatementWarnings e = case e of
+  Namespace bs -> concatMap (go . bindBody) bs
+  _ -> []
+  where
+    go ex = case ex of
+      Namespace _ -> []
+      With body bs ->
+        [ (bindPos b, "the value of this line is not used: indented under the line above, it is a statement of "
+            ++ "that block, not part of its expression (end the line above with \\ to continue it, or "
+            ++ "put the expression in parentheses)")
+        | b <- bs, "_stmt_" `T.isPrefixOf` bindName b
+        , maybe False (not . ("<" `isPrefixOf`) . srcFile) (bindPos b)
+        , onlyData (bindBody b)
+        , not (Set.member (bindName b) (Set.unions (exprFreeVars body : [ exprFreeVars (bindBody o) | o <- bs ]))) ]
+        ++ go body ++ concatMap (go . bindBody) bs
+      _ -> concatMap go (exprChildren ex)
+    onlyData ex = case ex of
+      IntLit _ -> True
+      FloatLit _ -> True
+      SizedInt {} -> True
+      SizedFloat {} -> True
+      StringLit _ -> True
+      ListLit _ -> True
+      Record _ _ -> True
+      Lam _ _ -> True
+      BinOp op _ _ -> op `elem` binopNames
+      _ -> False
+
 preludeShadowWarnings :: Expr -> [(Maybe SrcPos, String)]
 -- (Imported modules are checked as they are loaded, in loadModuleSource.)
 preludeShadowWarnings e = case e of
@@ -1449,9 +1489,9 @@ loadModuleSource ctx relPath src = do
       modifyIORef (rcInProgress ctx) (Set.delete relPath)
       pure $ Error (T.pack err)
     Right resolved -> do
-      unless (null (preludeShadowWarnings resolved)) noteWarned
+      unless (null (sourceWarnings resolved)) noteWarned
       mapM_ (\(pos, msg) -> hPutStrLn stderr $ "warning: " ++ fmtLoc relPath pos ++ ": " ++ msg)
-            (preludeShadowWarnings resolved)
+            (sourceWarnings resolved)
       -- Pre-reduce module with its own prelude, then strip
       -- prelude bindings. This gives modules automatic access
       -- to prelude functions without leaking them into exports.

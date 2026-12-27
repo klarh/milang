@@ -29,5 +29,5 @@ main world =
   world.io.println [(), {}]
   world.io.println ((x = 1; y = 2) <- (y = 7))
   world.io.println (norm (x = 3; y = 4) + norm {x = 1; y = x})
-  0
   norm p = p.x * p.x + p.y * p.y
+  0

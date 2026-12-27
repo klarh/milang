@@ -72,6 +72,21 @@ main world =
 
 Statements in the same block must start in the same column.
 
+Forgetting the `\` after a binding's line changes what the binding is,
+without an error. Here `f` is `join ","`, a function waiting for its list,
+and the list below it is a statement of `f`'s local scope that nothing
+uses:
+
+```milang
+f x = join ","
+  [x, "b"]
+```
+
+The compiler warns about a line like that: one whose value is never used
+and that only computes data (a list, a record, a literal, a lambda or an
+operator). End the line above with `\`, or open a parenthesis on it, to
+make both lines one expression.
+
 ## `if` Is a Function, Not a Keyword
 
 There are no keywords in milang.  `if` is a prelude function with
