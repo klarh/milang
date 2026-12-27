@@ -35,7 +35,7 @@ import Core.Syntax
 import Core.Parser (parseProgram, parseProgramWith, parseExpr)
 import Core.Lexer (Assoc(..), OpTable)
 import Text.Megaparsec (errorBundlePretty)
-import Core.Reduce (reduce, reduceProgram, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, patVars, substExpr, isPrivateName, chainOpen, worldCapabilities, Target(..), Threads(..), targetWorld, builtinEnvFor)
+import Core.Reduce (primOperatorsToBinOps, reduce, reduceProgram, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, patVars, substExpr, isPrivateName, chainOpen, worldCapabilities, Target(..), Threads(..), targetWorld, builtinEnvFor)
 import Core.Eval (runInterpreted)
 import Core.FFIBridge (ffiHooks)
 import Core.Optimize (optimize)
@@ -669,7 +669,9 @@ checkProgramFile cc noCache file = do
 checkResolved :: FilePath -> Expr -> ([(Maybe SrcPos, String)], [(Maybe SrcPos, String)], Expr)
 checkResolved file resolved =
   let withPrelude = injectPrelude True resolved
-      (reduced, ws) = reduceProgram targetEnv withPrelude
+      (reduced0, ws) = reduceProgram targetEnv withPrelude
+      -- (the primitive operators extended operators fall back to, as BinOp)
+      reduced = primOperatorsToBinOps reduced0
       -- Filter out prelude-origin errors
       userWarns = filter (not . isPreludeWarning) ws
       -- Dedup and format errors

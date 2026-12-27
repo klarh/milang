@@ -1,0 +1,5 @@
+-- A module's extension of + is not in effect where it is not imported
+s = import "lib/open_operators_sym.mi"
+main world =
+  world.io.println (s.show (s.twice (s.Sym "x")))
+  world.io.println (toString (world.task.try (\w -> s.Sym "x" + 1)))

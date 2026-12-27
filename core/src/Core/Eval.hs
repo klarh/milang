@@ -173,6 +173,20 @@ compile cx sc expr = case expr of
           inFn lbl (binop op a b)
     | otherwise -> compile cx sc (App (App (Name op) l) r)
 
+  -- (an extended operator: the primitive for numbers, see opOrView)
+  App _ _ | Just (op, g, l, r) <- opOrView expr ->
+    let gc = compile cx sc g; lc = compile cx sc l; rc = compile cx sc r; lbl = cxLabel cx
+        isNum v = case v of
+          VInt _ -> True; VFloat _ -> True; VFloat32 _ -> True; VSized {} -> True
+          _ -> False
+    in \env -> do
+      a <- lc env >>= forceV
+      b <- rc env >>= forceV
+      if isNum a && isNum b then inFn lbl (binop op a b) else do
+        gv <- gc env
+        ga <- applyValue gv a
+        applyValue ga b
+
   App f x ->
     let fc = compile cx sc f; xc = compile cx sc x; lbl = cxLabel cx
     in \env -> do

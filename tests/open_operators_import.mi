@@ -1,0 +1,7 @@
+-- An extension of + is in effect where it is imported, and in its module
+s = import "lib/open_operators_sym.mi"
+{(+); show} = import "lib/open_operators_sym.mi"
+main world =
+  world.io.println (show (s.twice (s.Sym "x")))
+  world.io.println (show (s.Sym "y" + 1))
+  world.io.println (toString (2 + 3))

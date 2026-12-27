@@ -131,6 +131,38 @@ exprChildren (Quote e) = [e]
 exprChildren (Splice e) = [e]
 exprChildren _ = []
 
+-- | A call of an extended operator whose extension leaves numbers to the
+-- primitive: _opOr "op" g l r is the primitive op of l and r when both
+-- are numbers, otherwise g l r
+opOrView :: Expr -> Maybe (Text, Expr, Expr, Expr)
+opOrView (App (App (App (App (Builtin "_opOr") (StringLit op)) g) l) r) = Just (op, g, l, r)
+opOrView _ = Nothing
+
+-- | The _opOr calls in e as the primitive operator (for code whose
+-- operands are known to be numbers)
+opOrToBinOp :: Expr -> Expr
+opOrToBinOp e = case opOrView e of
+  Just (op, _, l, r) -> BinOp op (opOrToBinOp l) (opOrToBinOp r)
+  Nothing -> mapChildren opOrToBinOp e
+
+-- | An expression with f applied to each of its children (exprChildren's)
+mapChildren :: (Expr -> Expr) -> Expr -> Expr
+mapChildren f e = case e of
+  BinOp op l r -> BinOp op (f l) (f r)
+  App g x -> App (f g) (f x)
+  Lam p b -> Lam p (f b)
+  Record t bs -> Record t (map onBind bs)
+  FieldAccess x n -> FieldAccess (f x) n
+  Namespace bs -> Namespace (map onBind bs)
+  Case sc alts -> Case (f sc) [Alt p (fmap f g) (f b) | Alt p g b <- alts]
+  Thunk x -> Thunk (f x)
+  ListLit es -> ListLit (map f es)
+  With x bs -> With (f x) (map onBind bs)
+  Quote x -> Quote (f x)
+  Splice x -> Splice (f x)
+  _ -> e
+  where onBind b = b { bindBody = f (bindBody b) }
+
 -- ── Pretty printing ───────────────────────────────────────────────
 
 prettyExpr :: Int -> Expr -> String

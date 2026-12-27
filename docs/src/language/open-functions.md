@@ -73,6 +73,34 @@ main world =
   world.io.println (toString (Pair "hello" True))
 ```
 
+### Operators
+
+The arithmetic and comparison operators, `+ - * / % ** == /= < > <= >=`,
+are open functions over the primitives. An extension (a match with no
+catch-all) handles your types, and everything else, numbers and strings
+included, still goes to the primitive:
+
+```milang,run
+V = {V x y}
+(+) a b = a -> V = V (a.x + b.x) (a.y + b.y)
+(==) a b = a -> V = a.x == b.x && a.y == b.y
+
+main world =
+  world.io.println (toString (V 1 2 + V 3 4))
+  world.io.println (toString (V 1 2 == V 1 2))
+  world.io.println (toString (2 + 3))
+  world.io.println (toString (fold (+) (V 0 0) [V 1 1, V 2 2]))
+```
+
+As with other names, an extension is in effect in its own scope: in the
+file (and the prelude functions used there, like `fold` and `sum`) or the
+block that defines it. Another module sees it only by importing it, as
+`{(+)} = import "vec.mi"`; a module's own definitions use it either way.
+
+An extension that only matches constructors costs nothing where the
+compiler knows the operands are numbers: those uses compile to the
+primitive. Where it doesn't know, the program checks at run time.
+
 ### Your own open functions
 
 Any function can be open, not just the prelude's. Here `eq` starts as

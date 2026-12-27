@@ -1,0 +1,8 @@
+V (x = 4; y = 6)
+1
+0
+V (x = 3; y = 6)
+0
+ab
+Err (msg = type error: cannot apply operator * to V and Int)
+V (x = 3; y = 3)
