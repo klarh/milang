@@ -80,9 +80,10 @@ fetchRemote noCache url = do
   if exists
     then pure $ Right cachedFile
     else do
-      -- (a server's passing trouble, a 503 say, is tried again)
+      -- (a server's passing trouble, a 503 say, is tried again: 4 times,
+      -- waiting 1, 2, 4 and 8 seconds, curl's own backoff)
       (ec, _, cerr) <- readProcessWithExitCode
-        "curl" ["-fsSL", "--retry", "3", "--retry-delay", "1", "-o", cachedFile, "--", url] ""
+        "curl" ["-fsSL", "--retry", "4", "-o", cachedFile, "--", url] ""
       case ec of
         ExitSuccess   -> pure $ Right cachedFile
         ExitFailure c -> do
