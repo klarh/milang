@@ -1,0 +1,19 @@
+-- Triple-quoted strings keep their last line, wherever the closing """ is
+atColumn0 = """
+a
+b
+"""
+indented = """
+    a
+      b
+    """
+sameLine = """
+  a
+  b"""
+oneLine = """one line"""
+main world =
+  world.io.println atColumn0
+  world.io.println indented
+  world.io.println sameLine
+  world.io.println oneLine
+  world.io.println (toString (len atColumn0))
