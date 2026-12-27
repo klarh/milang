@@ -482,6 +482,20 @@ reduceD d env (App f x)
       Builtin "compiles" -> True
       _ -> False
 
+-- reflect f: f's code after partial evaluation, at compile time, as data:
+-- code (the quoted function), env (a record of the values its free names
+-- have at run time) and defs (the quoted functions it calls that were not
+-- inlined, recursive ones, with those they call in turn). f must be a
+-- function known at compile time.
+reduceD d env (App f x)
+  | isReflectRef f = reflectFn d env (forceThunk d env (reduceD d env x))
+  where
+    isReflectRef g = case g of
+      Name n -> stripShadowPrefix n == "reflect"
+                && (isBuiltinRef env n || envLookup n env == Nothing)
+      Builtin "reflect" -> True
+      _ -> False
+
 reduceD d env (App f x) =
   -- Check for single-arg builtins by name before env lookup (e.g. len on strings).
   -- The reduced argument is shared with the paths below, so a builtin that
@@ -1199,6 +1213,46 @@ reduceApp d env (App (Name "__ffi_apply") annotateExpr) ns@(Namespace _) =
   in ffiApply descriptors ns
 reduceApp _ _ f x = App f x
 
+-- | reflect's result for a reduced value (see reduceD): the function as
+-- quoted code, with a record of its free names' values (env) and the
+-- quoted definitions of the functions it calls by name (defs)
+reflectFn :: Int -> Env -> Expr -> Expr
+reflectFn d env v = case known v of
+  Just fn ->
+    let (defs, rt) = walk Set.empty [] [] (Set.toList (exprFreeVars fn))
+    in Record "Reflected"
+         [ mkBind "code" (quoteExpr fn)
+         , mkBind "env" (Record "" [mkBind n (Name n) | n <- reverse rt])
+         , mkBind "defs" (Record "" [mkBind n (quoteExpr e) | (n, e) <- reverse defs]) ]
+  -- (a name not known yet, as a parameter is, may be once its function
+  -- is inlined: the call stays until then)
+  Nothing | Name _ <- v -> App (Builtin "reflect") v
+          | otherwise -> Error "reflect needs a function known at compile time"
+  where
+    -- (a name of a known function, as a recursive one stays, is that function)
+    known e = case e of
+      Lam _ _ -> Just e
+      Name n | Just l@(Lam _ _) <- envLookup n env -> Just (reduceD d env l)
+      _ -> Nothing
+    walk _ defs rt [] = (defs, rt)
+    walk seen defs rt (n : ns)
+      | Set.member n seen = walk seen defs rt ns
+      | otherwise =
+          let seen' = Set.insert n seen
+          in case classify n of
+               Just (Left l) -> walk seen' ((n, l) : defs) rt (ns ++ Set.toList (exprFreeVars l))
+               Just (Right ()) -> walk seen' defs (n : rt) ns
+               Nothing -> walk seen' defs rt ns
+    -- a known function (Left), a value only known at run time (Right), or
+    -- a builtin or constructor, left as its name (Nothing)
+    classify n
+      | isBuiltinRef env n || Set.member n builtinNames = Nothing
+      | otherwise = case envLookup n env of
+          Just l@(Lam _ _) -> Just (Left (reduceD d env l))
+          Just (Builtin _) -> Nothing
+          Just (Record _ _) -> Nothing
+          _ -> Just (Right ())
+
 -- | Names that are handled as builtins (pattern-matched in tryBuiltin1 or
 -- reduceApp).  Used by evalBindings to exclude false SCC dependency edges
 -- when a module binding references a name that is also a builtin.
@@ -1210,7 +1264,7 @@ builtinNames = Set.fromList (map primName prims) <> Set.fromList
   , "replace", "slice", "indexOf", "split", "join"
   , "concat"
   , "error", "byteAt", "fromByte", "bitAnd", "bitOr", "bitXor"
-  , "compiles"
+  , "compiles", "reflect"
   ]
 
 -- | Builtins implemented by the C runtime (see Core.Builtins).

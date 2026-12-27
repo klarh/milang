@@ -1,0 +1,29 @@
+-- reflect f: f's code after partial evaluation, as data. Constants and
+-- the helpers it calls are inlined; values known only at run time are in
+-- env; functions that could not be inlined (recursive ones) are in defs.
+sq x = x * x
+scale = 3.0
+poly a = \x -> scale * sq x + a
+fact n = if (n <= 1) 1 (n * fact (n - 1))
+-- (reflect in a function of its own: resolved where it is used)
+codeOf f = (reflect f).code
+codes fs = fs ->
+  [] = []
+  [f, ...rest] = Cons (codeOf f) (codes rest)
+main world =
+  n = len world.argv
+  r1 = reflect (poly 2.0)
+  world.io.println (toString r1.code)
+  world.io.println (toString (fieldNames r1.env))
+  r2 = reflect (\x -> n * x + 1)
+  world.io.println (toString r2.code)
+  world.io.println (toString (fieldNames r2.env))
+  r3 = reflect (\k -> fact k + 1)
+  world.io.println (toString r3.code)
+  world.io.println (toString (fieldNames r3.defs))
+  world.io.println (toString (tag r3.defs.fact))
+  world.io.println (toString (codeOf (\y -> y - 1)))
+  world.io.println (toString (len (codes [\x -> x, \x -> x + 1])))
+  -- the code splices back into a function
+  f = $r1.code
+  world.io.println (toString (f 2.0))

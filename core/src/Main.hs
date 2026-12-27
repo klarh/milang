@@ -683,8 +683,32 @@ checkResolved file resolved =
       modErrs = moduleUnboundErrors file resolved
       msgs = dedupByLine (map fmtWarn userWarns ++ privateAccessErrors resolved
                           ++ (if null modErrs then unboundNameErrors resolved reduced else modErrs)
-                          ++ targetWorldErrors reduced)
+                          ++ targetWorldErrors reduced ++ reflectErrors reduced)
   in (msgs, dedupByLine (preludeShadowWarnings resolved), reduced)
+
+-- | Uses of reflect left unresolved in the program's own bindings after
+-- reduction: on a value that is not a function known at compile time.
+-- (reflect of a parameter stays in a function that was not inlined, as a
+-- library's own definition does: that is resolved where it is used.)
+reflectErrors :: Expr -> [(Maybe SrcPos, String)]
+reflectErrors (Namespace bs) =
+  [ (bindPos b, T.unpack (sourceName (bindName b)) ++ ": reflect needs a function known at compile time")
+  | b <- bs, bindDomain b `elem` [Value, Lazy]
+  , maybe False (not . ("<" `isPrefixOf`) . srcFile) (bindPos b)
+  , unresolved Set.empty (foldr Lam (bindBody b) (bindParams b)) ]
+  where
+    unresolved ps e = case e of
+      Error m -> "reflect needs" `T.isPrefixOf` m
+      App (Builtin "reflect") (Name n) -> not (Set.member n ps)
+      App (Builtin "reflect") _ -> True
+      Lam p body -> unresolved (Set.insert p ps) body
+      -- (a name a pattern binds comes from what is matched, as a
+      -- parameter's does)
+      Case scrut alts -> unresolved ps scrut || any (\(Alt pat g body) ->
+        let ps' = Set.union ps (patVars pat)
+        in maybe False (unresolved ps') g || unresolved ps' body) alts
+      _ -> any (unresolved ps) (exprChildren e)
+reflectErrors _ = []
 
 -- | Uses of a part of the world the target has not (world.fs on the
 -- web), in the program's own bindings after reduction (so not in a branch
