@@ -206,6 +206,9 @@ valsEqual a0 b0 = do
     -- Mixed numbers compare by value, as < and the native runtime do
     _ | Just x <- floatOf a, Just y <- floatOf b -> pure (x == y)
     (VStr x, VStr y) -> pure (x == y)
+    -- True is 1 and False is 0, to == (comparisons give 1 or 0)
+    (VRec t [], _) | Just n <- boolNum t, Just y <- floatOf b -> pure (y == n)
+    (_, VRec t []) | Just n <- boolNum t, Just x <- floatOf a -> pure (x == n)
     (VRec t1 f1, VRec t2 f2)
       | t1 /= t2 || length f1 /= length f2 -> pure False
       | otherwise -> allM (zip f1 f2)
@@ -213,6 +216,7 @@ valsEqual a0 b0 = do
     (VExt k1 _ p, VExt k2 _ q) | not (isUninit k1), kind k1 == kind k2 -> pure (p == q)
     _ -> pure False
   where
+    boolNum t = lookup t [("True", 1), ("False", 0)]
     isUninit k = k == "uninitialized"
     kind = T.takeWhile (/= ':')
     allM [] = pure True

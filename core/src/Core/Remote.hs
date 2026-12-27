@@ -12,7 +12,8 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Base16 as B16
 import qualified Crypto.Hash.SHA256 as SHA256
-import System.Directory (createDirectoryIfMissing, doesFileExist, getXdgDirectory, XdgDirectory(..))
+import System.Directory (createDirectoryIfMissing, doesFileExist, getXdgDirectory, XdgDirectory(..), removeFile)
+import Control.Monad (when)
 import System.FilePath ((</>))
 import System.Process (readProcessWithExitCode)
 import System.Exit (ExitCode(..))
@@ -79,12 +80,16 @@ fetchRemote noCache url = do
   if exists
     then pure $ Right cachedFile
     else do
+      -- (a server's passing trouble, a 503 say, is tried again)
       (ec, _, cerr) <- readProcessWithExitCode
-        "curl" ["-fsSL", "-o", cachedFile, "--", url] ""
+        "curl" ["-fsSL", "--retry", "3", "--retry-delay", "1", "-o", cachedFile, "--", url] ""
       case ec of
         ExitSuccess   -> pure $ Right cachedFile
-        ExitFailure c -> pure $ Left $
-          "Failed to fetch " ++ url ++ " (curl exit " ++ show c ++ ")\n" ++ cerr
+        ExitFailure c -> do
+          -- (nothing half-fetched stays, to be taken for the module later)
+          partial <- doesFileExist cachedFile
+          when partial $ removeFile cachedFile
+          pure $ Left $ "Failed to fetch " ++ url ++ " (curl exit " ++ show c ++ ")\n" ++ cerr
 
 urlBaseName :: String -> String
 urlBaseName url =

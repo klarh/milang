@@ -918,7 +918,11 @@ patternToC _ scrutVar (PLit (FloatLit d)) =
 patternToC _ _ (PLit _) = pure ("0 /* unsupported literal pattern */", [])
 patternToC st scrutVar (PRec tag fieldPats) = do
   tagVar <- internTag st (T.unpack tag)
-  let tagCond = tagMatchCond scrutVar tagVar
+  -- (True matches 1 and False 0 too: comparisons give 1 or 0)
+  let boolInt = if null fieldPats then lookup tag [("True", "1"), ("False", "0")] else Nothing
+      tagCond = case boolInt of
+        Just n -> "(" ++ tagMatchCond scrutVar tagVar ++ " || mi_bool_int_is(" ++ scrutVar ++ ", " ++ n ++ "))"
+        Nothing -> tagMatchCond scrutVar tagVar
   results <- mapM (\(name, subPat) ->
       -- Positional fields (_0, _1, ...) use index-based access;
       -- named fields use mi_struct_field for order-independent matching

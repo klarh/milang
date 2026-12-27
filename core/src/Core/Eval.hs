@@ -386,6 +386,9 @@ compilePat slots pat = case pat of
       x' <- forceV x
       case x' of
         VRec t fs | t == tag -> allFields arr fs subs
+        -- (True matches 1 and False 0 too: comparisons give 1 or 0)
+        VInt n | null fps, Just m <- lookup tag [("True", 1), ("False", 0)] -> pure (n == m)
+        VSized _ _ n | null fps, Just m <- lookup tag [("True", 1), ("False", 0)] -> pure (n == m)
         _ -> pure False
   where
     listPat [] Nothing = PRec "Nil" []

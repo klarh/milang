@@ -1285,6 +1285,20 @@ static MiVal mi_force_slow(MiVal v) {
 }
 
 // ── Structural equality ──
+// (True: 1, False: 0; anything else: -1)
+static int mi_bool_tag(MiVal v) {
+  if (v.type != MI_RECORD || v.as.rec.nfields != 0 || !v.as.rec.tag) return -1;
+  if (strcmp(v.as.rec.tag, "True") == 0) return 1;
+  if (strcmp(v.as.rec.tag, "False") == 0) return 0;
+  return -1;
+}
+// (a True or False pattern on a number: is it 1, or 0)
+static inline int mi_bool_int_is(MiVal v, int n) {
+  v = mi_force(v, NULL);
+  if (v.type == MI_INT) return v.as.i == n;
+  if (v.type == MI_SIZED_INT) return !v.as.sized.is_big && v.as.sized.i == n;
+  return 0;
+}
 static int mi_vals_equal(MiVal a, MiVal b);
 static int mi_vals_equal(MiVal a, MiVal b) {
   a = mi_force(a, NULL); b = mi_force(b, NULL);
@@ -1304,6 +1318,9 @@ static int mi_vals_equal(MiVal a, MiVal b) {
   #define MI_IS_NUM(t) ((t) == MI_INT || (t) == MI_SIZED_INT || (t) == MI_FLOAT || (t) == MI_FLOAT32)
   if (a.type != b.type && MI_IS_NUM(a.type) && MI_IS_NUM(b.type))
     return mi_to_float(a) == mi_to_float(b);
+  // True is 1 and False is 0, to == (comparisons give 1 or 0)
+  if (a.type == MI_RECORD && MI_IS_NUM(b.type) && mi_bool_tag(a) >= 0) return mi_to_float(b) == (double)mi_bool_tag(a);
+  if (b.type == MI_RECORD && MI_IS_NUM(a.type) && mi_bool_tag(b) >= 0) return mi_to_float(a) == (double)mi_bool_tag(b);
   #undef MI_IS_NUM
   if (a.type != b.type) return 0;
   switch (a.type) {
