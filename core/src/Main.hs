@@ -27,7 +27,7 @@ import Data.IORef
 import Data.Maybe (isJust)
 import System.IO.Unsafe (unsafePerformIO)
 import Data.List (nub, isPrefixOf, isInfixOf, sort, sortOn, intercalate)
-import Control.Exception (catch, IOException)
+import Control.Exception (catch, IOException, throwIO)
 import Data.Aeson.Encode.Pretty (encodePretty)
 import Options.Applicative
 
@@ -2055,7 +2055,12 @@ cmdRunNative cc noCache opts = do
             args' = optFlags ++ ["-o", tmp, cFile, "-I" ++ cwd] ++ extraIncls ++ extraSrcs ++ extraCCFlags ++ extraFlags
         (gccExit, _, gccErr) <- readProcessWithExitCode cc args' ""
         case gccExit of
-          ExitSuccess -> renameFile tmp cached
+          -- (on Windows the rename fails while another run of the same
+          -- program has its binary open: that binary is this one, built
+          -- from the same C, and is used as it is)
+          ExitSuccess -> renameFile tmp cached `catch` \(e :: IOException) -> do
+            there <- doesFileExist cached
+            if there then removeFile tmp `catch` (\(_ :: IOException) -> pure ()) else throwIO e
           ExitFailure code -> compileFailed code gccErr
         pruneBinaryCache dir
       dropC

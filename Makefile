@@ -32,8 +32,10 @@ clean:
 	cd core && cabal clean
 	rm -f $(MILANG) milang
 
+# (each test may take 120 s, not the default 30: the largest compile near
+# that on CI's Windows machines)
 test:
-	$(PYTHON) tests/run.py -m ${MILANG} --docs docs/src $(if $(CC),--cc $(CC),)
+	$(PYTHON) tests/run.py -m ${MILANG} --docs docs/src --timeout 120 $(if $(CC),--cc $(CC),)
 	$(PYTHON) tests/doc_check.py -m ${MILANG}
 	$(PYTHON) tests/fmt_check.py -m ${MILANG}
 	$(PYTHON) tests/lsp_check.py -m ${MILANG}
