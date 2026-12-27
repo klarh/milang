@@ -7,6 +7,7 @@ poly a = \x -> scale * sq x + a
 fact n = if (n <= 1) 1 (n * fact (n - 1))
 -- (recursive, so a call of it is not inlined)
 grow y x = if (x > 100) x (grow y (x + y))
+Shape = {Circle r; Dot}
 -- (reflect in a function of its own: resolved where it is used)
 codeOf f = (reflect f).code
 codes fs = fs ->
@@ -37,3 +38,8 @@ main world =
   world.io.println (toString (r4.code.param == "x"))
   world.io.println (toString r4.code.body.bindings)
   world.io.println (toString (fieldNames r4.env))
+  -- the constructors the code makes records with are in env too, as
+  -- themselves (Dot's record is a literal in the code, Circle a call)
+  r5 = reflect (\v -> if (v > n) (Circle v) Dot)
+  world.io.println (toString (fieldNames r5.env))
+  world.io.println (toString [r5.env.Circle 2, r5.env.Dot])
