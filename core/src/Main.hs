@@ -35,7 +35,7 @@ import Core.Syntax
 import Core.Parser (parseProgram, parseProgramWith, parseExpr)
 import Core.Lexer (Assoc(..), OpTable)
 import Text.Megaparsec (errorBundlePretty)
-import Core.Reduce (reduce, reduceProgram, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, patVars, substExpr, isPrivateName, chainOpen, worldCapabilities)
+import Core.Reduce (reduce, reduceProgram, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, patVars, substExpr, isPrivateName, chainOpen, worldCapabilities, Target(..), Threads(..), targetWorld, builtinEnvFor)
 import Core.Eval (runInterpreted)
 import Core.FFIBridge (ffiHooks)
 import Core.Optimize (optimize)
@@ -54,6 +54,8 @@ import Core.Api (ApiOpts(..), ApiEnv(..), cmdApi)
 import Core.Format (formatSource, sameProgram)
 import Core.LSP (Checker(..), runLsp)
 import Data.FileEmbed (embedFile)
+import System.IO.Temp (withSystemTempDirectory)
+import Core.WebFiles (webNodePre, webModulePost, webPage, webLibrary)
 import Core.TestRunner (TestOpts(..), cmdTest)
 
 -- | Link info accumulated during import resolution
@@ -117,13 +119,49 @@ data RunOpts = RunOpts
   { runFile    :: FilePath
   , runKeepC   :: Bool
   , runInterpret :: Bool
+  , runTarget  :: TargetOpts
   , runArgs    :: [String]
   }
 
 data CompileOpts = CompileOpts
   { compFile    :: FilePath
   , compOut     :: Maybe FilePath
+  , compTarget  :: TargetOpts
   }
+
+-- | What to compile for (--target), and with which threads (--threads,
+-- for the web: native programs always have them)
+data TargetOpts = TargetOpts
+  { toTarget  :: Target
+  , toThreads :: Threads
+  }
+
+-- (a web program's threads: none (par runs one half, then the other; a
+-- task runs when it is spawned), workers (pthreads on Web Workers: the page
+-- must be cross-origin isolated), or async (tasks take turns on one thread,
+-- through Asyncify))
+isWeb :: Target -> Bool
+isWeb t = t /= Native
+
+nativeTarget :: TargetOpts
+nativeTarget = TargetOpts Native ThreadsNone
+
+targetOptsParser :: Parser TargetOpts
+targetOptsParser = (\web th -> TargetOpts (if web then Web th else Native) th)
+  <$> option (eitherReader readTarget) (long "target" <> metavar "TARGET" <> value False
+        <> help "What to compile for: native (the default) or web (WebAssembly, with emcc; -o names a .js, .mjs, .html or .c file)")
+  <*> option (eitherReader readThreads) (long "threads" <> metavar "THREADS" <> value ThreadsNone
+        <> help "For --target web: none (the default), workers (Web Workers; needs a cross-origin isolated page) or async (tasks take turns)")
+  where
+    readTarget t = case t of
+      "native" -> Right False
+      "web" -> Right True
+      _ -> Left "the target is native or web"
+    readThreads t = case t of
+      "none" -> Right ThreadsNone
+      "workers" -> Right ThreadsWorkers
+      "async" -> Right ThreadsAsync
+      _ -> Left "threads are none, workers or async"
 
 data ReduceOpts = ReduceOpts
   { reduceFile      :: FilePath
@@ -132,6 +170,7 @@ data ReduceOpts = ReduceOpts
   , reduceNoReduce  :: Bool
   , reduceOwn       :: Bool
   , reduceOut       :: Maybe FilePath
+  , reduceTarget    :: TargetOpts
   }
 
 data PinOpts = PinOpts
@@ -224,6 +263,7 @@ runParser = fmap CmdRun $ RunOpts
   <$> argument str (metavar "FILE" <> help "Milang source file")
   <*> switch (long "keep-c" <> help "Keep generated C file after execution")
   <*> switch (long "interpret" <> help "Evaluate the program in the compiler instead of compiling it")
+  <*> targetOptsParser
   <*> many (argument str (metavar "ARGS..." <> help "Arguments passed to the compiled program"))
 
 compileParser :: Parser Command
@@ -231,6 +271,7 @@ compileParser = fmap CmdCompile $ CompileOpts
   <$> argument str (metavar "FILE" <> help "Milang source file")
   <*> optional (strOption (short 'o' <> long "output" <> metavar "FILE"
         <> help "Output file (.c for C source, other for binary; default: <input>.c)"))
+  <*> targetOptsParser
 
 reduceParser :: Parser Command
 reduceParser = fmap CmdReduce $ ReduceOpts
@@ -241,6 +282,7 @@ reduceParser = fmap CmdReduce $ ReduceOpts
   <*> switch (long "own" <> help "Show only the file's own bindings (not the prelude's)")
   <*> optional (strOption (short 'o' <> long "output" <> metavar "FILE"
         <> help "Write output to file (default: stdout)"))
+  <*> targetOptsParser
 
 -- Hidden aliases for backward compatibility
 dumpParser :: Parser Command
@@ -252,6 +294,7 @@ dumpParser = fmap CmdReduce $ ReduceOpts
   <*> pure False
   <*> optional (strOption (short 'o' <> long "output" <> metavar "FILE"
         <> help "Write output to file (default: stdout)"))
+  <*> pure nativeTarget
 
 rawReduceParser :: Parser Command
 rawReduceParser = fmap CmdReduce $ ReduceOpts
@@ -262,6 +305,7 @@ rawReduceParser = fmap CmdReduce $ ReduceOpts
   <*> pure False
   <*> optional (strOption (short 'o' <> long "output" <> metavar "FILE"
         <> help "Write output to file (default: stdout)"))
+  <*> pure nativeTarget
 
 docParser :: Parser Command
 docParser = fmap CmdDoc $ DocOpts
@@ -331,12 +375,27 @@ main = do
     else if optNoRemoteFfi gopts then FfiLocalOnly
     else FfiAllowed
   let nc = optNoCache gopts
-  cc <- resolveCC (optCC gopts)
+      tgt = case optCommand gopts of
+        CmdRun o -> runTarget o
+        CmdCompile o -> compTarget o
+        CmdReduce o -> reduceTarget o
+        _ -> nativeTarget
+  -- (set before anything is loaded: see currentTarget)
+  writeIORef targetRef (toTarget tgt)
+  cc <- resolveCC (case optCC gopts of
+    Nothing | isWeb (toTarget tgt) -> Just "emcc"
+    other -> other)
   case optCommand gopts of
     CmdRun opts
+      | runInterpret opts, isWeb (toTarget tgt) -> do
+          hPutStrLn stderr "error: --interpret runs the program natively: --target web compiles it"
+          exitFailure
       | runInterpret opts -> cmdRun cc nc opts
+      | isWeb (toTarget tgt) -> cmdRunWeb cc nc opts
       | otherwise         -> cmdRunNative cc nc opts
-    CmdCompile opts -> cmdCompileNative cc nc opts
+    CmdCompile opts
+      | isWeb (toTarget tgt) -> cmdCompileWeb cc nc opts
+      | otherwise -> cmdCompileNative cc nc opts
     CmdReduce opts  -> cmdReduce cc nc opts
     CmdPin opts     -> cmdPin cc nc opts
     CmdAdd opts     -> cmdAdd nc opts
@@ -478,11 +537,33 @@ injectPrelude False e = e
 
 -- | Compile-time build info record (target, os, arch)
 buildBinding :: Binding
-buildBinding = mkBind "build" $ Record ""
-  [ mkBind "target" (StringLit "c")
-  , mkBind "os"     (StringLit (T.pack os))
-  , mkBind "arch"   (StringLit (T.pack arch))
-  ]
+buildBinding = mkBind "build" $ Record "" $ case currentTarget of
+  Native ->
+    [ mkBind "target" (StringLit "c")
+    , mkBind "os"     (StringLit (T.pack os))
+    , mkBind "arch"   (StringLit (T.pack arch))
+    ]
+  Web _ ->
+    [ mkBind "target" (StringLit "web")
+    , mkBind "os"     (StringLit "web")
+    , mkBind "arch"   (StringLit "wasm32")
+    ]
+
+-- | The target compiled for (--target). main sets it once, before any
+-- program is loaded; read as a constant from then on (the prelude's
+-- build record, the world compiles checks against, milang.features), as
+-- every module of a program is compiled for the same target.
+{-# NOINLINE targetRef #-}
+targetRef :: IORef Target
+targetRef = unsafePerformIO (newIORef Native)
+
+{-# NOINLINE currentTarget #-}
+currentTarget :: Target
+currentTarget = unsafePerformIO (readIORef targetRef)
+
+-- | The reducer's initial env, for the target compiled for
+targetEnv :: Env
+targetEnv = builtinEnvFor currentTarget
 
 -- | The compiler, as code sees it at compile time: its version (0.1.0, or
 -- 0.1.0-3-g48bde76 between releases), the release that is from as numbers
@@ -494,7 +575,7 @@ milangBinding = mkBind "milang" $ Record ""
   [ mkBind "version"  (StringLit (T.pack version))
   , mkBind "release"  (ListLit (map IntLit release))
   , mkBind "commit"   (StringLit (T.pack commit))
-  , mkBind "features" (ListLit (map StringLit milangFeatures))
+  , mkBind "features" (ListLit (map StringLit (targetFeatures currentTarget)))
   ]
 
 -- | What milang api knows of compilers: this one, and each release's
@@ -504,6 +585,13 @@ apiEnv :: ApiEnv
 apiEnv = featuresStamp `seq` ApiEnv milangFeatures version
   [ (dropExtension f, Set.fromList (filter (not . T.null) (map T.strip (T.lines (TE.decodeUtf8 bs)))))
   | (f, bs) <- $(embedDir "features"), takeExtension f == ".txt" ]
+
+-- | The features on a target: the world's capabilities are the target's
+targetFeatures :: Target -> [T.Text]
+targetFeatures t =
+  let native = Set.fromList [ "world." <> T.intercalate "." path | (path, _) <- worldCapabilities ]
+      here = Set.fromList [ "world." <> T.intercalate "." path | (path, _) <- targetWorld t ]
+  in Set.toList (Set.union here (Set.fromList milangFeatures `Set.difference` native))
 
 milangFeatures :: [T.Text]
 milangFeatures = Set.toList $ Set.fromList $ filter (not . T.null) $
@@ -576,7 +664,7 @@ checkProgramFile cc noCache file = do
 checkResolved :: FilePath -> Expr -> ([(Maybe SrcPos, String)], [(Maybe SrcPos, String)], Expr)
 checkResolved file resolved =
   let withPrelude = injectPrelude True resolved
-      (reduced, ws) = reduceProgram builtinEnv withPrelude
+      (reduced, ws) = reduceProgram targetEnv withPrelude
       -- Filter out prelude-origin errors
       userWarns = filter (not . isPreludeWarning) ws
       -- Dedup and format errors
@@ -589,8 +677,53 @@ checkResolved file resolved =
       -- show up again in the code using it)
       modErrs = moduleUnboundErrors file resolved
       msgs = dedupByLine (map fmtWarn userWarns ++ privateAccessErrors resolved
-                          ++ (if null modErrs then unboundNameErrors resolved reduced else modErrs))
+                          ++ (if null modErrs then unboundNameErrors resolved reduced else modErrs)
+                          ++ targetWorldErrors reduced)
   in (msgs, dedupByLine (preludeShadowWarnings resolved), reduced)
+
+-- | Uses of a part of the world the target has not (world.fs on the
+-- web), in the program's own bindings after reduction (so not in a branch
+-- compiles left out). A part no target has is left to the runtime, which
+-- names the missing field.
+targetWorldErrors :: Expr -> [(Maybe SrcPos, String)]
+targetWorldErrors (Namespace bs) =
+  [ (bindPos b, T.unpack (sourceName (bindName b)) ++ ": " ++ intercalate ", " missing
+      ++ (if length missing == 1 then " is" else " are") ++ " not available on the " ++ targetName ++ " target"
+      ++ (if all (`elem` withThreads) missing then threadsHint else ""))
+  | b <- bs, bindDomain b `elem` [Value, Lazy]
+  , maybe False (not . ("<" `isPrefixOf`) . srcFile) (bindPos b)
+  , let missing = [ "world." ++ T.unpack (T.intercalate "." p)
+                  | p <- nub (chains (foldr Lam (bindBody b) (bindParams b)))
+                  , not (any (p `isPrefixOf`) here), any (p `isPrefixOf`) native ]
+  , not (null missing) ]
+  where
+    here = map fst (targetWorld currentTarget)
+    native = map fst worldCapabilities
+    withThreads = [ "world." ++ T.unpack (T.intercalate "." p) | (p, _) <- targetWorld (Web ThreadsAsync) ]
+    targetName = case currentTarget of Web _ -> "web"; Native -> "native"
+    -- (what the web has with threads, but not without them)
+    threadsHint = case currentTarget of
+      Web ThreadsNone -> " (it waits: build with --threads async or workers)"
+      _ -> ""
+    -- (through local names for parts of it: pr = world.process; pr.spawn)
+    chains = chainsIn Map.empty
+    chainsIn al ex = case chain al ex of
+      Just p -> [p]
+      Nothing -> case ex of
+        Quote _ -> []
+        With body bs' ->
+          let al' = foldl (\m b' -> case chain m (bindBody b') of
+                              Just p | null (bindParams b') -> Map.insert (bindName b') p m
+                              _ -> Map.delete (bindName b') m) al bs'
+          in concatMap (chainsIn al') (body : map bindBody bs')
+        Lam p body -> chainsIn (Map.delete p al) body
+        _ -> concatMap (chainsIn al) (exprChildren ex)
+    chain _ (FieldAccess (Name "world") f) = Just [f]
+    chain al (FieldAccess (Name n) f) | Just p <- Map.lookup n al = Just (p ++ [f])
+    chain al (FieldAccess i f) = (++ [f]) <$> chain al i
+    chain al (Name n) = Map.lookup n al
+    chain _ _ = Nothing
+targetWorldErrors _ = []
 
 -- | A binding's name as written: without the prefix the compiler gives
 -- copies of the prelude's and modules' bindings (_S<n>_, _S<n>_M_)
@@ -1300,7 +1433,7 @@ loadModuleSource ctx relPath src = do
             Namespace bs -> Set.fromList [bindName b | b <- bs]
             _ -> Set.empty
           withPrelude = injectPrelude True resolved
-          (reduced, _) = reduce builtinEnv withPrelude
+          (reduced, _) = reduce targetEnv withPrelude
           stripped = case reduced of
             Namespace bs ->
               let modBs = [b | b <- bs, bindName b `Set.member` moduleNames]
@@ -1913,6 +2046,90 @@ cmdRunNative cc noCache opts = do
       when useSourceCache $ sourceCacheStore srcKey key cFiles
       runExit <- runProgram file cached (runArgs opts)
       exitWith runExit
+
+-- ── The web target ───────────────────────────────────────────────
+-- --target web: the same C, built with emscripten into WebAssembly, and
+-- the JS that runs it. -o names what: app.js (a program for node), app.mjs
+-- (a module whose run() runs the program, on a page in a Web Worker), or
+-- app.html (a page running it: app.mjs and app.wasm beside it).
+
+-- | emcc's flags for a web program with these threads
+webFlags :: Threads -> [String]
+webFlags th =
+  [ "-DMI_TARGET_WEB", "-sALLOW_MEMORY_GROWTH=1", "-sMAXIMUM_MEMORY=4GB", "-sSTACK_SIZE=16MB"
+  , "-sINITIAL_MEMORY=32MB", "-sEXIT_RUNTIME=1" ]
+  ++ case th of
+       ThreadsNone -> ["-DMI_NO_THREADS"]
+       ThreadsWorkers -> ["-pthread", "-sPTHREAD_POOL_SIZE=4", "-sPROXY_TO_PTHREAD=1"]
+       -- (tasks' C stacks are small, in the heap: an overflow is caught)
+       ThreadsAsync -> ["-DMI_NO_THREADS", "-DMI_ASYNC", "-sASYNCIFY=1", "-sSTACK_OVERFLOW_CHECK=2"]
+
+-- | Build a program for the web into out (.js, .mjs or .html)
+buildWeb :: String -> Bool -> FilePath -> Threads -> FilePath -> IO ()
+buildWeb cc noCache file threads out = do
+  optFlags <- ccOptFlags cc
+  cwd <- getCurrentDirectory
+  (reduced, li) <- loadAndReduce cc noCache file
+  hidden0 <- scriptHidden file reduced
+  let stripped = optimize (stripDeepModules 3 reduced)
+      hidden = hidden0 <> optimizerNames stripped
+      ext = takeExtension out
+      -- (the native-only libraries are not there)
+      libFlags = nub ("-lm" : filter (`notElem` ["-pthread", "-lpthread", "-ldl", "-lrt"]) (linkFlags li))
+      common = optFlags ++ ["-I" ++ cwd, "-I" ++ takeDirectory file] ++ nub (map ("-I" ++) (linkIncludes li)) ++ nub (linkSources li)
+               ++ nub (linkCCFlags li) ++ libFlags ++ webFlags threads
+      programName = takeFileName file
+      moduleOut = if ext == ".html" then dropExtension out ++ ".mjs" else out
+  withSystemTempDirectory "milang-web" $ \tmp -> do
+    let cFile = tmp </> (takeBaseName file ++ ".c")
+        preJs = tmp </> "node-pre.js"
+        postJs = tmp </> "module-post.js"
+        libJs = tmp </> "library.js"
+    withFile cFile WriteMode $ \h -> nativeCodegen h hidden stripped
+    writeFile preJs webNodePre
+    writeFile libJs webLibrary
+    writeFile postJs (replace "__MILANG_PROGRAM__" (show programName) webModulePost)
+    let kind = case ext of
+          ".js" -> ["-sENVIRONMENT=node", "--pre-js", preJs]
+          _ -> [ "-sMODULARIZE=1", "-sEXPORT_ES6=1", "-sEXPORT_NAME=milangProgram"
+               , "-sENVIRONMENT=web,worker,node", "-sINVOKE_RUN=0"
+               , "-sEXPORTED_RUNTIME_METHODS=callMain", "--extern-post-js", postJs ]
+        args = [cFile] ++ common ++ ["--js-library", libJs] ++ kind ++ ["-o", moduleOut]
+    (ec, _, err) <- readProcessWithExitCode cc args ""
+    case ec of
+      ExitSuccess -> pure ()
+      ExitFailure code -> do
+        hPutStrLn stderr $ "error: C compilation failed (" ++ cc ++ " exit " ++ show code ++ ")"
+        unless (null err) $ hPutStrLn stderr err
+        exitFailure
+  when (ext == ".html") $
+    writeFile out (replace "__MILANG_MODULE__" (takeFileName moduleOut)
+                     (replace "__MILANG_TITLE__" (takeBaseName file) webPage))
+  where
+    replace old new str = T.unpack (T.replace (T.pack old) (T.pack new) (T.pack str))
+
+-- | compile --target web: -o app.js, app.mjs, app.html, or app.c (the C)
+cmdCompileWeb :: String -> Bool -> CompileOpts -> IO ()
+cmdCompileWeb cc noCache opts = case compOut opts of
+  Just f | takeExtension f `elem` [".js", ".mjs", ".html"] ->
+    buildWeb cc noCache (compFile opts) (toThreads (compTarget opts)) f
+  Just f | takeExtension f /= ".c" && f /= "-" -> do
+    hPutStrLn stderr $ "error: with --target web, -o names a .js (node), .mjs (a module), .html (a page) or .c file, not " ++ f
+    exitFailure
+  _ -> cmdCompileNative cc noCache opts
+
+-- | run --target web: built for node, and run there
+cmdRunWeb :: String -> Bool -> RunOpts -> IO ()
+cmdRunWeb cc noCache opts = do
+  node <- findExecutable "node"
+  when (node == Nothing) $ do
+    hPutStrLn stderr "error: run --target web runs the program with node, which is not on PATH"
+    exitFailure
+  ec <- withSystemTempDirectory "milang-web-run" $ \tmp -> do
+    let js = tmp </> (takeBaseName (runFile opts) ++ ".js")
+    buildWeb cc noCache (runFile opts) (toThreads (runTarget opts)) js
+    runProgram (runFile opts) "node" (js : runArgs opts)
+  exitWith ec
 
 -- ── Source cache ─────────────────────────────────────────────────
 -- milang run with a binary compiled before skips loading the program

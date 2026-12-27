@@ -661,12 +661,26 @@ static void (*mi_error_hook)(void) = NULL;
 // Inside world.task.try (on this thread, not in a par half or a task it
 // spawned): an error returns there, as Err of its message
 #include <setjmp.h>
-typedef struct MiTry { jmp_buf jb; char msg[1024]; MiVal res; struct MiTry *up; } MiTry;
+typedef struct MiTry {
+  jmp_buf jb; char msg[1024]; MiVal res; struct MiTry *up;
+#ifdef MI_ASYNC
+  // (--threads async: the body runs in a fiber of its own, which an error
+  // ends, in place of a jump: see mi_async_try)
+  MiVal fn, world; int done, failed; void *handoff;
+#endif
+} MiTry;
 static MI_TLS MiTry *mi_try_top = NULL;
+#ifdef MI_ASYNC
+static MI_NORETURN void mi_async_try_fail(void);
+#endif
 static MI_NORETURN void mi_error(const char *loc, const char *msg) {
   if (mi_try_top) {
     snprintf(mi_try_top->msg, sizeof(mi_try_top->msg), "%s", msg);
+#ifdef MI_ASYNC
+    mi_async_try_fail();
+#else
     longjmp(mi_try_top->jb, 1);
+#endif
   }
   if (mi_error_hook) mi_error_hook();
   fflush(stdout);
@@ -697,7 +711,11 @@ static MI_NORETURN void mi_errorf(const char *loc, const char *fmt, ...) {
   if (mi_try_top) {
     va_list args; va_start(args, fmt);
     vsnprintf(mi_try_top->msg, sizeof(mi_try_top->msg), fmt, args); va_end(args);
+#ifdef MI_ASYNC
+    mi_async_try_fail();
+#else
     longjmp(mi_try_top->jb, 1);
+#endif
   }
   if (mi_error_hook) mi_error_hook();
   fflush(stdout);
@@ -1859,6 +1877,189 @@ static void mi_task_body(MiTask *t) {
   mi_heap_leave(&sv, &t->pkg);
   t->result = r;
 }
+
+#ifdef MI_ASYNC
+// ── Tasks taking turns (--threads async, the web) ──
+// Without threads, each task is a fiber (emscripten's, through Asyncify):
+// tasks share the one thread, and a task gives way to the next only where
+// it would wait (await, recv, a send to a full channel, sleep). What a
+// thread keeps for itself (MI_TLS) is the running fiber's: it is saved when
+// the fiber gives way, and restored when it runs again.
+#include <emscripten.h>
+#include <emscripten/fiber.h>
+#define MI_TLS_VARS(X) \
+  X(int, mi_int_fail) X(int, mi_heap_id) X(int, mi_heap_is_main) X(int, mi_par_depth) \
+  X(MiArena, mi_arena) X(size_t, mi_arena_total) X(size_t, mi_arena_gc_next) \
+  X(int, mi_arena_gc_running) X(int, mi_arena_small) X(MiFrozen*, mi_frozen) \
+  X(MiGcManaged*, mi_gc_managed_list) X(MiNenvNode*, mi_nenv_list) X(int, mi_gc_epoch) \
+  X(MiTry*, mi_try_top) X(MiGcRange*, mi_gc_old) X(int, mi_gc_old_count) X(int, mi_gc_old_cap) \
+  X(MiVal**, mi_gc_roots) X(int, mi_gc_root_count) X(int, mi_gc_root_cap) X(int, mi_gc_root_base) \
+  X(MiVal, mi_tc_fn) X(MiVal, mi_tc_arg) X(MiGcManaged*, mi_gc_pending_final) \
+  X(int, mi_gc_finalizing) X(MiSeg*, mi_own_segs) X(int64_t, mi_task_self) X(MiVal, mi_task_world)
+#define MI_TLS_FIELD(type, name) type name;
+typedef struct { MI_TLS_VARS(MI_TLS_FIELD) } MiTlsSave;
+#define MI_TLS_SAVE(type, name) sv->name = name;
+#define MI_TLS_LOAD(type, name) name = sv->name;
+static void mi_tls_save(MiTlsSave *sv) { MI_TLS_VARS(MI_TLS_SAVE) }
+static void mi_tls_load(const MiTlsSave *sv) { MI_TLS_VARS(MI_TLS_LOAD) }
+
+typedef struct MiFiber {
+  emscripten_fiber_t f;
+  MiTlsSave tls;
+  void *cstack, *astack;
+  MiTask *task;             // NULL: main (or a try's body)
+  MiTry *try_;              // a try's body: the try
+  int finished;             // its task is done: freed by the next fiber to run
+  struct MiFiber *next;     // the ring of fibers, in turn
+} MiFiber;
+// A task's stacks: its C stack (what is not in wasm's own locals: small,
+// as the engine's call stack runs out first; an overflow is caught, the
+// program built with -sSTACK_OVERFLOW_CHECK=2), and Asyncify's, which keeps
+// the task's calls while it waits. Made when the task first runs.
+#define MI_FIBER_C_STACK (1u << 20)
+#define MI_FIBER_ASYNCIFY_STACK (256u << 10)
+static MiFiber mi_main_fiber;
+static MiFiber *mi_fiber_cur = NULL;
+// (bumped by whatever may let a waiting task go on: a value sent or taken,
+// a channel closed, a task done, a sleep over)
+static uint64_t mi_async_progress = 0;
+static int mi_async_sleepers = 0;
+// (the state a new thread starts with: a new fiber's)
+static MiTlsSave mi_tls_fresh;
+__attribute__((constructor)) static void mi_async_init(void) { mi_tls_save(&mi_tls_fresh); }
+
+static void mi_fiber_main_init(void) {
+  if (mi_fiber_cur) return;
+  static char astack[1u << 20];
+  emscripten_fiber_init_from_current_context(&mi_main_fiber.f, astack, sizeof astack);
+  mi_main_fiber.next = &mi_main_fiber;
+  mi_fiber_cur = &mi_main_fiber;
+}
+static void mi_fiber_entry(void *arg);
+static void mi_async_try_entry(void *arg);
+static void mi_fiber_alloc(MiFiber *fb) {
+  if (posix_memalign(&fb->cstack, 16, MI_FIBER_C_STACK) != 0
+      || posix_memalign(&fb->astack, 16, MI_FIBER_ASYNCIFY_STACK) != 0) {
+    fprintf(stderr, "milang: out of memory (a task's stack)\n"); abort();
+  }
+  // (the C stack 16-byte aligned, as the wasm C ABI has it: malloc's 8 is
+  // not enough, and code on a misaligned stack goes wrong in odd ways)
+  emscripten_fiber_init(&fb->f, fb->try_ ? mi_async_try_entry : mi_fiber_entry, fb,
+                        fb->cstack, MI_FIBER_C_STACK, fb->astack, MI_FIBER_ASYNCIFY_STACK);
+}
+// A finished fiber leaves the ring as it gives way for the last time; the
+// fiber that runs next frees it (none can free the stack it runs on)
+static MiFiber *mi_fiber_dead = NULL;
+static void mi_fiber_reap(void) {
+  if (!mi_fiber_dead) return;
+  free(mi_fiber_dead->cstack); free(mi_fiber_dead->astack); free(mi_fiber_dead);
+  mi_fiber_dead = NULL;
+}
+// Run the next fiber of the ring; back here when it is this one's turn
+// again (never, for a finished one)
+static void mi_fiber_next(void) {
+  MiFiber *from = mi_fiber_cur, *to = from->next;
+  if (to == from) return;
+  if (from->finished) {
+    MiFiber *p = to; while (p->next != from) p = p->next;
+    p->next = to;
+    mi_fiber_dead = from;
+  }
+  if (!to->cstack && to != &mi_main_fiber) mi_fiber_alloc(to);   // (its first turn)
+  mi_tls_save(&from->tls);
+  mi_tls_load(&to->tls);
+  mi_fiber_cur = to;
+  emscripten_fiber_swap(&from->f, &to->f);
+  mi_fiber_reap();
+}
+static void mi_task_body(MiTask *t);
+static void mi_fiber_entry(void *arg) {
+  mi_fiber_reap();
+  MiFiber *fb = (MiFiber*)arg;
+  mi_heap_is_main = 0;
+  mi_task_body(fb->task);
+  fb->task->done = 1;
+  fb->finished = 1;
+  mi_async_progress++;
+  // (a fiber's function must not return: it is never run again)
+  for (;;) mi_fiber_next();
+}
+static int mi_async_start(MiTask *t) {
+  mi_fiber_main_init();
+  MiFiber *fb = mi_safe_calloc(1, sizeof(MiFiber));
+  fb->task = t;
+  fb->tls = mi_tls_fresh;
+  // (after this one in the ring: it runs once this one waits)
+  fb->next = mi_fiber_cur->next; mi_fiber_cur->next = fb;
+  return 1;
+}
+// Wait (what: for the message) while the others run. Every task waiting,
+// none sleeping, and nothing changed in a whole round: none ever will.
+static void mi_async_wait(const char *what) {
+  mi_fiber_main_init();
+  uint64_t before = mi_async_progress;
+  mi_fiber_next();
+  if (mi_async_progress == before) {
+    if (mi_async_sleepers) emscripten_sleep(1);
+    else mi_errorf(NULL, "%s: every task is waiting, and none can go on (a deadlock)", what);
+  }
+}
+// sleep: the other tasks run meanwhile; with none to run, the browser has
+// the thread
+static void mi_async_sleep(double secs) {
+  mi_fiber_main_init();
+  double until = milang_sys_time_monotonic() + secs;
+  mi_async_sleepers++;
+  while (milang_sys_time_monotonic() < until) {
+    if (mi_fiber_cur->next == mi_fiber_cur) {
+      double ms = (until - milang_sys_time_monotonic()) * 1000.0;
+      if (ms > 0) emscripten_sleep((unsigned)(ms + 0.5));
+    } else {
+      uint64_t before = mi_async_progress;
+      mi_fiber_next();
+      if (mi_async_progress == before) emscripten_sleep(1);
+    }
+  }
+  mi_async_sleepers--;
+  mi_async_progress++;
+}
+
+// try f: f's body goes on in a fiber of its own, from where this one is
+// (a copy of its state), while this one waits; an error ends that fiber,
+// as a jump would end the body. Either way this one goes on from the state
+// the body ended in (handoff), as after the jump.
+static MI_NORETURN void mi_async_try_end(MiTry *t) {
+  mi_tls_save((MiTlsSave*)t->handoff);
+  t->done = 1;
+  mi_fiber_cur->finished = 1;
+  mi_async_progress++;
+  for (;;) mi_fiber_next();
+}
+static MI_NORETURN void mi_async_try_fail(void) {
+  mi_try_top->failed = 1;
+  mi_async_try_end(mi_try_top);
+}
+static void mi_async_try_entry(void *arg) {
+  mi_fiber_reap();
+  MiTry *t = ((MiFiber*)arg)->try_;
+  t->res = mi_force(mi_apply(t->fn, t->world), NULL);
+  mi_async_try_end(t);
+}
+static void mi_async_try(MiTry *t) {
+  mi_fiber_main_init();
+  MiFiber *fb = mi_safe_calloc(1, sizeof(MiFiber));
+  fb->try_ = t;
+  t->done = 0; t->failed = 0;
+  t->handoff = mi_safe_malloc(sizeof(MiTlsSave));
+  mi_tls_save(&fb->tls);
+  fb->next = mi_fiber_cur->next; mi_fiber_cur->next = fb;
+  // (an error here while it waits is the enclosing try's, not this one's)
+  mi_try_top = t->up;
+  while (!t->done) mi_async_wait("task.try");
+  mi_tls_load((MiTlsSave*)t->handoff);
+  free(t->handoff);
+}
+#endif
 #ifdef MI_THREADS
 // Task threads are kept when their task is done, for the next one (a new
 // thread is slow to start allocating: its malloc arena starts cold)
@@ -1928,6 +2129,8 @@ static MiVal mi_task_spawn(MiVal f, MiVal world) {
 #ifdef MI_THREADS
   pthread_mutex_init(&t->mu, NULL); pthread_cond_init(&t->cv, NULL);
   started = mi_task_start(t);
+#elif defined(MI_ASYNC)
+  started = mi_async_start(t);
 #endif
   if (!started) { mi_task_body(t); t->done = 1; }   // (no threads: run it now)
   static const char *names[] = { "id" };
@@ -1953,6 +2156,8 @@ static MiVal mi_task_await(MiVal h) {
   while (!t->done) pthread_cond_wait(&t->cv, &t->mu);
   pthread_mutex_unlock(&t->mu);
   pthread_mutex_destroy(&t->mu); pthread_cond_destroy(&t->cv);
+#elif defined(MI_ASYNC)
+  while (!t->done) mi_async_wait("task.await");
 #endif
   mi_heap_adopt(&t->pkg);
   MiVal r = t->result;
@@ -2117,6 +2322,8 @@ static MiVal mi_chan_send(MiVal h, MiVal v) {
   // (a full channel: wait for room)
 #ifdef MI_THREADS
   while (c->cap && c->count >= c->cap && !c->closed) pthread_cond_wait(&c->space, &c->mu);
+#elif defined(MI_ASYNC)
+  while (c->cap && c->count >= c->cap && !c->closed) mi_async_wait("task.send");
 #else
   if (c->cap && c->count >= c->cap && !c->closed) {
     MI_CHAN_UNLOCK(c);
@@ -2127,6 +2334,9 @@ static MiVal mi_chan_send(MiVal h, MiVal v) {
   if (!closed) {
     if (c->tail) c->tail->next = msg; else c->head = msg;
     c->tail = msg; c->count++;
+#ifdef MI_ASYNC
+    mi_async_progress++;
+#endif
 #ifdef MI_THREADS
     pthread_cond_signal(&c->cv);
 #endif
@@ -2141,12 +2351,17 @@ static MiVal mi_chan_recv(MiVal h) {
   MI_CHAN_LOCK(c);
 #ifdef MI_THREADS
   while (!c->head && !c->closed) pthread_cond_wait(&c->cv, &c->mu);
+#elif defined(MI_ASYNC)
+  while (!c->head && !c->closed) mi_async_wait("task.recv");
 #else
   if (!c->head && !c->closed) mi_error(NULL, "task.recv: the channel is empty, and without threads nothing else can send to it");
 #endif
   MiMsg *msg = c->head;
   if (msg) {
     c->head = msg->next; if (!c->head) c->tail = NULL; c->count--;
+#ifdef MI_ASYNC
+    mi_async_progress++;
+#endif
 #ifdef MI_THREADS
     if (c->cap) pthread_cond_signal(&c->space);
 #endif
@@ -2163,6 +2378,9 @@ static MiVal mi_chan_close(MiVal h) {
   MiChan *c = mi_chan_get(h, "task.close");
   MI_CHAN_LOCK(c);
   c->closed = 1;
+#ifdef MI_ASYNC
+  mi_async_progress++;
+#endif
 #ifdef MI_THREADS
   pthread_cond_broadcast(&c->cv);
   pthread_cond_broadcast(&c->space);
@@ -2205,10 +2423,18 @@ static MiVal mi_task_try(MiVal f, MiVal world) {
   MiTry *t = mi_safe_malloc(sizeof(MiTry));
   t->up = mi_try_top; t->msg[0] = 0; t->res = mi_int(0);
   int failed = 0;
+#ifdef MI_ASYNC
+  t->fn = f; t->world = world;
+  mi_try_top = t;
+  mi_async_try(t);
+  failed = t->failed;
+  if (failed) {
+#else
   if (setjmp(t->jb) == 0) {
     mi_try_top = t;
     t->res = mi_force(mi_apply(f, world), NULL);
   } else {
+#endif
     // (back from wherever the error was: undo what it left half done)
     failed = 1;
     mi_gc_root_count = rc;   // (the roots it had when it began)
@@ -3447,7 +3673,13 @@ static MiVal mi_world_time_monotonic(MiVal unit, void *env) {
 }
 static MiVal mi_world_time_sleep(MiVal secs, void *env) {
   MI_NO_PAR("time.sleep");
-  (void)env; fflush(stdout); milang_sys_sleep(mi_expect_seconds(secs, "time.sleep")); return mi_int(0);
+  (void)env; fflush(stdout);
+#ifdef MI_ASYNC
+  mi_async_sleep(mi_expect_seconds(secs, "time.sleep"));
+#else
+  milang_sys_sleep(mi_expect_seconds(secs, "time.sleep"));
+#endif
+  return mi_int(0);
 }
 static MiVal mi_world_random_bytes(MiVal n, void *env) {
   MI_NO_PAR("random.bytes");
@@ -3539,6 +3771,164 @@ static MiVal mi_world_readAll(MiVal unit, void *env) {
   return r;
 }
 
+#ifdef MI_TARGET_WEB
+// ── The web's own: the page, and fetch (core/web/library.js) ──
+static MiVal mi_make_record(const char *tag, int n, const char **names, MiVal *fields);
+#if defined(MI_ASYNC) || defined(MI_THREADS)
+#define MI_WEB_FETCH 1
+#endif
+extern int mi_web_page_set(const char *id, int ilen, const char *html, int hlen);
+#ifdef MI_WEB_FETCH
+extern int mi_web_fetch_start(const char *url, int ulen, const char *method, int mlen,
+                              const char *hdrs, int hlen, const char *body, int blen);
+extern int mi_web_fetch_done(int id);
+extern int mi_web_fetch_status(int id);
+extern int mi_web_fetch_size(int id, int part);
+extern void mi_web_fetch_copy(int id, int part, char *dst);
+extern void mi_web_fetch_forget(int id);
+#endif
+
+// a growing buffer of bytes
+typedef struct { char *p; size_t n, cap; } MiBuf;
+static void mi_buf_add(MiBuf *b, const char *s, size_t n) {
+  if (b->n + n + 1 > b->cap) { b->cap = (b->n + n + 1) * 2; b->p = mi_safe_realloc(b->p, b->cap); }
+  memcpy(b->p + b->n, s, n); b->n += n; b->p[b->n] = '\0';
+}
+// (a string field of a record, copied out: NULL when it has none)
+static char *mi_web_text(MiVal rec, const char *field, const char *fn, int *len) {
+  MiVal v;
+  if (!mi_rec_find(rec, field, &v)) return NULL;
+  char what[64]; snprintf(what, sizeof(what), "%s %s", fn, field);
+  v = mi_expect_string(v, what);
+  char *s = mi_safe_malloc((size_t)v.as.str.len + 1);
+  memcpy(s, v.as.str.data, (size_t)v.as.str.len); s[v.as.str.len] = '\0';
+  *len = v.as.str.len;
+  return s;
+}
+
+// page.set (id; html): the page's element id has html in it. Ok, or Err
+// with no page
+static MiVal mi_world_page_set(MiVal spec, void *env) {
+  MI_NO_PAR("page.set");
+  (void)env;
+  int rc = mi_gc_root_count;
+  spec = mi_force(spec, NULL);
+  mi_gc_root_push(&spec);
+  if (spec.type != MI_RECORD) mi_errorf(NULL, "type error: page.set expects a record (id = ...; html = ...), got %s", mi_type_name(spec));
+  int ilen = 0, hlen = 0;
+  char *id = mi_web_text(spec, "id", "page.set", &ilen);
+  if (!id) mi_errorf(NULL, "page.set: the record needs an id field");
+  char *html = mi_web_text(spec, "html", "page.set", &hlen);
+  if (!html) mi_errorf(NULL, "page.set: the record needs an html field");
+  mi_gc_root_count = rc;
+  fflush(stdout);   // (what was printed before shows before)
+  int r = mi_web_page_set(id, ilen, html, hlen);
+  free(id); free(html);
+  if (r != 0) return mi_err("page.set: there is no page (in node, run() needs an onPage)");
+  return mi_ok(mi_int(0));
+}
+
+#ifdef MI_WEB_FETCH
+static const char *mi_header_names[] = { "name", "value" };
+static const char *mi_response_names[] = { "status", "headers", "body" };
+static char *mi_web_fetch_part(int id, int part, int *len) {
+  *len = mi_web_fetch_size(id, part);
+  char *p = mi_safe_malloc((size_t)*len + 1);
+  mi_web_fetch_copy(id, part, p);
+  p[*len] = '\0';
+  return p;
+}
+// fetch (url; method; headers = [(name; value)]; body): Ok (status;
+// headers; body), whatever the status; Err when there is no answer. The
+// task waits for it (the others go on meanwhile)
+static MiVal mi_world_fetch(MiVal spec, void *env) {
+  MI_NO_PAR("fetch");
+  (void)env;
+  int rc = mi_gc_root_count;
+  spec = mi_force(spec, NULL);
+  mi_gc_root_push(&spec);
+  if (spec.type != MI_RECORD) mi_errorf(NULL, "type error: fetch expects a record (url = ...; method = ...; headers = [...]; body = ...), got %s", mi_type_name(spec));
+  int ulen = 0, mlen = 0, blen = 0;
+  char *url = mi_web_text(spec, "url", "fetch", &ulen);
+  if (!url) mi_errorf(NULL, "fetch: the record needs a url field");
+  char *method = mi_web_text(spec, "method", "fetch", &mlen);
+  if (!method) { method = strdup("GET"); mlen = 3; }
+  char *body = mi_web_text(spec, "body", "fetch", &blen);
+  MiBuf hs = { NULL, 0, 0 };
+  mi_buf_add(&hs, "", 0);
+  MiVal cur = mi_int(0), h = mi_int(0), v = mi_int(0);
+  mi_gc_root_push(&cur); mi_gc_root_push(&h); mi_gc_root_push(&v);
+  if (mi_rec_find(spec, "headers", &cur)) {
+    while (mi_is_tag(cur, "Cons")) {
+      h = mi_force(cur.as.rec.fields[0], NULL);
+      if (h.type != MI_RECORD || !mi_rec_find(h, "name", &v))
+        mi_errorf(NULL, "fetch: headers are records (name = ...; value = ...)");
+      v = mi_expect_string(v, "fetch header name");
+      if (memchr(v.as.str.data, '\n', (size_t)v.as.str.len)) mi_errorf(NULL, "fetch: a header's name has a newline in it");
+      mi_buf_add(&hs, v.as.str.data, (size_t)v.as.str.len); mi_buf_add(&hs, "\n", 1);
+      if (!mi_rec_find(h, "value", &v)) mi_errorf(NULL, "fetch: headers are records (name = ...; value = ...)");
+      v = mi_expect_string(v, "fetch header value");
+      if (memchr(v.as.str.data, '\n', (size_t)v.as.str.len)) mi_errorf(NULL, "fetch: a header's value has a newline in it");
+      mi_buf_add(&hs, v.as.str.data, (size_t)v.as.str.len); mi_buf_add(&hs, "\n", 1);
+      cur = mi_force(cur.as.rec.fields[1], NULL);
+    }
+  }
+  mi_gc_root_count = rc;
+  int id = mi_web_fetch_start(url, ulen, method, mlen, hs.p, (int)hs.n, body ? body : "", blen);
+  free(url); free(method); free(body); free(hs.p);
+  // (wait: the other tasks run meanwhile)
+  while (!mi_web_fetch_done(id)) {
+#ifdef MI_ASYNC
+    mi_async_sleep(0.002);
+#else
+    milang_sys_sleep(0.002);
+#endif
+  }
+  int status = mi_web_fetch_status(id), len;
+  if (status < 0) {
+    char *e = mi_web_fetch_part(id, 0, &len);
+    mi_web_fetch_forget(id);
+    char buf[1024]; snprintf(buf, sizeof(buf), "fetch: %s", e);
+    free(e);
+    return mi_err(buf);
+  }
+  char *hdrs = mi_web_fetch_part(id, 1, &len);
+  int bodyLen;
+  char *bytes = mi_web_fetch_part(id, 2, &bodyLen);
+  mi_web_fetch_forget(id);
+  // (the headers in order, each (name; value): "name\nvalue\n" from JS)
+  MiVal list = mi_nil();
+  int nh = 0;
+  for (char *p = hdrs; *p; ) { char *e = strchr(p, '\n'); if (!e) break; p = e + 1; nh++; }
+  char **parts = mi_safe_malloc(((size_t)nh + 1) * sizeof(char *));
+  int k = 0;
+  for (char *p = hdrs; *p && k < nh; k++) { parts[k] = p; char *e = strchr(p, '\n'); *e = '\0'; p = e + 1; }
+  for (int i = nh - 2; i >= 0; i -= 2) {
+    MiVal *fs = mi_alloc(2 * sizeof(MiVal));
+    fs[0] = mi_string(parts[i]); fs[1] = mi_string(parts[i + 1]);
+    MiVal hrec = mi_make_record("", 2, mi_header_names, fs);
+    list = mi_cons(hrec, list);
+  }
+  free(parts); free(hdrs);
+  MiVal *fs = mi_alloc(3 * sizeof(MiVal));
+  fs[0] = mi_int(status); fs[1] = list; fs[2] = mi_stringn(bytes, bodyLen);
+  free(bytes);
+  return mi_ok(mi_make_record("", 3, mi_response_names, fs));
+}
+#endif
+#endif
+
+// The program's end: main's return natively; on the web, exit, so whatever
+// runs it hears of the end once main is done (main may have waited for a
+// task, or run on a thread of its own, and returned to no one)
+static int mi_main_end(int status) {
+#ifdef MI_TARGET_WEB
+  fflush(stdout);
+  exit(status);
+#endif
+  return status;
+}
+
 static MiVal mi_make_record(const char *tag, int n, const char **names, MiVal *fields) {
   MiVal r; r.type = MI_RECORD; r.as.rec.fixed_names = 0; r.as.rec.tag = tag;
   r.as.rec.nfields = n; r.as.rec.names = names; r.as.rec.fields = fields;
@@ -3560,16 +3950,32 @@ static MiVal mi_build_world(int argc, char **argv) {
   MiVal argvList = mi_nil();
   for (int i = argc - 1; i >= 0; i--) argvList = mi_cons(mi_string(argv[i]), argvList);
 
+  // (the web target's world (MI_TARGET_WEB) has no standard input, files,
+  // environment or other programs: of process, only exit)
+#ifdef MI_TARGET_WEB
+  const int io_n = 4;
+#else
   const int io_n = 6;
+#endif
   const char **io_names = mi_alloc(io_n * sizeof(const char*));
   MiVal *io_fields = mi_alloc(io_n * sizeof(MiVal));
-  io_names[5] = "readAll";  io_fields[5] = mi_native(mi_world_readAll);
   io_names[0] = "println";  io_fields[0] = mi_native(mi_builtin_println);
   io_names[1] = "print";    io_fields[1] = mi_native(mi_builtin_print);
-  io_names[2] = "readLine"; io_fields[2] = mi_native(mi_world_readLine);
-  io_names[3] = "eprintln"; io_fields[3] = mi_native(mi_builtin_eprintln);
-  io_names[4] = "eprint";   io_fields[4] = mi_native(mi_builtin_eprint);
+  io_names[2] = "eprintln"; io_fields[2] = mi_native(mi_builtin_eprintln);
+  io_names[3] = "eprint";   io_fields[3] = mi_native(mi_builtin_eprint);
+#ifndef MI_TARGET_WEB
+  io_names[4] = "readLine"; io_fields[4] = mi_native(mi_world_readLine);
+  io_names[5] = "readAll";  io_fields[5] = mi_native(mi_world_readAll);
+#endif
   MiVal io_rec = mi_make_record("_io_", io_n, io_names, io_fields);
+
+#ifdef MI_TARGET_WEB
+  const int proc_n = 1;
+  const char **proc_names = mi_alloc(proc_n * sizeof(const char*));
+  MiVal *proc_fields = mi_alloc(proc_n * sizeof(MiVal));
+  proc_names[0] = "exit"; proc_fields[0] = mi_native(mi_world_exit);
+  MiVal proc_rec = mi_make_record("_process_", proc_n, proc_names, proc_fields);
+#else
 
   const int fsr_n = 5;
   const char **fsr_names = mi_alloc(fsr_n * sizeof(const char*));
@@ -3611,6 +4017,7 @@ static MiVal mi_build_world(int argc, char **argv) {
   proc_names[8] = "wait"; proc_fields[8] = mi_native(mi_world_proc_wait);
   proc_names[9] = "kill"; proc_fields[9] = mi_native(mi_world_proc_kill);
   MiVal proc_rec = mi_make_record("_process_", proc_n, proc_names, proc_fields);
+#endif
 
   const int time_n = 3;
   const char **time_names = mi_alloc(time_n * sizeof(const char*));
@@ -3643,17 +4050,37 @@ static MiVal mi_build_world(int argc, char **argv) {
   task_names[6] = "try";   task_fields[6] = mi_native_env(mi_world_task_try, task_world);
   MiVal task_rec = mi_make_record("_task_", task_n, task_names, task_fields);
 
+#ifdef MI_TARGET_WEB
+  const int page_n = 1;
+  const char **page_names = mi_alloc(page_n * sizeof(const char*));
+  MiVal *page_fields = mi_alloc(page_n * sizeof(MiVal));
+  page_names[0] = "set"; page_fields[0] = mi_native(mi_world_page_set);
+  MiVal page_rec = mi_make_record("_page_", page_n, page_names, page_fields);
+#ifdef MI_WEB_FETCH
   const int world_n = 8;
+#else
+  const int world_n = 7;
+#endif
+#else
+  const int world_n = 8;
+#endif
   const char **world_names = mi_alloc(world_n * sizeof(const char*));
   MiVal *world_fields = mi_alloc(world_n * sizeof(MiVal));
-  world_names[5] = "time";    world_fields[5] = time_rec;
-  world_names[6] = "random";  world_fields[6] = rand_rec;
   world_names[0] = "argv";    world_fields[0] = argvList;
-  world_names[1] = "getEnv";  world_fields[1] = mi_native(mi_world_getEnv);
-  world_names[2] = "io";      world_fields[2] = io_rec;
-  world_names[3] = "fs";      world_fields[3] = fs_rec;
-  world_names[4] = "process"; world_fields[4] = proc_rec;
-  world_names[7] = "task";    world_fields[7] = task_rec;
+  world_names[1] = "io";      world_fields[1] = io_rec;
+  world_names[2] = "process"; world_fields[2] = proc_rec;
+  world_names[3] = "time";    world_fields[3] = time_rec;
+  world_names[4] = "random";  world_fields[4] = rand_rec;
+  world_names[5] = "task";    world_fields[5] = task_rec;
+#ifdef MI_TARGET_WEB
+  world_names[6] = "page";    world_fields[6] = page_rec;
+#ifdef MI_WEB_FETCH
+  world_names[7] = "fetch";   world_fields[7] = mi_native(mi_world_fetch);
+#endif
+#else
+  world_names[6] = "getEnv";  world_fields[6] = mi_native(mi_world_getEnv);
+  world_names[7] = "fs";      world_fields[7] = fs_rec;
+#endif
   *task_world = mi_make_record("_world_", world_n, world_names, world_fields);
   return *task_world;
 }

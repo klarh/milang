@@ -10,6 +10,8 @@ This page collects practical tips for building Milang programs and the documenta
   - `milang run file.mi` — compile and run
   - `milang run --keep-c file.mi` — compile and run, keeping the generated C file
   - `milang compile file.mi -o output.c` — emit standalone C
+  - `milang compile --target web file.mi -o app.html` — for the web: `.js` (node), `.mjs` (a module) or `.html` (a page); `--threads none|workers|async` (see [The Web](./web.md))
+  - `milang run --target web file.mi` — compile for the web and run it with node
   - `milang reduce file.mi` — show partially-evaluated AST (what the codegen sees)
   - `milang reduce --own file.mi` — the same, only the file's own bindings (not the prelude's)
   - `milang reduce --no-reduce file.mi` — show parsed AST before reduction (formerly `dump`)

@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__MILANG_TITLE__</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { margin: 1rem; font: 14px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  #out { margin: 0; white-space: pre-wrap; }
+  #out:empty { display: none; }
+  .err { color: #b3261e; }
+  #status { margin-top: 1em; color: #6b6b6b; }
+  @media (prefers-color-scheme: dark) { .err { color: #f2b8b5; } #status { color: #9a9a9a; } }
+</style>
+</head>
+<body>
+<div id="milang-page"></div>
+<pre id="out"></pre>
+<div id="status"></div>
+<script type="module">
+// The program's arguments come from the page's address: ?arg=a&arg=b
+import { run } from "./__MILANG_MODULE__";
+const args = new URLSearchParams(location.search).getAll("arg");
+const out = document.getElementById("out");
+const status = document.getElementById("status");
+const line = (text, cls) => {
+  const s = document.createElement("span");
+  if (cls) s.className = cls;
+  s.textContent = text + "\n";
+  out.append(s);
+};
+run({ args, onOutput: (t) => line(t), onError: (t) => line(t, "err") }).then(
+  (r) => { if (r.status !== 0) status.textContent = "exit status " + r.status; },
+  (e) => { status.textContent = "error: " + e.message; });
+</script>
+</body>
+</html>

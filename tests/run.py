@@ -25,6 +25,7 @@ passing test that is not an error test (review the diff before committing).
 import argparse
 import collections
 import multiprocessing
+import json
 import os
 import re
 import subprocess
@@ -66,6 +67,17 @@ parser.add_argument(
     help="Skip tests whose name contains this (may be repeated)",
 )
 
+parser.add_argument(
+    "--run-arg", action="append", default=[], dest="run_args",
+    help="An option for milang run (may be repeated): --run-arg=--target=web",
+)
+
+# (milang run's extra options, from --run-arg: through the environment,
+# which the pool's worker processes inherit, as they do not this module's
+# globals when they are started afresh)
+def run_args():
+    return json.loads(os.environ.get("MILANG_TEST_RUN_ARGS", "[]"))
+
 FENCE_RE = re.compile(r"```milang,run\s*\n(.*?)```", re.DOTALL)
 
 
@@ -73,7 +85,7 @@ def invoke(milang, cc, mode, filename, timeout):
     cmd = [milang]
     if cc:
         cmd += ["--cc", cc]
-    cmd += ["run"]
+    cmd += ["run"] + run_args()
     if mode == "interpret":
         cmd += ["--interpret"]
     cmd += [filename]
@@ -93,7 +105,13 @@ def expected_path(filename):
     """NAME.expected, or NAME.expected.PLATFORM where there is one."""
     base = os.path.splitext(filename)[0] + ".expected"
     own = base + "." + sys.platform
-    return own if os.path.exists(own) else base
+    if os.path.exists(own):
+        return own
+    # (NAME.expected.web, for --run-arg=--target=web)
+    target = [a.split("=", 1)[1] for a in run_args() if a.startswith("--target=")]
+    if target and os.path.exists(base + "." + target[-1]):
+        return base + "." + target[-1]
+    return base
 
 
 def check_one(label, filename, milang, cc, mode, timeout, compare=True):
@@ -101,6 +119,14 @@ def check_one(label, filename, milang, cc, mode, timeout, compare=True):
     code, out, err = invoke(milang, cc, mode, filename, timeout)
     if code is None:
         return False, "timeout", out, err
+    # (a program using what the target has not, world.fs on the web, is
+    # skipped there: it runs natively)
+    if code != 0 and re.search(r"(is|are) not available on the \w+ target", err):
+        return None, "skipped", out, err
+    # (likewise one that needs threads, built without them: --threads none)
+    threads = [a for a in run_args() if a.startswith("--threads=")]
+    if code != 0 and "without threads nothing else can" in err and threads[-1:] in ([], ["--threads=none"]):
+        return None, "skipped", out, err
 
     error_file = filename + ".errors"
     if os.path.exists(error_file):
@@ -138,18 +164,19 @@ def run_test(name, filename, milang, cc, modes, timeout, compare=True):
         results[mode] = check_one(name, filename, milang, cc, mode, timeout, compare)
 
     failures = []
+    skipped = any(ok is None for ok, _, _, _ in results.values())
     for mode, (ok, reason, out, err) in results.items():
-        if not ok:
+        if ok is False:
             failures.append((mode, reason, out, err))
 
     # Backends must agree on stdout for successful, non-error tests.
-    if not failures and len(modes) == 2 and not os.path.exists(filename + ".errors"):
+    if not failures and not skipped and len(modes) == 2 and not os.path.exists(filename + ".errors"):
         n_out, i_out = results["native"][2], results["interpret"][2]
         if n_out != i_out:
             failures.append(("both", "native and interpreter stdout differ",
                              n_out, i_out))
 
-    return dict(name=name, filename=filename, failures=failures,
+    return dict(name=name, filename=filename, failures=failures, skipped=skipped,
                 native_out=results.get("native", (None, None, None, None))[2])
 
 
@@ -173,7 +200,8 @@ def collect_doc_examples(doc_dir, tmp_dir):
     return sorted(examples)
 
 
-def main(n_workers, milang, timeout, test_dir, cc, mode, docs, update, filter, exclude):
+def main(n_workers, milang, timeout, test_dir, cc, mode, docs, update, filter, exclude, run_args=()):
+    os.environ["MILANG_TEST_RUN_ARGS"] = json.dumps(list(run_args))
     milang = os.path.abspath(milang)
     modes = ["native", "interpret"] if mode == "both" else [mode]
     if update and "native" not in modes:
@@ -201,6 +229,9 @@ def main(n_workers, milang, timeout, test_dir, cc, mode, docs, update, filter, e
 
     counts = collections.Counter()
     for r in results + doc_results:
+        if r["skipped"] and not r["failures"]:
+            counts["skipped"] += 1
+            continue
         counts[not r["failures"]] += 1
         for fmode, reason, out, err in r["failures"]:
             print("FAIL: {} [{}] ({})".format(r["name"], fmode, reason))
@@ -216,7 +247,7 @@ def main(n_workers, milang, timeout, test_dir, cc, mode, docs, update, filter, e
     if update:
         written = 0
         for r in results:
-            if r["failures"] or os.path.exists(r["filename"] + ".errors"):
+            if r["failures"] or r["skipped"] or os.path.exists(r["filename"] + ".errors"):
                 continue
             expected_file = expected_path(r["filename"])
             old = open(expected_file, encoding="utf-8").read() if os.path.exists(expected_file) else None
@@ -228,8 +259,9 @@ def main(n_workers, milang, timeout, test_dir, cc, mode, docs, update, filter, e
 
     passed, failed = counts[True], counts[False]
     what = "tests" + (" + doc examples" if docs else "")
-    print("{} passed, {} failed ({} {}; modes: {})".format(
-        passed, failed, passed + failed, what, ", ".join(modes)))
+    print("{} passed, {} failed ({} {}; modes: {}){}".format(
+        passed, failed, passed + failed, what, ", ".join(modes),
+        "; {} skipped (what they use is not on the target)".format(counts["skipped"]) if counts["skipped"] else ""))
     sys.exit(1 if failed else 0)
 
 

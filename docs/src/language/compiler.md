@@ -26,7 +26,10 @@ arch = build.arch          -- "x86_64", "aarch64", ...
   compiler itself, so a new builtin or capability is in it without anyone
   adding it.
 - **`build.target`**, **`build.os`**, **`build.arch`**: what the program is
-  compiled for.
+  compiled for: `"c"` and the machine's, natively; `"web"`, `"web"` and
+  `"wasm32"` with `--target web` (see [The Web](../guides/web.md)), whose
+  world has less in it (no files, for one): `compiles` and
+  `milang.features` go by the world of the target compiled for.
 
 ## `compiles`
 

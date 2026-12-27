@@ -27,6 +27,12 @@ main world =
 | `world.task` | Tasks running at the same time, and channels between them |
 | `world.argv` | Command-line arguments (pure — no effect) |
 | `world.getEnv` | Read environment variables |
+| `world.page` | The page (`--target web` only: see [The Web](../guides/web.md)) |
+| `world.fetch` | HTTP requests (`--target web` only) |
+
+A program compiled for the web (`--target web`) has less: no files, other
+programs, standard input or environment; it has the page and `fetch` (see
+[The Web](../guides/web.md)).
 
 ## Console IO
 

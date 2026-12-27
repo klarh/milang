@@ -1,0 +1,4 @@
+target: web
+os: web
+arch: wasm32
+platform: other

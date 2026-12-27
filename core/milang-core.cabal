@@ -5,6 +5,7 @@ synopsis:           Milang compiler with unified reduction architecture
 license:            BSD-3-Clause
 build-type:         Simple
 extra-source-files: runtime/*.c
+                    web/*
                     std/*.mi
                     cbits/*.c
 
@@ -31,6 +32,7 @@ executable milang-core
                   , Core.Eval
                   , Core.FFIBridge
                   , Core.Sys
+                  , Core.WebFiles
                   , Core.Doc
                   , Core.Api
                   , Core.Format

@@ -7,7 +7,7 @@ module Core.Reduce
   , substExpr
   , nativeBuiltinNames
   , builtinNames
-  , worldCapabilities
+  , worldCapabilities, Target(..), Threads(..), targetWorld, builtinEnvFor
   ) where
 
 import Core.Builtins (runtimeBuiltinNames)
@@ -57,6 +57,8 @@ data Env = Env
   , envScope :: Set.Set Text            -- names bound by an enclosing lambda or
                                         -- pattern (unbound in envMap, but
                                         -- bound): for compiles
+  , envWorld :: [[Text]]                -- the world's capabilities on the
+                                        -- target compiled for (compiles)
   } deriving (Show)
 
 data Warning
@@ -67,13 +69,19 @@ data Warning
 
 emptyEnv :: Env
 emptyEnv = Env Map.empty Set.empty Set.empty Set.empty Map.empty Map.empty [] Map.empty False Nothing Set.empty Set.empty
+               (map fst worldCapabilities)
 
 -- | Initial env with Builtin entries for all builtin names.
 -- When the prelude is evaluated, its definitions override these entries.
 -- Prelude bodies that reference builtins before they're overridden get
 -- unshadowable Builtin nodes baked in.
 builtinEnv :: Env
-builtinEnv = foldl (\e n -> envInsert n (Builtin n) e) emptyEnv (Set.toList builtinNames)
+builtinEnv = builtinEnvFor Native
+
+-- | The initial env for compiling for a target (its world's capabilities)
+builtinEnvFor :: Target -> Env
+builtinEnvFor t = foldl (\e n -> envInsert n (Builtin n) e) emptyEnv { envWorld = map fst (targetWorld t) }
+  (Set.toList builtinNames)
 
 warnings :: Env -> [Warning]
 warnings = envWarns
@@ -1397,7 +1405,7 @@ compilesHere d env e =
         Quote _ -> False
         _ -> any missingField (exprChildren ex)
       -- (in the reduced code, where a parameter given the world is world)
-      worldOk = all (\p -> any (p `isPrefixOf`) (map fst worldCapabilities)) (worldPaths r)
+      worldOk = all (\p -> any (p `isPrefixOf`) (envWorld env)) (worldPaths r)
       worldPaths ex = case fieldChain ex of
         Just (Name "world", path) -> [path]
         Just (root, _) -> worldPaths root
@@ -3473,7 +3481,33 @@ worldCapabilities =
   , (["task", "close"],         Set.singleton "task")
   , (["getEnv"],                Set.singleton "env")
   , (["argv"],                  Set.empty)
+  -- (the web's: see targetWorld)
+  , (["fetch"],                 Set.singleton "net")
+  , (["page", "set"],           Set.singleton "page")
   ]
+
+-- | What a program is compiled for: a native program (C), or one for the
+-- web (C to WebAssembly, run in a browser or node), its tasks on threads
+-- of their own (Web Workers), taking turns (async), or neither
+data Target = Native | Web Threads deriving (Eq, Show)
+data Threads = ThreadsNone | ThreadsWorkers | ThreadsAsync deriving (Eq, Show)
+
+-- | The world's capabilities on a target. The web has no files, other
+-- programs, standard input or environment: of world.process, only exit.
+-- It has the page, and fetch where something can wait for the answer.
+targetWorld :: Target -> [([Text], Effects)]
+targetWorld Native = filter (not . webOnly . fst) worldCapabilities
+  where webOnly p = p == ["fetch"] || take 1 p == ["page"]
+targetWorld (Web th) = filter (onWeb . fst) worldCapabilities
+  where
+    onWeb p = case p of
+      ["fetch"] -> th /= ThreadsNone
+      ("fs" : _) -> False
+      ("process" : rest) -> rest == ["exit"]
+      ["io", "readLine"] -> False
+      ["io", "readAll"] -> False
+      ["getEnv"] -> False
+      _ -> True
 
 -- | Derived alias map: prefix → union of matching effects
 worldAliases :: Map.Map Text Effects

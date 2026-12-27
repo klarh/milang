@@ -1,4 +1,4 @@
-.PHONY: all clean test test-stress test-remote docs docs-serve docs-publish
+.PHONY: all clean test test-web test-stress test-remote docs docs-serve docs-publish
 
 MILANG:=milang
 PYTHON:=python
@@ -23,6 +23,8 @@ all:
 	@# (cbits/milang_prim.c includes runtime/milang_sys.c, which cabal does not
 	@# track: rebuild it when that changes)
 	@[ core/cbits/milang_prim.c -nt core/runtime/milang_sys.c ] || touch core/cbits/milang_prim.c
+	@# (nor the web target's files, which Core/WebFiles.hs embeds)
+	@for f in core/web/*; do [ core/src/Core/WebFiles.hs -nt "$$f" ] || touch core/src/Core/WebFiles.hs; done
 	cd core && cabal build --ghc-options="${GHC_OPTIONS}"
 	ln -sf "$$(cd core && cabal list-bin -v0 exe:milang-core | tr -d '\r' | tr '\\' '/')" "$(MILANG)"
 
@@ -35,6 +37,12 @@ test:
 	$(PYTHON) tests/doc_check.py -m ${MILANG}
 	$(PYTHON) tests/fmt_check.py -m ${MILANG}
 	$(PYTHON) tests/lsp_check.py -m ${MILANG}
+	$(PYTHON) tests/web_check.py -m ${MILANG}
+
+# The tests compiled for the web (--target web: emcc and node), in each
+# threads mode; programs using what the web has not are skipped
+test-web:
+	for t in none workers async; do $(PYTHON) tests/run.py -m ${MILANG} --mode native --run-arg=--target=web --run-arg=--threads=$$t || exit 1; done
 
 # The compiled tests with a collection after every 4 KB allocated, under
 # AddressSanitizer: a value the collector cannot reach is then read after
