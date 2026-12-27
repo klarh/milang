@@ -5,6 +5,8 @@ sq x = x * x
 scale = 3.0
 poly a = \x -> scale * sq x + a
 fact n = if (n <= 1) 1 (n * fact (n - 1))
+-- (recursive, so a call of it is not inlined)
+grow y x = if (x > 100) x (grow y (x + y))
 -- (reflect in a function of its own: resolved where it is used)
 codeOf f = (reflect f).code
 codes fs = fs ->
@@ -27,3 +29,11 @@ main world =
   -- the code splices back into a function
   f = $r1.code
   world.io.println (toString (f 2.0))
+  -- a known function given some of its arguments: the function of the
+  -- rest (its parameter renamed apart from the argument's name)
+  x = n + 9
+  r4 = reflect (grow x)
+  world.io.println (toString (tag r4.code))
+  world.io.println (toString (r4.code.param == "x"))
+  world.io.println (toString r4.code.body.bindings)
+  world.io.println (toString (fieldNames r4.env))
