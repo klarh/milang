@@ -20,7 +20,7 @@ module Core.Eval
 
 import Control.Exception
 import Control.Monad (forM_, when, unless)
-import Control.Concurrent (forkIO, myThreadId, throwTo, threadDelay, ThreadId)
+import Control.Concurrent (forkIOWithUnmask, myThreadId, throwTo, threadDelay, ThreadId)
 import Control.Concurrent.MVar
 import Control.Concurrent.STM
 import qualified Data.Sequence as Seq
@@ -498,8 +498,11 @@ spawnV world f = do
   spawner <- myThreadId
   mv <- newEmptyMVar
   n <- atomicModifyIORef' taskTable (\(k, m) -> ((k + 1, m), k + 1))
-  tid <- forkIO $ do
-    r <- try (applyValue f world >>= forceV)
+  -- (masked but where it runs: a cancel that comes before the task has
+  -- started is caught by the try, and none comes between the try and the
+  -- putMVar; either would leave an await of it waiting forever)
+  tid <- mask_ $ forkIOWithUnmask $ \unmask -> do
+    r <- try (unmask (applyValue f world >>= forceV))
     putMVar mv r
     case r of
       Left e | Just TaskCancelled <- fromException e -> pure ()   -- (await says so)
