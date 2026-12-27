@@ -1268,7 +1268,12 @@ reduceApp _ _ f x = App f x
 reflectFn :: Int -> Env -> Expr -> Expr
 reflectFn d env v = case known v of
   Just fn ->
-    let (defs, rt) = walk Set.empty [] [] (Set.toList (exprFreeVars fn))
+    let (defs, rt0) = walk Set.empty [] [] (Set.toList (exprFreeVars fn))
+        -- (and the constructors of the records the code makes, which
+        -- partial evaluation made literals: Dot, not a name)
+        made = [ t | t <- Set.toList (Set.unions (map recordTags (fn : map snd defs)))
+                   , t `notElem` rt0, isCtor t ]
+        rt = made ++ rt0
     in Record "Reflected"
          [ mkBind "code" (quoteExpr fn)
          , mkBind "env" (Record "" [mkBind n (Name n) | n <- reverse rt])
@@ -1313,10 +1318,13 @@ reflectFn d env v = case known v of
       | Set.member n seen = walk seen defs rt ns
       | otherwise =
           let seen' = Set.insert n seen
+              -- (a constructor is in env too, as itself: code given the
+              -- reflection can make the records the code does)
+              ctorRt = if isCtor n then n : rt else rt
           in case classify n of
-               Just (Left l) -> walk seen' ((n, l) : defs) rt (ns ++ Set.toList (exprFreeVars l))
+               Just (Left l) -> walk seen' ((n, l) : defs) ctorRt (ns ++ Set.toList (exprFreeVars l))
                Just (Right ()) -> walk seen' defs (n : rt) ns
-               Nothing -> walk seen' defs rt ns
+               Nothing -> walk seen' defs ctorRt ns
     -- a known function (Left), a value only known at run time (Right), or
     -- a builtin or constructor, left as its name (Nothing)
     classify n
@@ -1326,6 +1334,16 @@ reflectFn d env v = case known v of
           Just (Builtin _) -> Nothing
           Just (Record _ _) -> Nothing
           _ -> Just (Right ())
+    -- (a constructor's definition makes a record tagged with its name, or
+    -- with the end of it: a module's hoisted copy is _S<n>_M_V)
+    isCtor n = case envLookup n env of
+      Just v | Record t _ <- stripLams v, not (T.null t) -> n == t || ("_" <> t) `T.isSuffixOf` n
+      _ -> False
+    stripLams (Lam _ b) = stripLams b
+    stripLams e = e
+    recordTags e = case e of
+      Record t bs | not (T.null t) -> Set.insert t (Set.unions (map (recordTags . bindBody) bs))
+      _ -> Set.unions (map recordTags (exprChildren e))
 
 -- | Names that are handled as builtins (pattern-matched in tryBuiltin1 or
 -- reduceApp).  Used by evalBindings to exclude false SCC dependency edges

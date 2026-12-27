@@ -148,7 +148,7 @@ to write quoted code.
 | Field | What it holds |
 |---|---|
 | `code` | The function, quoted (a `Lam` record, as `#` gives) |
-| `env` | A record of the values of the names `code` uses that are only known at run time |
+| `env` | A record of the values of the names `code` uses that are only known at run time, and of the constructors of the records it makes (as themselves, to make the same records) |
 | `defs` | A record of the quoted definitions of the functions `code` calls that could not be inlined (recursive ones), and of those they call in turn |
 
 ```milang,run
@@ -170,7 +170,13 @@ main world =
 second function, `n` is only known at run time, so its value is in `env`, and
 `fact` is recursive, so its reduced definition is in `defs`.
 
-`f` must be a function known at compile time. Reflecting a function chosen at
+A library that runs the code elsewhere and gets back the fields of a record
+it made (`V x y`, as `V` in a quoted call, or as a `Rec (tag = "V"; ...)`
+literal) can make that record with `getField r.env "V"`: only constructors
+make tagged records, and `env` has those `code` uses.
+
+`f` must be a function known at compile time. A known function given some of
+its arguments is one too: `reflect (blur img)` is the function of the rest. Reflecting a function chosen at
 run time is a compile error. A function of your own can call `reflect` on its
 parameter: the call is resolved where that function is used, once the
 argument is known.

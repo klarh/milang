@@ -12,3 +12,5 @@ Lam
 0
 [(name = y; val = Var (name = x))]
 [x]
+[Circle, n, Dot]
+[Circle (r = 2), Dot]
