@@ -796,16 +796,20 @@ pTripleString = do
   _ <- string "\"\"\""
   _ <- optional (char '\n')
   content <- manyTill anySingle (string "\"\"\"")
-  let ls = T.lines (T.pack content)
+  let ls = T.splitOn "\n" (T.pack content)
       -- Last line is the indentation before closing """; use it for margin, then remove
+      -- (unless there is text before the """: then it is a line of the string)
       (contentLines, closingLine) = case ls of
         [] -> ([], "")
-        xs -> (init xs, last xs)
+        xs | T.all (== ' ') (last xs) -> (init xs, last xs)
+           | otherwise -> (xs, "")
       -- Margin from closing line indentation (or minimum of non-empty lines)
-      closingMargin = T.length (T.takeWhile (== ' ') closingLine)
+      closingMargin = case ls of
+        xs@(_ : _) | not (T.all (== ' ') (last xs)) -> maxBound
+        _ -> T.length (T.takeWhile (== ' ') closingLine)
       nonEmpty = filter (not . T.null . T.stripStart) contentLines
       margin = case nonEmpty of
-        [] -> closingMargin
+        [] -> if closingMargin == maxBound then 0 else closingMargin
         _  -> min closingMargin (minimum (map (T.length . T.takeWhile (== ' ')) nonEmpty))
       stripped = map (T.drop margin) contentLines
       -- Remove trailing empty lines
