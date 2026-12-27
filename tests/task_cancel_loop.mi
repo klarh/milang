@@ -7,6 +7,13 @@ spin n = if (n < 0) n (spin (n + 1))
 fspin x = if (x < 0.0) x (fspin (x + 1.0))
 grow xs = if (len xs < 0) xs (grow (take 10 (Cons (toString (len xs)) xs)))
 {take} = import "std/list"
+-- A task cancelled as soon as it is spawned, before it has started, is
+-- cancelled as well (its await does not wait forever).
+early world =
+  t = world.task.spawn (\w -> spin 0)
+  world.task.cancel t
+  said (world.task.try (\w -> w.task.await t))
+earlies world i = if (i == 0) 0 (if (early world == "Ok") 1 0 + earlies world (i - 1))
 outcome world t = said (world.task.try (\w -> w.task.await t))
 said r = r ->
   Ok = "Ok"
@@ -24,3 +31,4 @@ main world =
   world.io.println (outcome world a)
   world.io.println (outcome world b)
   world.io.println (outcome world c)
+  world.io.println (earlies world 50)
