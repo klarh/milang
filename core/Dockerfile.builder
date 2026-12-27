@@ -6,8 +6,9 @@ WORKDIR /milang
 COPY . .
 WORKDIR /milang/core
 
-# 6. Build the final executable (force static linking at linker level)
-RUN cabal update && cabal build --disable-shared --enable-executable-static --enable-static \
+# 6. Build the final executable (force static linking at linker level;
+# the base image ran cabal update and built the dependencies)
+RUN cabal build --disable-shared --enable-executable-static --enable-static \
     --ghc-options="-static -optl-static -optl-pthread"
 
 # 7. Extract the binary to a predictable location for extraction

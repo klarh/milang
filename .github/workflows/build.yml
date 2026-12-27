@@ -8,6 +8,9 @@ on:
     branches: [ "master" ]
   workflow_dispatch:
 
+env:
+  GHC_VERSION: '9.4.7'
+
 jobs:
   build-and-test:
     name: Build & Test on ${{ matrix.os }}
@@ -25,23 +28,38 @@ jobs:
     # ==========================================
     # NATIVE BUILD (ALL OSes): the binary the tests run
     # ==========================================
-    # (on Linux the release binary below is static, and a static binary
-    # cannot load the C code the interpreter compiles: the tests use this)
+    # (on Linux the release binary is static, built by the job below; a
+    # static binary cannot load the C code the interpreter compiles)
+
+    # GHC itself, where ghcup installs it on each runner: installing it
+    # takes 2-4 minutes, restoring it a fraction of that. The setup step
+    # below finds a restored GHC and only selects it.
+    - name: Cache GHC
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.os == 'Windows' && 'C:\ghcup\ghc' || runner.os == 'macOS' && '~/.ghcup/ghc' || '/usr/local/.ghcup/ghc' }}/${{ env.GHC_VERSION }}
+        key: ${{ runner.os }}-${{ runner.arch }}-ghcup-ghc-${{ env.GHC_VERSION }}
+
     - name: Setup Haskell
+      id: setup-haskell
       uses: haskell-actions/setup@v2
       with:
-        ghc-version: '9.4.7'
+        ghc-version: ${{ env.GHC_VERSION }}
         cabal-version: 'latest'
 
+    # The Cabal store (where setup says it is: it differs on Windows) and
+    # the build directory. The key changes with each commit, so each run
+    # saves what it built, and the next restores the latest earlier one.
     - name: Cache Cabal store and build directory
       uses: actions/cache@v4
       with:
         path: |
-          ~/.cabal/store
+          ${{ steps.setup-haskell.outputs.cabal-store }}
           core/dist-newstyle
-        key: ${{ runner.os }}-ghc-9.4.7-cabal-${{ hashFiles('**/*.cabal', '**/cabal.project', '**/cabal.project.freeze') }}
+        key: ${{ runner.os }}-ghc-${{ env.GHC_VERSION }}-cabal-${{ hashFiles('**/*.cabal', '**/cabal.project', '**/cabal.project.freeze') }}-${{ github.sha }}
         restore-keys: |
-          ${{ runner.os }}-ghc-9.4.7-cabal-
+          ${{ runner.os }}-ghc-${{ env.GHC_VERSION }}-cabal-${{ hashFiles('**/*.cabal', '**/cabal.project', '**/cabal.project.freeze') }}-
+          ${{ runner.os }}-ghc-${{ env.GHC_VERSION }}-cabal-
 
     - name: Build native binary
       shell: bash
@@ -62,23 +80,70 @@ jobs:
           cp "$BIN_PATH" out/milang
         fi
 
+    - name: Upload Artifacts
+      if: runner.os != 'Linux'
+      uses: actions/upload-artifact@v4
+      # This step ensures the binary is saved as a zip file you can download from the GitHub UI
+      with:
+        name: milang-${{ runner.os }}
+        path: out/*
+        if-no-files-found: error
+
     # ==========================================
-    # PODMAN STATIC BUILD (LINUX): the release binary
+    # TEST STEP (ALL OSes)
     # ==========================================
-    - name: Cache Podman base image (Linux)
-      if: runner.os == 'Linux'
+    # The binaries milang compiles for the tests, kept between runs. Their
+    # cache is keyed by the generated C (with the headers it includes, the
+    # flags and any C sources), so one is only reused where gcc would be
+    # given exactly the same input.
+    - name: Cache compiled test programs
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/xdg-cache/milang/bin
+        key: ${{ runner.os }}-milang-bin-${{ github.sha }}
+        restore-keys: |
+          ${{ runner.os }}-milang-bin-
+
+    - name: Run Tests using compiled binary
+      shell: bash
+      env:
+        XDG_CACHE_HOME: ${{ runner.temp }}/xdg-cache
+      run: |
+        echo "Executing tests..."
+        if [[ "${{ runner.os }}" == "Windows" ]]; then
+          # (Git's ln makes real symbolic links, for world_sys.mi)
+          export MSYS=winsymlinks:nativestrict
+          make test MILANG=bin/milang.exe
+        else
+          make test MILANG=bin/milang
+        fi
+        echo "compiled test programs cached: $(ls "$XDG_CACHE_HOME/milang/bin" | wc -l)"
+
+  # ==========================================
+  # PODMAN STATIC BUILD (LINUX): the release binary, alongside the above
+  # ==========================================
+  static-linux:
+    name: Static release build on ubuntu-latest
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+
+    # (the base image holds GHC and the Hackage dependencies already built:
+    # it changes with its Dockerfile and with the .cabal file)
+    - name: Cache Podman base image
       id: cache-podman
       uses: actions/cache@v4
       with:
         path: milang-base.tar
-        key: ${{ runner.os }}-podman-base-${{ hashFiles('core/Dockerfile.base') }}
+        key: ${{ runner.os }}-podman-base-${{ hashFiles('core/Dockerfile.base', 'core/milang-core.cabal') }}
 
-    - name: Load cached base image (Linux)
-      if: runner.os == 'Linux' && steps.cache-podman.outputs.cache-hit == 'true'
+    - name: Load cached base image
+      if: steps.cache-podman.outputs.cache-hit == 'true'
       run: podman load -i milang-base.tar && touch core/builder_img.txt
 
-    - name: Build static binary via Podman (Linux)
-      if: runner.os == 'Linux'
+    - name: Build static binary via Podman
       run: |
         cd core
         # If cache missed, build the base image manually and package it as a tarball
@@ -93,32 +158,12 @@ jobs:
         make -f Makefile.static
         cp -Lt ../out milang
 
-    # ==========================================
-    # UPLOAD (ALL OSes)
-    # ==========================================
     - name: Upload Artifacts
       uses: actions/upload-artifact@v4
-      # This step ensures the binary is saved as a zip file you can download from the GitHub UI
       with:
         name: milang-${{ runner.os }}
         path: out/*
         if-no-files-found: error
 
-    # ==========================================
-    # TEST STEP (ALL OSes)
-    # ==========================================
-    - name: Run Tests using compiled binary
-      shell: bash
-      run: |
-        echo "Executing tests..."
-        if [[ "${{ runner.os }}" == "Windows" ]]; then
-          # (Git's ln makes real symbolic links, for world_sys.mi)
-          export MSYS=winsymlinks:nativestrict
-          make test MILANG=bin/milang.exe
-        else
-          make test MILANG=bin/milang
-        fi
-
-    - name: Run compiled-mode tests using the static binary (Linux)
-      if: runner.os == 'Linux'
+    - name: Run compiled-mode tests using the static binary
       run: python tests/run.py -m out/milang --mode native --cc cc
