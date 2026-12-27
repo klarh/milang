@@ -1077,6 +1077,10 @@ reduceApp _ _ (App (Builtin op) l) r
   | op `elem` openOperators = case reduceBinOp op l r of
       BinOp _ l' r' -> App (App (Builtin op) l') r'
       v -> v
+-- (and given one operand, still the primitive: not the operator the name
+-- means here, which a program may extend)
+reduceApp _ _ (Builtin op) l
+  | op `elem` openOperators = App (Builtin op) l
 -- A saturated call of a Builtin node (a builtin as a prelude or module
 -- function's body has it) on known values: computed, whatever the names
 -- in scope here are (the name may not mean the builtin where it was
@@ -1278,7 +1282,32 @@ reflectFn d env v = case known v of
     known e = case e of
       Lam _ _ -> Just e
       Name n | Just l@(Lam _ _) <- envLookup n env -> Just (reduceD d env l)
+      -- (a known function given some of its arguments, as a call left
+      -- for its size is: the function of the rest)
+      App _ _ | (Name n, args) <- collectApp e, Just l@(Lam _ _) <- envLookup n env
+              , lamArity l > length args ->
+          case applyArgs (Set.unions (map exprFreeVars args)) l args of
+            r@(Lam _ _) -> Just (reduceD d env r)
+            _ -> Nothing
       _ -> Nothing
+    lamArity (Lam _ b) = 1 + lamArity b
+    lamArity _ = 0 :: Int
+    -- (each argument bound by name, as a With: not copied into the body;
+    -- the remaining parameters renamed apart from the arguments' names)
+    applyArgs fvs l args = bindArgs (unclash fvs l) args
+    bindArgs l [] = l
+    bindArgs (Lam p b) (a : as) =
+      let q = lamParamName p
+      in case bindArgs b as of
+           Lam p' b' -> Lam p' (With b' [mkBind q a])
+           other -> With other [mkBind q a]
+    bindArgs l _ = l
+    unclash fvs (Lam p b)
+      | lamParamName p `Set.member` fvs, not (isQuotedParam p) =
+          let fresh = freshName p (Set.unions [fvs, exprAllVars b])
+          in Lam fresh (unclash fvs (substExpr p (Name fresh) b))
+      | otherwise = Lam p (unclash fvs b)
+    unclash _ e = e
     walk _ defs rt [] = (defs, rt)
     walk seen defs rt (n : ns)
       | Set.member n seen = walk seen defs rt ns
@@ -2103,6 +2132,9 @@ ffiOpaqueBindings defaultHdr (typeName, incl, accessors) =
 expandSpreads :: [Binding] -> [Binding]
 expandSpreads bs = concatMap expand bs
   where
+    -- the operators the program extends: its own, and its spread imports'
+    extended = Set.unions (definedOperators [b | b <- bs, bindName b /= "..."]
+                           : [ definedOperators ns | b <- bs, bindName b == "...", Just ns <- [resolveNS (bindBody b)] ])
     -- Map from binding name to body, for resolving Name references
     nameMap = Map.fromList [(bindName b, bindBody b) | b <- bs]
 
@@ -2118,12 +2150,15 @@ expandSpreads bs = concatMap expand bs
             shouldRename n = not (T.null n) && not (isUpper (T.head n))
             -- Names eligible for shadow-protection renaming
             nsNames = Set.fromList [bindName d | d <- ns, shouldRename (bindName d)]
+            -- (the operators it extends: the prelude's, bound to their
+            -- primitives, are not)
+            nsOps = definedOperators ns
             -- Unique prefix based on hash of all binding names
             prefix = "_S" <> T.pack (show (nsHash ns)) <> "_"
             -- Rename function: only renames names in the rename set
             ren n = if n `Set.member` nsNames then prefix <> n else n
             -- Internal bindings with unique prefixed names (only for renameable)
-            internalBs = concatMap (mkInternal ren nsNames) ns
+            internalBs = concatMap (mkInternal ren nsNames nsOps) ns
             -- Alias bindings: concat = Name "_S123_concat"
             -- (a module's private names are not spread into scope; the
             -- prelude's are, since the compiler's rewrites name them)
@@ -2148,12 +2183,12 @@ expandSpreads bs = concatMap expand bs
       _ -> Nothing
     resolveNS _ = Nothing
 
-    mkInternal ren nsNames d
+    mkInternal ren nsNames nsOps d
       | bindDomain d `elem` [Value, Lazy]
       , n <- bindName d
       , not (T.null n), not (isUpper (T.head n)) =
           let body = wrapLambda (bindParams d) (bindBody d)
-              body' = renameNsRefs ren nsNames body
+              body' = primOperatorsOutside (Set.difference extended nsOps) (renameNsRefs ren nsNames body)
           in [Binding (bindDomain d) (ren n) [] body' (bindPos d)]
       | otherwise = []
 
@@ -2186,6 +2221,7 @@ hoistModules :: [Binding] -> [Binding]
 hoistModules bs0 = go Set.empty bs0
   where
     topNames = Set.fromList (map bindName bs0)
+    extended = definedOperators bs0
     -- the prelude's copies, and its constructors (Just, Cons, ...)
     shared n = n `Set.member` topNames
       && ("_S" `T.isPrefixOf` n || maybe False (isUpper . fst) (T.uncons n))
@@ -2225,7 +2261,15 @@ hoistModules bs0 = go Set.empty bs0
               _ -> False
             defOf d = wrapLambda (bindParams d) (bindBody d)
             deps = Map.fromList [(bindName d, Set.difference (Set.intersection valueNames (exprFreeVars (defOf d))) ctorNames)
-                                | d <- ns, movable d, not (shared (bindName d)), not (clashes (bindName d))]
+                                | d <- ns, movable d, not (shared (bindName d)), not (clashes (bindName d))
+                                , not (usesOwnOperator (defOf d))]
+            -- (code using an operator the module extends stays in it, where
+            -- the operator means the module's)
+            modOps = definedOperators ns
+            usesOwnOperator e = not (Set.null modOps) && hasOp e
+              where hasOp x = case x of
+                      BinOp op l r -> op `Set.member` modOps || hasOp l || hasOp r
+                      _ -> any hasOp (exprChildren x)
             -- the movable bindings all of whose module dependencies move too
             settle cand =
               let cand' = Set.filter (\n -> maybe False (`Set.isSubsetOf` cand) (Map.lookup n deps)) cand
@@ -2244,7 +2288,7 @@ hoistModules bs0 = go Set.empty bs0
                      | d <- ns, bindDomain d `elem` [Value, Lazy], bindName d `Set.member` ctorNames ]
             outside n = Name (ren n)
             hoistedBs = [ Binding (bindDomain d) (ren (bindName d)) []
-                            (renameFree outside (Set.union moved ctorNames) (defOf d)) (bindPos d)
+                            (primOperatorsOutside (Set.difference extended modOps) (renameFree outside (Set.union moved ctorNames) (defOf d))) (bindPos d)
                         | d <- ns, bindDomain d `elem` [Value, Lazy], bindName d `Set.member` moved ]
             -- annotations (effects, docs, types) go with the moved binding
             -- too, and stay on the module's name; a type naming one of the
@@ -2434,6 +2478,37 @@ operatorCalls op checked = go
       -- (a lambda or let that binds the name means its own)
       Lam p _ | p == op -> e
       _ -> mapChildren go e
+
+-- | Code moved out of its namespace to the top level (a spread import's
+-- functions, the prelude's, a hoisted module's) keeps the operators it
+-- was written with: the given operators, which the program extends and
+-- the namespace does not, are the primitives there.
+-- (primOperatorsToBinOps turns the primitives left back into operators.)
+primOperatorsOutside :: Set.Set Text -> Expr -> Expr
+primOperatorsOutside ops0 e0 = if Set.null ops0 then e0 else go ops0 e0
+  where
+    go ops e = case e of
+      BinOp op l r | op `Set.member` ops ->
+        App (App (Builtin op) (go ops l)) (go ops r)
+      -- (an operator defined in the code itself means that one)
+      With _ bs -> mapChildren (go (Set.difference ops (opsOf bs))) e
+      Namespace bs -> mapChildren (go (Set.difference ops (opsOf bs))) e
+      _ -> mapChildren (go ops) e
+    opsOf bs = Set.fromList [bindName b | b <- bs, bindName b `elem` openOperators]
+
+-- | The open operators a namespace's bindings define as more than their
+-- primitives (directly, or by an alias of a binding that is the primitive,
+-- as a spread prelude's are)
+definedOperators :: [Binding] -> Set.Set Text
+definedOperators bs = Set.fromList
+  [ bindName b | b <- bs, bindName b `elem` openOperators
+  , bindDomain b `elem` [Value, Lazy], not (prim (bindBody b)) ]
+  where
+    top = Map.fromList [ (bindName b, bindBody b) | b <- bs, bindDomain b `elem` [Value, Lazy] ]
+    prim e = case e of
+      Builtin _ -> True
+      Name a | Just (Builtin _) <- Map.lookup a top -> True
+      _ -> False
 
 -- | Builtin operator applications (primOperator's) back to BinOp, once a
 -- program is reduced

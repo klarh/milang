@@ -1,0 +1,19 @@
+-- A program's extension of an operator is in effect in its own code, not
+-- in the prelude's or a module's, which keep the operators they were
+-- written with
+lib = import "lib/operator_scope_show.mi"
+s = import "lib/open_operators_sym.mi"
+T = {Pair left right; Leaf val}
+(+) a b = 42
+(<) a b = 0
+main world =
+  n = len world.argv
+  t = if (n > 5) (Leaf 1) (Pair (Leaf n) (Pair (Leaf 2) (Leaf 3)))
+  world.io.println (lib.show t)
+  world.io.println (toString (lib.total [n, 2, 3]))
+  world.io.println (toString (lib.smaller n 7))
+  world.io.println (toString (sum [n, 2, 3]))
+  world.io.println (toString (len (range 0 (n + 4))))
+  world.io.println (s.show (s.twice (s.Sym "x")))
+  world.io.println (toString (n + 1))
+  world.io.println (toString (if (n < 5) "less" "not less"))

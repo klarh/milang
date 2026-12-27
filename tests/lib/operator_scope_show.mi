@@ -1,0 +1,4 @@
+-- (a library that uses + and < without extending them)
+show e = if (tag e == "Pair") ("(" + show e.left + ", " + show e.right + ")") (toString e.val)
+total xs = fold (\acc x -> acc + x) 0 xs
+smaller a b = if (a < b) a b
