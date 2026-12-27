@@ -247,7 +247,8 @@ modules from `file://`): `python -m http.server` in its directory will do.
 - **`async`**: tasks take turns on one thread (through emscripten's
   Asyncify): a task gives way where it would wait (`await`, `recv`, a `send`
   to a full channel, `sleep`), so tasks that wait for each other work,
-  anywhere. `par` evaluates one half, then the other. Every task waiting
+  anywhere. A task in a loop that never waits keeps the others from
+  running (and from cancelling it). `par` evaluates one half, then the other. Every task waiting
   for another, with none able to go on, is reported as a deadlock. The
   program is larger and somewhat slower.
 

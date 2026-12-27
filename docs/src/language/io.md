@@ -204,6 +204,38 @@ can hand a task less than all of it (`world.task.spawn (\w -> work world.io)`).
 - An error in a task stops the program, as an error anywhere does.
 - Tasks still running when `main` returns are stopped.
 
+### Cancelling a task
+
+`world.task.cancel t` asks a task to stop. It stops where it next waits
+(`await`, `send`, `recv`, `sleep`, the web's `fetch` and `page.recv`) or at
+the head of a loop, so a task computing in a loop stops too. A `try` it is
+in does not catch the cancel: the task ends, and `await` of it is an error,
+`"task.await: the task was cancelled"` (which a `try` around the `await`
+catches).
+
+```milang
+tick w =
+  w.time.sleep 0.25
+  w.io.println "tick"
+  tick w
+
+main world =
+  ticker = world.task.spawn tick
+  world.time.sleep 1
+  world.task.cancel ticker
+  (world.task.try (\w -> w.task.await ticker)) ->
+    Ok = world.io.println "it finished first"
+    Err = world.io.println "stopped"
+```
+
+- Only the task (or `main`) that spawned a task can cancel it; cancelling
+  one that is done already does nothing.
+- Cancelling stops that task only: tasks it spawned go on.
+- A task can stop only where it checks: a call into C that takes a long
+  time ends first. With `--threads async` on the web, tasks take turns
+  only where they wait, so a loop that never waits keeps the others
+  (and the canceller) from running.
+
 ### Channels
 
 A channel carries values from one task to another, in the order sent:
@@ -231,6 +263,9 @@ main world =
   full.
 - `world.task.recv ch` waits for a value: `Just v`, or `Nothing` once the
   channel is closed and every value sent has been received.
+- `world.task.recv' ch secs` waits at most `secs` seconds: `Just v`, or
+  `Nothing` if none came (or the channel is closed and empty). With `0` it
+  does not wait at all, so a loop can take what has come and go on.
 - `world.task.close ch` closes it; sending to a closed channel is an error.
 
 A value sent may be anything, functions and lazy values included (a lazy

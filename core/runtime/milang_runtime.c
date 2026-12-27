@@ -1803,12 +1803,32 @@ typedef struct MiSeg {
 static MI_TLS MiSeg *mi_own_segs = NULL;
 static MI_TLS int64_t mi_task_self = 0;   // 0: main
 static MI_TLS MiVal mi_task_world;        // a task's world (main's is a global)
+// The running task (NULL: main), and its cancel flag (main's: never set):
+// a task checks it where it waits, and at the head of loops
+static MI_TLS struct MiTask *mi_task_me = NULL;
+static volatile int mi_cancel_never = 0;
+static MI_TLS volatile int *mi_cancel_flag = &mi_cancel_never;
+// (what a task's body set aside as it began: put back as it ends, normally
+// or cancelled)
 typedef struct {
+  MiHeapSave sv; int64_t self; MiVal oldworld; MiTry *oldtry; MiSeg *segs;
+  int rc, depth; void *oldme; volatile int *oldflag;
+} MiTaskFrame;
+typedef struct MiTask {
   MiVal fn, world, result; MiHeapPkg pkg; MiFrozen *frozen; MiSeg *seg;
   int64_t id, spawner; int done;
   int orphans;              // it ended with tasks of its own still running
+  volatile int cancel;      // task.cancel asked it to stop
+  int cancelled;            // it stopped so
+  MiTaskFrame *frame;
+#ifndef MI_ASYNC
+  jmp_buf jb;               // (where a cancel ends its body)
+#endif
 #ifdef MI_THREADS
   pthread_mutex_t mu; pthread_cond_t cv;
+  // what it waits on, if it waits: cancel wakes it there
+  pthread_mutex_t wreg; pthread_mutex_t *wait_mu; pthread_cond_t *wait_cv;
+  pthread_mutex_t smu; pthread_cond_t scv;   // (its sleeps)
 #endif
 } MiTask;
 static MiTask **mi_tasks = NULL;
@@ -1871,16 +1891,9 @@ static void mi_heap_unseal(void) {
     free(g);
   }
 }
-static void mi_task_body(MiTask *t) {
-  MiHeapSave sv; mi_heap_enter(&sv);
-  mi_par_depth--;                         // (effects are allowed in a task)
-  mi_arena_gc_next = mi_gc_stress ? mi_gc_stress : MI_ARENA_GC_THRESHOLD;
-  mi_frozen = t->frozen;
-  int64_t self = mi_task_self; mi_task_self = t->id;
-  MiVal oldworld = mi_task_world; mi_task_world = t->world;
-  MiTry *oldtry = mi_try_top; mi_try_top = NULL;
-  MiSeg *segs = mi_own_segs; mi_own_segs = NULL;
-  MiVal r = mi_force(mi_apply(t->fn, t->world), NULL);
+// (the end of a task's body: r its result)
+static void mi_task_end(MiTask *t, MiVal r) {
+  MiTaskFrame *fr = t->frame;
   int rc = mi_gc_root_count; mi_gc_root_push(&r);
   // (segments this task sealed become its memory again, except ones a
   // task it never awaited may still read: that one and all older ones stay
@@ -1889,10 +1902,42 @@ static void mi_task_body(MiTask *t) {
   t->orphans = mi_own_segs != NULL;
   mi_own_segs = NULL;
   mi_gc_root_count = rc;
-  mi_own_segs = segs; mi_task_self = self; mi_task_world = oldworld; mi_try_top = oldtry;
+  mi_own_segs = fr->segs; mi_task_self = fr->self; mi_task_world = fr->oldworld; mi_try_top = fr->oldtry;
+  mi_task_me = (MiTask*)fr->oldme; mi_cancel_flag = fr->oldflag;
   mi_par_depth++;
-  mi_heap_leave(&sv, &t->pkg);
+  mi_heap_leave(&fr->sv, &t->pkg);
   t->result = r;
+  t->frame = NULL;
+}
+// (a cancelled task, out of whatever it was doing: as a try's error leaves
+// things, at the task's own level, every try within it already unwound)
+static void mi_task_end_cancelled(MiTask *t) {
+  MiTaskFrame *fr = t->frame;
+  mi_gc_root_count = fr->rc;
+  mi_tc_fn = mi_int(0); mi_tc_arg = mi_int(0);
+  mi_int_fail = 0; mi_arena_small = 0; mi_arena_gc_running = 0;
+  mi_par_depth = fr->depth;
+  t->cancelled = 1;
+  mi_task_end(t, mi_int(0));
+}
+static void mi_task_body(MiTask *t) {
+  MiTaskFrame fr;
+  mi_heap_enter(&fr.sv);
+  mi_par_depth--;                         // (effects are allowed in a task)
+  mi_arena_gc_next = mi_gc_stress ? mi_gc_stress : MI_ARENA_GC_THRESHOLD;
+  mi_frozen = t->frozen;
+  fr.self = mi_task_self; mi_task_self = t->id;
+  fr.oldworld = mi_task_world; mi_task_world = t->world;
+  fr.oldtry = mi_try_top; mi_try_top = NULL;
+  fr.segs = mi_own_segs; mi_own_segs = NULL;
+  fr.oldme = mi_task_me; mi_task_me = t;
+  fr.oldflag = mi_cancel_flag; mi_cancel_flag = &t->cancel;
+  fr.rc = mi_gc_root_count; fr.depth = mi_par_depth;
+  t->frame = &fr;
+#ifndef MI_ASYNC
+  if (setjmp(t->jb) != 0) { mi_task_end_cancelled(t); return; }
+#endif
+  mi_task_end(t, mi_force(mi_apply(t->fn, t->world), NULL));
 }
 
 #ifdef MI_ASYNC
@@ -1912,7 +1957,8 @@ static void mi_task_body(MiTask *t) {
   X(MiTry*, mi_try_top) X(MiGcRange*, mi_gc_old) X(int, mi_gc_old_count) X(int, mi_gc_old_cap) \
   X(MiVal**, mi_gc_roots) X(int, mi_gc_root_count) X(int, mi_gc_root_cap) X(int, mi_gc_root_base) \
   X(MiVal, mi_tc_fn) X(MiVal, mi_tc_arg) X(MiGcManaged*, mi_gc_pending_final) \
-  X(int, mi_gc_finalizing) X(MiSeg*, mi_own_segs) X(int64_t, mi_task_self) X(MiVal, mi_task_world)
+  X(int, mi_gc_finalizing) X(MiSeg*, mi_own_segs) X(int64_t, mi_task_self) X(MiVal, mi_task_world) \
+  X(struct MiTask*, mi_task_me) X(volatile int*, mi_cancel_flag)
 #define MI_TLS_FIELD(type, name) type name;
 typedef struct { MI_TLS_VARS(MI_TLS_FIELD) } MiTlsSave;
 #define MI_TLS_SAVE(type, name) sv->name = name;
@@ -2027,7 +2073,7 @@ static void mi_async_sleep(double secs) {
   mi_fiber_main_init();
   double until = milang_sys_time_monotonic() + secs;
   mi_async_sleepers++;
-  while (milang_sys_time_monotonic() < until) {
+  while (milang_sys_time_monotonic() < until && !*mi_cancel_flag) {
     if (mi_fiber_cur->next == mi_fiber_cur) {
       double ms = (until - milang_sys_time_monotonic()) * 1000.0;
       if (ms > 0) emscripten_sleep((unsigned)(ms + 0.5));
@@ -2039,6 +2085,16 @@ static void mi_async_sleep(double secs) {
   }
   mi_async_sleepers--;
   mi_async_progress++;
+}
+
+// (wait a little while the others run, as a sleeper: never a deadlock)
+static void mi_async_pause(void) {
+  mi_fiber_main_init();
+  mi_async_sleepers++;
+  uint64_t before = mi_async_progress;
+  mi_fiber_next();
+  if (mi_async_progress == before) emscripten_sleep(1);
+  mi_async_sleepers--;
 }
 
 // try f: f's body goes on in a fiber of its own, from where this one is
@@ -2124,6 +2180,103 @@ static int mi_task_start(MiTask *t) {
   return 1;
 }
 #endif
+// ── Cancelling (world.task.cancel) ──
+// A cancelled task stops where it next waits (await, send, recv, sleep, the
+// page's and fetch's waits) or at the head of a loop: it unwinds as an
+// error would, through the tries it is in (each passes it on), and ends.
+static MI_NORETURN void mi_cancel_raise(void) {
+  if (mi_try_top) mi_error(NULL, "task cancelled");   // (the try passes it on)
+  MiTask *t = mi_task_me;
+#ifdef MI_ASYNC
+  mi_task_end_cancelled(t);
+  t->done = 1;
+  mi_fiber_cur->finished = 1;
+  mi_async_progress++;
+  for (;;) mi_fiber_next();
+#else
+  longjmp(t->jb, 1);
+#endif
+}
+#define MI_CANCEL_POINT() do { if (*mi_cancel_flag) mi_cancel_raise(); } while (0)
+// (at the head of a loop; not with --threads async: no other task runs
+// while one loops, to cancel it, and a check there would make Asyncify
+// instrument every function with a loop, slowing them all)
+#ifdef MI_ASYNC
+#define MI_CANCEL_LOOP() ((void)0)
+#else
+#define MI_CANCEL_LOOP() do { if (*mi_cancel_flag) mi_cancel_at_loop(); } while (0)
+#endif
+// (at the head of a loop: not in a par half, which others wait for)
+static void mi_cancel_at_loop(void) {
+  if (mi_task_me && mi_task_me->frame && mi_par_depth <= mi_task_me->frame->depth) mi_cancel_raise();
+}
+#ifdef MI_THREADS
+// A task about to wait on cv (with mu) says so first, so that a cancel can
+// wake it; before it takes mu, and unsaid after it lets mu go (the
+// canceller holds wreg while it takes mu: never the other way round)
+static void mi_wait_reg(pthread_mutex_t *mu, pthread_cond_t *cv) {
+  MiTask *t = mi_task_me;
+  if (!t) return;
+  pthread_mutex_lock(&t->wreg); t->wait_mu = mu; t->wait_cv = cv; pthread_mutex_unlock(&t->wreg);
+}
+static void mi_wait_unreg(void) { mi_wait_reg(NULL, NULL); }
+static void mi_deadline(struct timespec *ts, double secs) {
+  clock_gettime(CLOCK_REALTIME, ts);
+  if (secs > 1e9) secs = 1e9;
+  time_t whole = (time_t)secs;
+  ts->tv_sec += whole;
+  ts->tv_nsec += (long)((secs - (double)whole) * 1e9);
+  if (ts->tv_nsec >= 1000000000L) { ts->tv_sec++; ts->tv_nsec -= 1000000000L; }
+}
+#define MI_WAIT_REG(mu, cv) mi_wait_reg(mu, cv)
+#define MI_WAIT_UNREG() mi_wait_unreg()
+#else
+#define MI_WAIT_REG(mu, cv) ((void)0)
+#define MI_WAIT_UNREG() ((void)0)
+#endif
+// sleep secs; a cancel ends it early (and raises)
+static void mi_sleep(double secs) {
+  MI_CANCEL_POINT();
+#ifdef MI_ASYNC
+  mi_async_sleep(secs);
+#elif defined(MI_THREADS)
+  MiTask *t = mi_task_me;
+  if (!t) { milang_sys_sleep(secs); return; }
+  if (!(secs > 0)) return;
+  struct timespec until; mi_deadline(&until, secs);
+  mi_wait_reg(&t->smu, &t->scv);
+  pthread_mutex_lock(&t->smu);
+  while (!*mi_cancel_flag && pthread_cond_timedwait(&t->scv, &t->smu, &until) != ETIMEDOUT) {}
+  pthread_mutex_unlock(&t->smu);
+  mi_wait_unreg();
+#else
+  milang_sys_sleep(secs);
+#endif
+  MI_CANCEL_POINT();
+}
+// cancel t: ask it to stop, and wake it if it waits
+static int64_t mi_task_handle(MiVal h, const char *fn);
+static MiVal mi_task_cancel(MiVal h) {
+  MI_NO_PAR("task.cancel");
+  int64_t id = mi_task_handle(h, "task.cancel");
+  MI_TASKS_LOCK();
+  MiTask *t = (id > 0 && id < mi_tasks_cap) ? mi_tasks[id] : NULL;
+  MI_TASKS_UNLOCK();
+  if (!t) mi_error(NULL, "task.cancel: no such task (or it was already awaited)");
+  if (t->spawner != mi_task_self)
+    mi_error(NULL, "task.cancel: a task can only be cancelled by the task that spawned it");
+  __atomic_store_n(&t->cancel, 1, __ATOMIC_SEQ_CST);
+#ifdef MI_THREADS
+  pthread_mutex_lock(&t->wreg);
+  if (t->wait_mu) {
+    pthread_mutex_lock(t->wait_mu); pthread_cond_broadcast(t->wait_cv); pthread_mutex_unlock(t->wait_mu);
+  }
+  pthread_mutex_unlock(&t->wreg);
+#elif defined(MI_ASYNC)
+  mi_async_progress++;
+#endif
+  return mi_int(0);
+}
 static MiVal mi_task_spawn(MiVal f, MiVal world) {
   MI_NO_PAR("task.spawn");
   MiTask *t = mi_safe_calloc(1, sizeof(MiTask));
@@ -2145,6 +2298,8 @@ static MiVal mi_task_spawn(MiVal f, MiVal world) {
   int started = 0;
 #ifdef MI_THREADS
   pthread_mutex_init(&t->mu, NULL); pthread_cond_init(&t->cv, NULL);
+  pthread_mutex_init(&t->wreg, NULL);
+  pthread_mutex_init(&t->smu, NULL); pthread_cond_init(&t->scv, NULL);
   started = mi_task_start(t);
 #elif defined(MI_ASYNC)
   started = mi_async_start(t);
@@ -2154,29 +2309,40 @@ static MiVal mi_task_spawn(MiVal f, MiVal world) {
   MiVal fields[1]; fields[0] = mi_int(t->id);
   return mi_make_rec_s("Task", 1, names, fields);
 }
-static MiVal mi_task_await(MiVal h) {
-  MI_NO_PAR("task.await");
+static int64_t mi_task_handle(MiVal h, const char *fn) {
   h = mi_force(h, NULL);
   if (h.type != MI_RECORD || strcmp(h.as.rec.tag, "Task") != 0 || h.as.rec.nfields != 1)
-    mi_errorf(NULL, "type error: task.await expects a Task, got %s", mi_type_name(h));
+    mi_errorf(NULL, "type error: %s expects a Task, got %s", fn, mi_type_name(h));
   MiVal iv = mi_force(h.as.rec.fields[0], NULL);
-  if (iv.type != MI_INT) mi_error(NULL, "type error: task.await expects a Task");
+  if (iv.type != MI_INT) mi_errorf(NULL, "type error: %s expects a Task", fn);
+  return iv.as.i;
+}
+static MiVal mi_task_await(MiVal h) {
+  MI_NO_PAR("task.await");
+  MI_CANCEL_POINT();
+  int64_t id = mi_task_handle(h, "task.await");
   MI_TASKS_LOCK();
-  MiTask *t = (iv.as.i > 0 && iv.as.i < mi_tasks_cap) ? mi_tasks[iv.as.i] : NULL;
-  if (t && t->spawner == mi_task_self) mi_tasks[iv.as.i] = NULL;
+  MiTask *t = (id > 0 && id < mi_tasks_cap) ? mi_tasks[id] : NULL;
   MI_TASKS_UNLOCK();
   if (!t) mi_error(NULL, "task.await: no such task (or it was already awaited)");
   if (t->spawner != mi_task_self)
     mi_error(NULL, "task.await: a task can only be awaited by the task that spawned it");
+  // (cancelled while it waits: the task stays, to be awaited or not)
 #ifdef MI_THREADS
+  mi_wait_reg(&t->mu, &t->cv);
   pthread_mutex_lock(&t->mu);
-  while (!t->done) pthread_cond_wait(&t->cv, &t->mu);
+  while (!t->done && !*mi_cancel_flag) pthread_cond_wait(&t->cv, &t->mu);
   pthread_mutex_unlock(&t->mu);
+  mi_wait_unreg();
+  MI_CANCEL_POINT();
   pthread_mutex_destroy(&t->mu); pthread_cond_destroy(&t->cv);
+  pthread_mutex_destroy(&t->wreg); pthread_mutex_destroy(&t->smu); pthread_cond_destroy(&t->scv);
 #elif defined(MI_ASYNC)
-  while (!t->done) mi_async_wait("task.await");
+  while (!t->done) { mi_async_wait("task.await"); MI_CANCEL_POINT(); }
 #endif
+  MI_TASKS_LOCK(); mi_tasks[id] = NULL; MI_TASKS_UNLOCK();
   mi_heap_adopt(&t->pkg);
+  int cancelled = t->cancelled;
   MiVal r = t->result;
   // (tasks it left running read what it read, the segment it was spawned
   // from among it: that stays frozen for good)
@@ -2185,6 +2351,7 @@ static MiVal mi_task_await(MiVal h) {
   int rc = mi_gc_root_count; mi_gc_root_push(&r);
   mi_heap_unseal();
   mi_gc_root_count = rc;
+  if (cancelled) mi_error(NULL, "task.await: the task was cancelled");
   return r;
 }
 // ── Channels: world.task.channel, send, recv, close ──
@@ -2326,6 +2493,7 @@ static MiChan *mi_chan_get(MiVal h, const char *fn) {
 #endif
 static MiVal mi_chan_send(MiVal h, MiVal v) {
   MI_NO_PAR("task.send");
+  MI_CANCEL_POINT();
   MiChan *c = mi_chan_get(h, "task.send");
   MiMsg *msg = mi_safe_calloc(1, sizeof(MiMsg));
   MiHeapSave sv; mi_heap_enter(&sv);
@@ -2335,20 +2503,22 @@ static MiVal mi_chan_send(MiVal h, MiVal v) {
   free(m.e);
   mi_arena_small = 0;
   mi_heap_leave(&sv, &msg->pkg);
+  MI_WAIT_REG(&c->mu, &c->space);
   MI_CHAN_LOCK(c);
   // (a full channel: wait for room)
 #ifdef MI_THREADS
-  while (c->cap && c->count >= c->cap && !c->closed) pthread_cond_wait(&c->space, &c->mu);
+  while (c->cap && c->count >= c->cap && !c->closed && !*mi_cancel_flag) pthread_cond_wait(&c->space, &c->mu);
 #elif defined(MI_ASYNC)
-  while (c->cap && c->count >= c->cap && !c->closed) mi_async_wait("task.send");
+  while (c->cap && c->count >= c->cap && !c->closed && !*mi_cancel_flag) mi_async_wait("task.send");
 #else
   if (c->cap && c->count >= c->cap && !c->closed) {
     MI_CHAN_UNLOCK(c);
     mi_error(NULL, "task.send: the channel is full, and without threads nothing else can receive from it");
   }
 #endif
+  int stop = *mi_cancel_flag;
   int closed = c->closed;
-  if (!closed) {
+  if (!closed && !stop) {
     if (c->tail) c->tail->next = msg; else c->head = msg;
     c->tail = msg; c->count++;
 #ifdef MI_ASYNC
@@ -2359,21 +2529,14 @@ static MiVal mi_chan_send(MiVal h, MiVal v) {
 #endif
   }
   MI_CHAN_UNLOCK(c);
+  MI_WAIT_UNREG();
+  if (stop) mi_cancel_raise();
   if (closed) mi_error(NULL, "task.send: the channel is closed");
   return mi_int(0);
 }
-static MiVal mi_chan_recv(MiVal h) {
-  MI_NO_PAR("task.recv");
-  MiChan *c = mi_chan_get(h, "task.recv");
-  MI_CHAN_LOCK(c);
-#ifdef MI_THREADS
-  while (!c->head && !c->closed) pthread_cond_wait(&c->cv, &c->mu);
-#elif defined(MI_ASYNC)
-  while (!c->head && !c->closed) mi_async_wait("task.recv");
-#else
-  if (!c->head && !c->closed) mi_error(NULL, "task.recv: the channel is empty, and without threads nothing else can send to it");
-#endif
-  MiMsg *msg = c->head;
+// (the next message, the channel locked: NULL, none; or stop, cancelled)
+static MiVal mi_chan_take(MiChan *c, int stop) {
+  MiMsg *msg = stop ? NULL : c->head;
   if (msg) {
     c->head = msg->next; if (!c->head) c->tail = NULL; c->count--;
 #ifdef MI_ASYNC
@@ -2384,11 +2547,57 @@ static MiVal mi_chan_recv(MiVal h) {
 #endif
   }
   MI_CHAN_UNLOCK(c);
+  MI_WAIT_UNREG();
+  if (stop) mi_cancel_raise();
   if (!msg) return mi_nothing();
   mi_heap_adopt(&msg->pkg);
   MiVal v = msg->v;
   free(msg);
   return mi_just(v);
+}
+static MiVal mi_chan_recv(MiVal h) {
+  MI_NO_PAR("task.recv");
+  MI_CANCEL_POINT();
+  MiChan *c = mi_chan_get(h, "task.recv");
+  MI_WAIT_REG(&c->mu, &c->cv);
+  MI_CHAN_LOCK(c);
+#ifdef MI_THREADS
+  while (!c->head && !c->closed && !*mi_cancel_flag) pthread_cond_wait(&c->cv, &c->mu);
+#elif defined(MI_ASYNC)
+  while (!c->head && !c->closed && !*mi_cancel_flag) mi_async_wait("task.recv");
+#else
+  if (!c->head && !c->closed) {
+    MI_CHAN_UNLOCK(c);
+    mi_error(NULL, "task.recv: the channel is empty, and without threads nothing else can send to it");
+  }
+#endif
+  return mi_chan_take(c, *mi_cancel_flag);
+}
+// recv' ch secs: Just the next value, waiting up to secs seconds for one
+// (0 or less: not at all; without threads nothing else can send, so it
+// does not wait); Nothing if none came, or the channel is closed
+static double mi_expect_seconds(MiVal v, const char *fn);
+static MiVal mi_chan_recv_for(MiVal h, MiVal t) {
+  MI_NO_PAR("task.recv'");
+  MI_CANCEL_POINT();
+  MiChan *c = mi_chan_get(h, "task.recv'");
+  double secs = mi_expect_seconds(t, "task.recv'");
+  MI_WAIT_REG(&c->mu, &c->cv);
+  MI_CHAN_LOCK(c);
+#ifdef MI_THREADS
+  if (secs > 0) {
+    struct timespec until; mi_deadline(&until, secs);
+    while (!c->head && !c->closed && !*mi_cancel_flag)
+      if (pthread_cond_timedwait(&c->cv, &c->mu, &until) == ETIMEDOUT) break;
+  }
+#elif defined(MI_ASYNC)
+  double until = milang_sys_time_monotonic() + secs;
+  while (secs > 0 && !c->head && !c->closed && !*mi_cancel_flag && milang_sys_time_monotonic() < until)
+    mi_async_pause();
+#else
+  (void)secs;
+#endif
+  return mi_chan_take(c, *mi_cancel_flag);
 }
 static MiVal mi_chan_close(MiVal h) {
   MI_NO_PAR("task.close");
@@ -2419,6 +2628,12 @@ static MiVal mi_world_task_send(MiVal h, void *env) {
   return mi_native_env_n(mi_world_task_send2, stored, 1);
 }
 static MiVal mi_world_task_recv(MiVal h, void *env) { (void)env; return mi_chan_recv(h); }
+static MiVal mi_world_task_recv_for2(MiVal t, void *env) { return mi_chan_recv_for(*(MiVal*)env, t); }
+static MiVal mi_world_task_recv_for(MiVal h, void *env) {
+  (void)env; MiVal *stored = mi_nenv_alloc(sizeof(MiVal)); *stored = h;
+  return mi_native_env_n(mi_world_task_recv_for2, stored, 1);
+}
+static MiVal mi_world_task_cancel(MiVal h, void *env) { (void)env; return mi_task_cancel(h); }
 static MiVal mi_world_task_close(MiVal h, void *env) { (void)env; return mi_chan_close(h); }
 
 // try f: f world as Ok of its value, or Err of the message of an error that
@@ -2482,6 +2697,7 @@ static MiVal mi_task_try(MiVal f, MiVal world) {
   MiVal out = failed ? mi_err(t->msg) : mi_ok(r);
   mi_gc_root_count = rc;
   free(t);
+  MI_CANCEL_POINT();   // (a cancel is the task's, not the try's: passed on)
   return out;
 }
 static MiVal mi_world_task_try(MiVal f, void *env) {
@@ -3691,11 +3907,7 @@ static MiVal mi_world_time_monotonic(MiVal unit, void *env) {
 static MiVal mi_world_time_sleep(MiVal secs, void *env) {
   MI_NO_PAR("time.sleep");
   (void)env; fflush(stdout);
-#ifdef MI_ASYNC
-  mi_async_sleep(mi_expect_seconds(secs, "time.sleep"));
-#else
-  milang_sys_sleep(mi_expect_seconds(secs, "time.sleep"));
-#endif
+  mi_sleep(mi_expect_seconds(secs, "time.sleep"));
   return mi_int(0);
 }
 static MiVal mi_world_random_bytes(MiVal n, void *env) {
@@ -4093,11 +4305,7 @@ static MiVal mi_world_page_recv(MiVal timeout, void *env) {
     if (mi_page_take(&m)) return mi_just(m);
     if (deadline >= 0 && milang_sys_time_monotonic() >= deadline) return mi_nothing();
     // (the others run meanwhile; it looks again sooner after a message)
-#ifdef MI_ASYNC
-    mi_async_sleep(pause);
-#else
-    milang_sys_sleep(pause);
-#endif
+    mi_sleep(pause);
     if (pause < 0.016) pause *= 2;
   }
 }
@@ -4203,11 +4411,8 @@ static MiVal mi_world_fetch(MiVal spec, void *env) {
   free(url); free(method); free(body); free(hs.p);
   // (wait: the other tasks run meanwhile)
   while (!mi_web_fetch_done(id)) {
-#ifdef MI_ASYNC
-    mi_async_sleep(0.002);
-#else
-    milang_sys_sleep(0.002);
-#endif
+    if (*mi_cancel_flag) mi_web_fetch_forget(id);   // (its answer goes unread)
+    mi_sleep(0.002);
   }
   int status = mi_web_fetch_status(id), len;
   if (status < 0) {
@@ -4363,7 +4568,7 @@ static MiVal mi_build_world(int argc, char **argv) {
   // kept here)
   MiVal *task_world = mi_safe_malloc(sizeof(MiVal));
   *task_world = mi_int(0); mi_gc_register_global(task_world);
-  const int task_n = 7;
+  const int task_n = 9;
   const char **task_names = mi_alloc(task_n * sizeof(const char*));
   MiVal *task_fields = mi_alloc(task_n * sizeof(MiVal));
   task_names[0] = "spawn"; task_fields[0] = mi_native_env(mi_world_task_spawn, task_world);
@@ -4373,6 +4578,8 @@ static MiVal mi_build_world(int argc, char **argv) {
   task_names[4] = "recv";  task_fields[4] = mi_native(mi_world_task_recv);
   task_names[5] = "close"; task_fields[5] = mi_native(mi_world_task_close);
   task_names[6] = "try";   task_fields[6] = mi_native_env(mi_world_task_try, task_world);
+  task_names[7] = "recv'"; task_fields[7] = mi_native(mi_world_task_recv_for);
+  task_names[8] = "cancel"; task_fields[8] = mi_native(mi_world_task_cancel);
   MiVal task_rec = mi_make_record("_task_", task_n, task_names, task_fields);
 
 #ifdef MI_TARGET_WEB

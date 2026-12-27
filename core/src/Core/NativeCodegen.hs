@@ -661,7 +661,7 @@ nExprToC0 st (With body bindings)
         pure $ "({ " ++ initDecls ++ "MiVal " ++ resultVar ++ "; " ++
                "if (" ++ guardC ++ ") { " ++ unboxDecls ++
                "MiArenaMark " ++ arenaMarkVar ++ " = mi_arena_mark(); " ++
-               label ++ ": " ++ resultVar ++ " = " ++ bodyC ++ "; " ++
+               label ++ ": " ++ cancelCheck ++ resultVar ++ " = " ++ bodyC ++ "; " ++
                "goto " ++ done ++ "; " ++
                (if bodyIsInt then deopt ++ ": " ++ rebox else "") ++
                "} " ++
@@ -694,7 +694,7 @@ nExprToC0 st (With body bindings)
           -- call (rooted case scrutinees, ...) don't accumulate.
           rcVar = glabel ++ "_rc"
           rootPop = "mi_gc_root_count = " ++ rcVar ++ " - " ++ show (length gParamVars) ++ "; "
-          gcCheck = "mi_gc_root_count = " ++ rcVar ++ "; if (mi_arena_total > mi_arena_gc_next) mi_gc_collect_arena(); "
+          gcCheck = "mi_gc_root_count = " ++ rcVar ++ "; if (mi_arena_total > mi_arena_gc_next) mi_gc_collect_arena(); " ++ cancelCheck
       pure $ "({ " ++ initDecls ++ "int " ++ rcVar ++ " = mi_gc_root_count; MiVal " ++ gResultVar ++ "; " ++
              "MiArenaMark " ++ gMark ++ " = mi_arena_mark(); " ++
              glabel ++ ": " ++ gcCheck ++ gResultVar ++ " = " ++ bodyC ++ "; " ++
@@ -868,6 +868,10 @@ nExprToC0 st (Namespace bindings) = do
   pure $ "({ int " ++ sv ++ " = mi_gc_root_count; " ++ concat bindDecls ++
          "MiVal " ++ sv ++ "_v = mi_make_rec(" ++ modTag ++ ", " ++ show n ++ ", " ++ namesArr ++ ", " ++ fieldsArr ++ "); " ++
          "mi_gc_root_count = " ++ sv ++ "; " ++ sv ++ "_v; })"
+
+-- | At the head of a loop: a cancelled task stops here (world.task.cancel)
+cancelCheck :: String
+cancelCheck = "MI_CANCEL_LOOP(); "
 
 -- ── Pattern Matching ───────────────────────────────────────────────
 
@@ -1208,7 +1212,7 @@ emitFlatFnNew st topLevel name allParams innerBody cacheKey = do
       labelDecl = if isSelfRec
         then let rootPush = concat [ "  mi_gc_root_push(&" ++ cv ++ ");\n"
                                    | cv <- paramCVars ]
-                 gcCheck = "  mi_gc_root_count = " ++ label ++ "_rc;\n  if (mi_arena_total > mi_arena_gc_next) mi_gc_collect_arena();\n"
+                 gcCheck = "  mi_gc_root_count = " ++ label ++ "_rc;\n  if (mi_arena_total > mi_arena_gc_next) mi_gc_collect_arena();\n  MI_CANCEL_LOOP();\n"
              in rootPush ++ "  int " ++ label ++ "_rc = mi_gc_root_count;\n" ++ "  MiArenaMark " ++ label ++ "_am = mi_arena_mark();\n  " ++ label ++ ":;\n" ++ gcCheck
         else ""
       rootPop = if isSelfRec
@@ -1495,7 +1499,7 @@ emitWorker st wname self params paramCVars workers body = do
             let ls' = foldr (uncurry Map.insert) (Map.delete ln ls) (zip ps (zip vars (map snd ivs)))
             bodyS <- tl (ln, vars, top, \c -> "{ " ++ res ++ " = " ++ c ++ "; goto " ++ done ++ "; }") ls' lb
             pure ("({ " ++ concat [wCType t ++ " " ++ v ++ " = " ++ c ++ "; " | (v, (c, t)) <- zip vars ivs] ++
-                  wCType ty ++ " " ++ res ++ "; " ++ top ++ ": " ++ bodyS ++ " " ++ done ++ ": ; " ++ res ++ "; })", ty)
+                  wCType ty ++ " " ++ res ++ "; " ++ top ++ ": " ++ cancelCheck ++ bodyS ++ " " ++ done ++ ": ; " ++ res ++ "; })", ty)
       ex ls (With b bs) = do
         (decls, ls') <- bindings ls (filter (not . skipBinding) bs)
         (bc, bt) <- ex ls' b
@@ -1559,7 +1563,7 @@ emitWorker st wname self params paramCVars workers body = do
     [ "static int " ++ offVar ++ " = 0;"
     , "static " ++ wCType rty ++ " " ++ wname ++ "(" ++
       intercalate ", " [wCType t ++ " " ++ w | (w, t) <- zip wparams pts] ++ ") {"
-    , "  _w_top: __attribute__((unused));"
+    , "  _w_top: __attribute__((unused)); " ++ cancelCheck
     , "  " ++ bodyS
     , "  _w_fail: __attribute__((unused));"
     , "  mi_int_fail = 1; return 0;"

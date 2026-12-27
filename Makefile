@@ -40,9 +40,13 @@ test:
 	$(PYTHON) tests/web_check.py -m ${MILANG}
 
 # The tests compiled for the web (--target web: emcc and node), in each
-# threads mode; programs using what the web has not are skipped
+# threads mode; programs using what the web has not are skipped. (Each has
+# longer than the default: emcc with Asyncify takes over a minute on the
+# largest; a loop that never waits cannot be cancelled with async.)
 test-web:
-	for t in none workers async; do $(PYTHON) tests/run.py -m ${MILANG} --mode native --run-arg=--target=web --run-arg=--threads=$$t || exit 1; done
+	for t in none workers async; do \
+	  ex=; [ $$t = async ] && ex="--exclude task_cancel_loop"; \
+	  $(PYTHON) tests/run.py -m ${MILANG} --mode native --timeout 240 --run-arg=--target=web --run-arg=--threads=$$t $$ex || exit 1; done
 
 # The compiled tests with a collection after every 4 KB allocated, under
 # AddressSanitizer: a value the collector cannot reach is then read after

@@ -1,0 +1,47 @@
+-- world.task.cancel: a task stops where it waits (recv, send, sleep, await),
+-- inside a try too (the try does not catch it); await of it is then an
+-- error; one that is done is left as it is. Only its spawner can cancel it.
+waitOn ch w = w.task.recv ch
+fill ch w =
+  w.task.send ch 1
+  w.task.send ch 2
+sleeper w = w.time.sleep 100
+tried w = w.task.try sleeper
+parent w = w.task.await (w.task.spawn sleeper)
+meddle t w = w.task.try (\w2 -> w2.task.cancel t)
+show r = r ->
+  Ok = "Ok " + toString r.value
+  Err = "Err " + r.msg
+outcome world t = show (world.task.try (\w -> w.task.await t))
+cancelAll world ts = ts ->
+  [] = 0
+  [t, ...rest] =
+    world.task.cancel t
+    cancelAll world rest
+countErrs world ts = ts ->
+  [] = 0
+  [t, ...rest] = (if (outcome world t == "Err task.await: the task was cancelled") 1 0) + countErrs world rest
+
+main world =
+  empty = world.task.channel 0
+  full = world.task.channel 1
+  waiting = world.task.spawn (waitOn empty)
+  sending = world.task.spawn (fill full)
+  sleeping = world.task.spawn sleeper
+  trying = world.task.spawn tried
+  awaiting = world.task.spawn parent
+  quick = world.task.spawn (\w -> 42)
+  world.time.sleep 0.1
+  world.io.println ("not the spawner: " + show (world.task.await (world.task.spawn (meddle sleeping))))
+  cancelAll world [waiting, sending, sleeping, trying, awaiting, quick, quick]
+  world.io.println ("recv: " + outcome world waiting)
+  world.io.println ("send: " + outcome world sending)
+  world.io.println ("sleep: " + outcome world sleeping)
+  world.io.println ("in a try: " + outcome world trying)
+  world.io.println ("await: " + outcome world awaiting)
+  world.io.println ("done: " + outcome world quick)
+  world.io.println ("after await: " + show (world.task.try (\w -> w.task.cancel quick)))
+  world.io.println ("the channel kept: " + toString (world.task.recv full))
+  many = map (\i -> world.task.spawn sleeper) (range 0 200)
+  cancelAll world many
+  world.io.println ("200 cancelled: " + toString (countErrs world many))

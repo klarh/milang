@@ -1,0 +1,10 @@
+not the spawner: Err task.cancel: a task can only be cancelled by the task that spawned it
+recv: Err task.await: the task was cancelled
+send: Err task.await: the task was cancelled
+sleep: Err task.await: the task was cancelled
+in a try: Err task.await: the task was cancelled
+await: Err task.await: the task was cancelled
+done: Ok 42
+after await: Err task.cancel: no such task (or it was already awaited)
+the channel kept: Just (val = 1)
+200 cancelled: 200
