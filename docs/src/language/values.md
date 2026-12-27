@@ -60,9 +60,14 @@ msg = """
 
 ## Booleans
 
-There is no dedicated boolean type. Milang uses integers: `1` is true, `0` is
-false. Comparison and logical operators return `1` or `0`, and `if` treats `0`
-as false and any non-zero value as true.
+Comparison and logical operators return integers: `1` is true, `0` is
+false, and `if` treats `0` as false and any non-zero value as true. The
+prelude also has `Bool = {True; False}`, for code that wants names (some
+builtins, like `compiles`, and values from JavaScript on the web give these).
+The two agree: `True` is equal to `1` and `False` to `0` under `==` and `/=`,
+and the patterns `True` and `False` match `1` and `0`. They still print
+differently (`toString True` is `"True"`, `toString (1 == 1)` is `"1"`), and
+`True` is equal to `1` only, not to any other true value.
 
 ```milang,run
 yes = 1

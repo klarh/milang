@@ -1,0 +1,13 @@
+-- True is 1 and False is 0 to == , /= and patterns (comparisons give 1 or 0); toString keeps them apart
+k world = len world.argv
+m b = b -> True = "T"; False = "F"; _ = "?"
+main world =
+  t = if (k world > 5) False True
+  f = if (k world > 5) True False
+  one = k world
+  zero = k world - 1
+  world.io.println ("runtime: " + toString [t == 1, 1 == t, f == 0, t == one, f == zero, (one == 1) == t, (one == 2) == f, t /= 1, t == 5, f == 1, t == 1.0])
+  world.io.println ("static: " + toString [True == 1, 1 == True, False == 0, (1 == 1) == True, (1 == 2) == False, True /= 1, True == 5, False == 1])
+  world.io.println ("match runtime: " + m (one == 1) + m (one == 2) + m t + m f + m one + m zero + m 5 + m "x")
+  world.io.println ("match static: " + m (1 == 1) + m (1 == 2) + m True + m 5)
+  world.io.println ("still distinct: " + toString t + " " + toString (one == 1) + " " + toString [t, f] + " " + toString (True == False))

@@ -48,7 +48,8 @@ time by the partial evaluator or at runtime:
 ## Comparison
 
 Comparison operators return `1` (true) or `0` (false). `==` and `/=` work
-structurally on records, lists, and strings.
+structurally on records, lists, and strings; to them `True` is `1` and
+`False` is `0` (see [Booleans](./values.md#booleans)).
 
 | Operator | Meaning |
 |----------|---------|

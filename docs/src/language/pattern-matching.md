@@ -98,6 +98,19 @@ Floats match the same way (`0.5 = ...`). A float pattern matches only
 floats and an integer pattern only integers, so `2` does not match `2.0`;
 compare with `==` in a guard to match either.
 
+The patterns `True` and `False` match `1` and `0` as well as the
+constructors, so a comparison's result can be matched by name:
+
+```milang,run
+sign n = (n > 0) ->
+  True = "positive"
+  False = "not positive"
+a = sign 3
+```
+
+A function that tells values apart by kind should check `typeOf` first, or
+a `True` alternative takes every `1`.
+
 ## Variable Patterns
 
 A lowercase name matches any value and binds it for use in the body:

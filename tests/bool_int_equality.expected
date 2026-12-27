@@ -1,0 +1,5 @@
+runtime: [1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1]
+static: [1, 1, 1, 1, 1, 0, 0, 0]
+match runtime: TFTFTF??
+match static: TFT?
+still distinct: True 1 [True, False] 0

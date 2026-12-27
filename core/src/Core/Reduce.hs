@@ -1722,6 +1722,11 @@ matchPat (PRec tag fields) (Record rtag bs)
                   | (idx :: Int) >= 0, idx < length bs -> matchPat fpat (bindBody (bs !! idx))
                 _ -> Nothing
     in fmap concat (mapM matchField fields)
+-- (True matches 1 and False 0 too: comparisons give 1 or 0)
+matchPat (PRec "True" []) (IntLit 1) = Just []
+matchPat (PRec "True" []) (SizedInt 1 _ _) = Just []
+matchPat (PRec "False" []) (IntLit 0) = Just []
+matchPat (PRec "False" []) (SizedInt 0 _ _) = Just []
 matchPat (PList [] Nothing) (Record "Nil" _) = Just []
 matchPat (PList (p:ps) mrest) (Record "Cons" bs) = do
   hd <- case [bindBody b | b <- bs, bindName b == "head"] of
@@ -3142,6 +3147,9 @@ checkCompatWith subst0 pos name expected actual = go subst0 expected actual
       let (subst', errs1) = go subst ea aa
           (subst'', errs2) = go subst' er ar
       in (subst'', errs1 ++ errs2)
+    -- (True and False are 1 and 0 to == and patterns: comparisons give 1 or 0)
+    go subst e a
+      | isBoolT e && isIntT a || isIntT e && isBoolT a = (subst, [])
     go subst (TUnion _ tags) (TRecord atag _)
       | atag `elem` tags = (subst, [])
       | otherwise = (subst, [mkErr ("expected one of " <> T.intercalate "/" tags <> ", got " <> showTag atag)])
@@ -3170,6 +3178,14 @@ checkCompatWith subst0 pos name expected actual = go subst0 expected actual
 
     showTag t = if T.null t then "(untagged)" else t
     mkErr msg = TypeWarning pos name msg
+    isBoolT t = case t of
+      TRecord tg [] -> tg `elem` ["True", "False"]
+      TUnion _ tags -> not (null tags) && all (`elem` ["True", "False"]) tags
+      _ -> False
+    isIntT t = case t of
+      TInt -> True
+      TSizedInt _ _ -> True
+      _ -> False
 
 -- | Check a binding's body against its LOCAL type annotation(s)
 -- Multiple :: annotations for the same name are additive: the body
