@@ -32,6 +32,7 @@ import Data.Char (isUpper)
 import Data.IORef
 import Data.List (foldl', nub)
 import System.IO.Unsafe (unsafePerformIO)
+import System.Timeout (timeout)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -478,8 +479,13 @@ writeOut h v = do
   s <- formatBytes v
   BS.hPut h s
 
--- | Tasks (world.task): each one's spawner and its result, by number
-data TaskEntry = TaskEntry !ThreadId !(MVar (Either SomeException Value))
+-- | Tasks (world.task): each one's spawner, its own thread and its result,
+-- by number
+data TaskEntry = TaskEntry !ThreadId !ThreadId !(MVar (Either SomeException Value))
+
+-- | What task.cancel raises in the task: it ends it (try does not catch it)
+data TaskCancelled = TaskCancelled deriving Show
+instance Exception TaskCancelled
 taskTable :: IORef (Int, Map.Map Int TaskEntry)
 taskTable = unsafePerformIO (newIORef (0, Map.empty))
 {-# NOINLINE taskTable #-}
@@ -492,14 +498,40 @@ spawnV world f = do
   spawner <- myThreadId
   mv <- newEmptyMVar
   n <- atomicModifyIORef' taskTable (\(k, m) -> ((k + 1, m), k + 1))
-  atomicModifyIORef' taskTable (\(k, m) -> ((k, Map.insert n (TaskEntry spawner mv) m), ()))
-  _ <- forkIO $ do
+  tid <- forkIO $ do
     r <- try (applyValue f world >>= forceV)
     putMVar mv r
     case r of
-      Left e -> throwTo spawner (asFatal e)
+      Left e | Just TaskCancelled <- fromException e -> pure ()   -- (await says so)
+             | otherwise -> throwTo spawner (asFatal e)
       Right _ -> pure ()
+  atomicModifyIORef' taskTable (\(k, m) -> ((k, Map.insert n (TaskEntry spawner tid mv) m), ()))
   pure (VRec "Task" [("id", VInt (fromIntegral n))])
+
+-- | cancel t: the task stops (an await of it is then an error); one that is
+-- done already is left as it is. Only its spawner can cancel it.
+cancelV :: Value -> IO Value
+cancelV h0 = do
+  n <- taskId "task.cancel" h0
+  me <- myThreadId
+  (_, m) <- readIORef taskTable
+  case Map.lookup n m of
+    Nothing -> failV "task.cancel: no such task (or it was already awaited)"
+    Just (TaskEntry spawner tid mv)
+      | spawner /= me -> failV "task.cancel: a task can only be cancelled by the task that spawned it"
+      | otherwise -> do
+          done <- not <$> isEmptyMVar mv
+          unless done $ throwTo tid TaskCancelled
+          pure (VInt 0)
+
+taskId :: Text -> Value -> IO Int
+taskId fn h0 = do
+  h <- forceV h0
+  case h of
+    VRec "Task" [("id", i)] -> forceV i >>= \v -> case v of
+      VInt k -> pure (fromIntegral k :: Int)
+      _ -> failV ("type error: " <> fn <> " expects a Task")
+    _ -> failV ("type error: " <> fn <> " expects a Task, got " <> typeName h)
 
 -- | try f: f world, as Ok of its value, or Err of the message of an error
 -- that stops it (where it would otherwise stop the program). Errors in par
@@ -517,22 +549,21 @@ tryV world f = do
 -- | await t: the task's result, once it is done
 awaitV :: Value -> IO Value
 awaitV h0 = do
-  h <- forceV h0
-  n <- case h of
-    VRec "Task" [("id", i)] -> forceV i >>= \v -> case v of
-      VInt k -> pure (fromIntegral k :: Int)
-      _ -> failV "type error: task.await expects a Task"
-    _ -> failV ("type error: task.await expects a Task, got " <> typeName h)
+  n <- taskId "task.await" h0
   me <- myThreadId
   -- (a task is awaited once: its entry goes)
   found <- atomicModifyIORef' taskTable $ \(k, m) -> case Map.lookup n m of
-    Just e@(TaskEntry spawner _) | spawner == me -> ((k, Map.delete n m), Right e)
+    Just e@(TaskEntry spawner _ _) | spawner == me -> ((k, Map.delete n m), Right e)
     Just _ -> ((k, m), Left True)
     Nothing -> ((k, m), Left False)
   case found of
     Left False -> failV "task.await: no such task (or it was already awaited)"
     Left True -> failV "task.await: a task can only be awaited by the task that spawned it"
-    Right (TaskEntry _ mv) -> readMVar mv >>= either throwIO pure
+    Right (TaskEntry _ _ mv) -> readMVar mv >>= either awaitFailed pure
+  where
+    awaitFailed e
+      | Just TaskCancelled <- fromException e = failV "task.await: the task was cancelled"
+      | otherwise = throwIO e
 
 -- | Channels (world.task.channel): its capacity (0: no limit), and a queue
 -- of values and whether it is closed. (Values are shared, never copied:
@@ -582,6 +613,22 @@ chanRecvV h = do
       Seq.EmptyL -> if closed then pure Nothing else retry
   pure (maybe mkNothing mkJust r)
 
+-- | recv' ch secs: Just the next value, waiting up to secs seconds for one
+-- (0 or less: not at all); Nothing if none came (or the channel is closed)
+chanRecvTimeoutV :: Value -> Value -> IO Value
+chanRecvTimeoutV h t = do
+  Chan _ tv <- chanOf "task.recv'" h
+  secs <- expectSeconds "task.recv'" t
+  let take' = do
+        (q, closed) <- readTVar tv
+        case Seq.viewl q of
+          x Seq.:< rest -> writeTVar tv (rest, closed) >> pure (Just x)
+          Seq.EmptyL -> if closed then pure Nothing else retry
+  r <- if secs <= 0
+    then atomically (take' `orElse` pure Nothing)
+    else maybe Nothing id <$> timeout (ceiling (secs * 1e6)) (atomically take')
+  pure (maybe mkNothing mkJust r)
+
 chanCloseV :: Value -> IO Value
 chanCloseV h = do
   Chan _ tv <- chanOf "task.close" h
@@ -599,6 +646,8 @@ buildWorld argv = world
       , ("channel", ioFn "task.channel" chanNewV)
       , ("send", ioFn2 "task.send" chanSendV)
       , ("recv", ioFn "task.recv" chanRecvV)
+      , ("recv'", ioFn2 "task.recv'" chanRecvTimeoutV)
+      , ("cancel", ioFn "task.cancel" cancelV)
       , ("close", ioFn "task.close" chanCloseV)
       ])
   , ("argv", listToValue [VStr (TE.encodeUtf8 (T.pack a)) | a <- argv])

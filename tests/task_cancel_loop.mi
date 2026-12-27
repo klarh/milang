@@ -1,0 +1,26 @@
+-- world.task.cancel stops a task in a loop that never waits, at the head
+-- of the loop (an integer loop, a float loop, one building values). (Not
+-- with --threads async, where tasks take turns only where they wait; nor
+-- without threads, where a task runs as it is spawned: the first task,
+-- waiting on a channel, makes it skipped there.)
+spin n = if (n < 0) n (spin (n + 1))
+fspin x = if (x < 0.0) x (fspin (x + 1.0))
+grow xs = if (len xs < 0) xs (grow (take 10 (Cons (toString (len xs)) xs)))
+{take} = import "std/list"
+outcome world t = said (world.task.try (\w -> w.task.await t))
+said r = r ->
+  Ok = "Ok"
+  Err = "Err " + r.msg
+main world =
+  first = world.task.spawn (\w -> w.task.recv (w.task.channel 0))
+  a = world.task.spawn (\w -> spin 0)
+  b = world.task.spawn (\w -> fspin 0.0)
+  c = world.task.spawn (\w -> grow [])
+  world.time.sleep 0.1
+  world.task.cancel a
+  world.task.cancel b
+  world.task.cancel c
+  world.task.cancel first
+  world.io.println (outcome world a)
+  world.io.println (outcome world b)
+  world.io.println (outcome world c)

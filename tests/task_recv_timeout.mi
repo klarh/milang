@@ -1,0 +1,16 @@
+-- world.task.recv' ch secs: Just the next value, waiting up to secs for one
+-- (0: not at all); Nothing if none came, or the channel is closed
+later ch w =
+  w.time.sleep 0.05
+  w.task.send ch 8
+main world =
+  ch = world.task.channel 0
+  world.io.println (world.task.recv' ch 0)
+  world.io.println (world.task.recv' ch 0.05)
+  world.task.send ch 7
+  world.io.println (world.task.recv' ch 0)
+  t = world.task.spawn (later ch)
+  world.io.println (world.task.recv' ch 5)
+  world.task.await t
+  world.task.close ch
+  world.io.println (world.task.recv' ch 5)

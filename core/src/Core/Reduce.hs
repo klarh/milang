@@ -3494,6 +3494,8 @@ worldCapabilities =
   , (["task", "channel"],       Set.singleton "task")
   , (["task", "send"],          Set.singleton "task")
   , (["task", "recv"],          Set.singleton "task")
+  , (["task", "recv'"],         Set.singleton "task")
+  , (["task", "cancel"],        Set.singleton "task")
   , (["task", "close"],         Set.singleton "task")
   , (["getEnv"],                Set.singleton "env")
   , (["argv"],                  Set.empty)
