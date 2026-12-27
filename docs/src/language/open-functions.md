@@ -89,6 +89,24 @@ main world =
   world.io.println (toString (eq 3 4))
 ```
 
+An extension can match a different parameter from the definition it
+extends. Its alternatives are tried first, and the whole earlier
+definition is the fallback. Here the second definition matches `a` and the
+third matches `b`, so a `Sym` on either side is handled, and the latest
+extension wins when both are:
+
+```milang,run
+E = {Sym name}
+add a b = a + b
+add a b = a -> Sym = "left " + a.name
+add a b = b -> Sym = "right " + b.name
+
+main world =
+  world.io.println (add (Sym "x") 1)
+  world.io.println (add 1 (Sym "y"))
+  world.io.println (toString (add 1 2))
+```
+
 ## Scope Chaining
 
 Open chaining works across scopes. A redefinition inside a function body

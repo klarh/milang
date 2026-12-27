@@ -2298,8 +2298,11 @@ chainBodies new old = case (new, old) of
   -- Old is not a Lam (e.g. Builtin alias): it is a function, so the body
   -- it falls back to is old applied to the parameter
   (Lam p1 inner1, _) -> Lam p1 <$> chainBodies inner1 (App old (Name (lamParamName p1)))
-  (Case scrut newAlts, Case _ oldAlts)
-    | not (hasWildcard newAlts) ->
+  -- (alternatives join only when both match the same value: an extension
+  -- matching b, over a definition matching a, falls back to the whole of
+  -- the old match)
+  (Case scrut newAlts, Case oldScrut oldAlts)
+    | not (hasWildcard newAlts), scrut == oldScrut ->
       Just $ Case scrut (newAlts ++ oldAlts)
   -- old is the earlier definition's body (any expression): the fallback
   (Case scrut newAlts, _)
