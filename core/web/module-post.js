@@ -115,10 +115,14 @@ function runHere(args, onOutput, onError, has, send) {
   });
   // (a message: into the inbox; a program serving the page without threads
   // takes it at once)
+  // (one that comes while the program handles another, from a handler it
+  // called, waits: the program takes it when it is done with this one)
+  let waking = false;
   const deliver = (kind, data) => {
     moduleArg.miInbox.push([kind, data]);
-    if (instance && moduleArg.miServing) {
-      try { instance._mi_web_serve_wake(); } catch (e) { fail(e); }
+    if (instance && moduleArg.miServing && !waking) {
+      waking = true;
+      try { instance._mi_web_serve_wake(); } catch (e) { fail(e); } finally { waking = false; }
     }
   };
   return { done, deliver };

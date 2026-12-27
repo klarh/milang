@@ -165,7 +165,9 @@ As `ui.c` comes with `ui.h` when it is next to it, so do `ui.page.js` and
 native build leaves them out.
 
 - **Page scripts** run on the page (not in the program's worker), once per
-  `run()`, as the body of a function given `milang`: `milang.on(kind, (data,
+  `run()`, as the body of a function given `milang` (the files of one
+  `page` list, in order, as one body: a vendored library and the script
+  using it share a scope): `milang.on(kind, (data,
   kind) => ...)` handles a kind the program sends, and `milang.post(kind,
   data)` sends to the program.
 

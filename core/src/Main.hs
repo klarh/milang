@@ -64,7 +64,8 @@ data LinkInfo = LinkInfo
   , linkSources  :: [FilePath]  -- extra .c files to compile
   , linkIncludes :: [FilePath]  -- extra -I include directories
   , linkCCFlags  :: [String]    -- extra flags for gcc only (not preprocessor)
-  , linkPage     :: [FilePath]  -- --target web: scripts for the page's side
+  , linkPage     :: [[FilePath]] -- --target web: scripts for the page's side
+                                -- (the files of one import's page list share a scope)
   , linkJs       :: [FilePath]  -- --target web: JS libraries (emcc --js-library)
   }
 
@@ -77,7 +78,7 @@ mergeLinkInfo a b = LinkInfo
   (nub $ map normalise (linkSources a ++ linkSources b))
   (nub $ map normalise (linkIncludes a ++ linkIncludes b))
   (linkCCFlags a ++ linkCCFlags b)
-  (nub $ map normalise (linkPage a ++ linkPage b))
+  (nub $ map (map normalise) (linkPage a ++ linkPage b))
   (nub $ map normalise (linkJs a ++ linkJs b))
 
 -- | Resolution context for import resolution
@@ -1712,7 +1713,7 @@ autoLinkInfo hdrPath = do
   hasPage <- doesFileExist pageFile
   hasJs <- doesFileExist jsFile
   pure $ LinkInfo sysFlags (if hasCFile then [cFile] else []) includeDir []
-    (if hasPage then [pageFile] else []) (if hasJs then [jsFile] else [])
+    (if hasPage then [[pageFile]] else []) (if hasJs then [jsFile] else [])
 
 -- | Built-in map of system headers to link flags
 systemHeaderFlags :: FilePath -> [String]
@@ -1734,7 +1735,7 @@ extractImportOpts dir bs = do
       files n = [ normalise (dir </> T.unpack t)
                 | Binding { bindName = n', bindBody = v } <- bs, n' == n
                 , t <- case v of { StringLit t' -> [t']; ListLit es -> [t' | StringLit t' <- es]; _ -> [] } ]
-  pure $ LinkInfo flags srcs incls ccFlags (files "page") (files "js")
+  pure $ LinkInfo flags srcs incls ccFlags (filter (not . null) [files "page"]) (files "js")
   where
     isTextVal (StringLit _) = True
     isTextVal _ = False
@@ -2104,7 +2105,7 @@ buildWeb cc noCache file threads out = do
     writeFile preJs webNodePre
     writeFile libJs webLibrary
     -- (the page scripts the imports bring, each a function of milang)
-    pageScripts <- mapM readFile (nub (linkPage li))
+    pageScripts <- mapM (fmap (intercalate "\n") . mapM readFile) (linkPage li)
     let scripts = "[" ++ intercalate ",\n" [ "function (milang) {\n" ++ src ++ "\n}" | src <- pageScripts ] ++ "]"
     writeFile postJs (replace "__MILANG_PAGE_SCRIPTS__" scripts (replace "__MILANG_PROGRAM__" (show programName) webModulePost))
     let kind = case ext of
