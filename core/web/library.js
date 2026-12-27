@@ -76,14 +76,45 @@ addToLibrary({
   mi_web_fetch_forget__proxy: 'sync',
   mi_web_fetch_forget: (id) => { delete miFetches.map[id]; },
 
-  // set a page element's contents: 0, or -1 with no page (in node, unless
-  // run() was given onPage)
-  mi_web_page_set__deps: ['$miText'],
-  mi_web_page_set__proxy: 'sync',
-  mi_web_page_set: (id, ilen, html, hlen) => {
-    const f = Module["onPage"];
+  // values to and from milang: JSON, with {"$int": "..."} for a BigInt
+  // (see mi_json_out in the runtime)
+  $miFromJson: (text) => JSON.parse(text, (k, v) =>
+    (v && typeof v === "object" && !Array.isArray(v) && typeof v.$int === "string" && Object.keys(v).length === 1) ? BigInt(v.$int) : v),
+  $miToJson: (v) => JSON.stringify(v, (k, x) =>
+    typeof x === "bigint" ? (x >= -9007199254740991n && x <= 9007199254740991n ? Number(x) : { $int: String(x) })
+    : x === undefined ? null : x),
+
+  // a message to the page's handler for kind: 0, or -1 with none
+  mi_web_send__deps: ['$miText', '$miFromJson'],
+  mi_web_send__proxy: 'sync',
+  mi_web_send: (kind, klen, json, jlen) => {
+    const f = Module["miSend"];
     if (typeof f !== "function") return -1;
-    f(miText(id, ilen), miText(html, hlen));
-    return 0;
+    return f(miText(kind, klen), miFromJson(miText(json, jlen))) ? 0 : -1;
   },
+
+  // the messages from the page (Module.miInbox, [kind, data] each): the
+  // next one's length, as JSON (-1: none), then the copy that takes it
+  $miNext: { json: null },
+  mi_web_inbox_size__deps: ['$miNext', '$miToJson'],
+  mi_web_inbox_size__proxy: 'sync',
+  mi_web_inbox_size: () => {
+    if (miNext.json === null) {
+      const box = Module["miInbox"];
+      if (!box || box.length === 0) return -1;
+      const [kind, data] = box.shift();
+      miNext.json = new TextEncoder().encode(miToJson({ kind: String(kind), data }));
+    }
+    return miNext.json.length;
+  },
+  mi_web_inbox_copy__deps: ['$miNext'],
+  mi_web_inbox_copy__proxy: 'sync',
+  mi_web_inbox_copy: (ptr) => {
+    HEAPU8.set(miNext.json, ptr);
+    miNext.json = null;
+  },
+
+  // (without threads: page.serve's program waits for no one; each message
+  // calls in, mi_web_serve_wake)
+  mi_web_serve_start: () => { Module["miServing"] = true; },
 });

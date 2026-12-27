@@ -3773,11 +3773,11 @@ static MiVal mi_world_readAll(MiVal unit, void *env) {
 
 #ifdef MI_TARGET_WEB
 // ── The web's own: the page, and fetch (core/web/library.js) ──
+#include <emscripten.h>
 static MiVal mi_make_record(const char *tag, int n, const char **names, MiVal *fields);
 #if defined(MI_ASYNC) || defined(MI_THREADS)
 #define MI_WEB_FETCH 1
 #endif
-extern int mi_web_page_set(const char *id, int ilen, const char *html, int hlen);
 #ifdef MI_WEB_FETCH
 extern int mi_web_fetch_start(const char *url, int ulen, const char *method, int mlen,
                               const char *hdrs, int hlen, const char *body, int blen);
@@ -3806,8 +3806,231 @@ static char *mi_web_text(MiVal rec, const char *field, const char *fn, int *len)
   return s;
 }
 
-// page.set (id; html): the page's element id has html in it. Ok, or Err
-// with no page
+// ── Values to and from JavaScript (JSON between the two) ──
+// To JS: Int a number (beyond 2^53, {"$int": "..."}: a BigInt), Float a
+// number, a string a string, a list an array, True and False booleans, a
+// record an object (its tag, if any, as "$tag"). Back: the same, a whole
+// number an Int, null Nothing. A function cannot go.
+static void mi_json_string(MiBuf *b, const char *s, int n) {
+  mi_buf_add(b, "\"", 1);
+  for (int i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)s[i];
+    if (c == '"' || c == '\\') { char e[2] = { '\\', (char)c }; mi_buf_add(b, e, 2); }
+    else if (c < 0x20) { char e[8]; snprintf(e, sizeof(e), "\\u%04x", c); mi_buf_add(b, e, 6); }
+    else mi_buf_add(b, (const char *)&c, 1);
+  }
+  mi_buf_add(b, "\"", 1);
+}
+static void mi_json_out(MiBuf *b, MiVal v, const char *fn, int depth) {
+  if (depth > 10000) mi_errorf(NULL, "%s: the value is too deeply nested", fn);
+  v = mi_force(v, NULL);
+  char num[64];
+  switch (v.type) {
+  case MI_INT: case MI_SIZED_INT: {
+    int64_t i = v.as.i;
+    if (i > 9007199254740991LL || i < -9007199254740991LL) snprintf(num, sizeof(num), "{\"$int\":\"%" PRId64 "\"}", i);
+    else snprintf(num, sizeof(num), "%" PRId64, i);
+    mi_buf_add(b, num, strlen(num)); return;
+  }
+  case MI_FLOAT: case MI_FLOAT32: {
+    double d = v.type == MI_FLOAT ? v.as.f : (double)v.as.f32;
+    if (isfinite(d)) snprintf(num, sizeof(num), "%.17g", d); else strcpy(num, "null");
+    mi_buf_add(b, num, strlen(num)); return;
+  }
+  case MI_STRING: mi_json_string(b, v.as.str.data, v.as.str.len); return;
+  case MI_RECORD: {
+    const char *tag = v.as.rec.tag ? v.as.rec.tag : "";
+    if (strcmp(tag, "Cons") == 0 || strcmp(tag, "Nil") == 0) {
+      mi_buf_add(b, "[", 1);
+      int first = 1;
+      MiVal cur = v;
+      int rc = mi_gc_root_count; mi_gc_root_push(&cur);
+      while (mi_is_tag(cur, "Cons")) {
+        if (!first) mi_buf_add(b, ",", 1);
+        first = 0;
+        mi_json_out(b, cur.as.rec.fields[0], fn, depth + 1);
+        cur = mi_force(cur.as.rec.fields[1], NULL);
+      }
+      mi_gc_root_count = rc;
+      mi_buf_add(b, "]", 1); return;
+    }
+    if (v.as.rec.nfields == 0 && strcmp(tag, "True") == 0) { mi_buf_add(b, "true", 4); return; }
+    if (v.as.rec.nfields == 0 && strcmp(tag, "False") == 0) { mi_buf_add(b, "false", 5); return; }
+    mi_buf_add(b, "{", 1);
+    int first = 1;
+    if (tag[0]) { mi_buf_add(b, "\"$tag\":", 7); mi_json_string(b, tag, (int)strlen(tag)); first = 0; }
+    int rc = mi_gc_root_count; mi_gc_root_push(&v);
+    for (int i = 0; i < v.as.rec.nfields; i++) {
+      if (!first) mi_buf_add(b, ",", 1);
+      first = 0;
+      mi_json_string(b, v.as.rec.names[i], (int)strlen(v.as.rec.names[i]));
+      mi_buf_add(b, ":", 1);
+      mi_json_out(b, v.as.rec.fields[i], fn, depth + 1);
+    }
+    mi_gc_root_count = rc;
+    mi_buf_add(b, "}", 1); return;
+  }
+  default:
+    mi_errorf(NULL, "%s: a %s cannot be sent to JavaScript (only numbers, strings, lists and records)", fn, mi_type_name(v));
+  }
+}
+
+// (names and tags from JS: kept for good, one copy of each)
+static const char *mi_intern(const char *s, int n) {
+  static char **tab = NULL; static int ntab = 0, cap = 0;
+  for (int i = 0; i < ntab; i++)
+    if ((int)strlen(tab[i]) == n && memcmp(tab[i], s, (size_t)n) == 0) return tab[i];
+  if (ntab == cap) { cap = cap ? cap * 2 : 64; tab = mi_safe_realloc(tab, (size_t)cap * sizeof(char *)); }
+  char *c = mi_safe_malloc((size_t)n + 1); memcpy(c, s, (size_t)n); c[n] = '\0';
+  return tab[ntab++] = c;
+}
+typedef struct { const char *p, *end; } MiJson;
+static void mi_json_ws(MiJson *j) { while (j->p < j->end && (*j->p == ' ' || *j->p == '\n' || *j->p == '\t' || *j->p == '\r')) j->p++; }
+static void mi_json_utf8(MiBuf *b, unsigned cp) {
+  char o[4]; int n;
+  if (cp < 0x80) { o[0] = (char)cp; n = 1; }
+  else if (cp < 0x800) { o[0] = (char)(0xC0 | (cp >> 6)); o[1] = (char)(0x80 | (cp & 0x3F)); n = 2; }
+  else if (cp < 0x10000) { o[0] = (char)(0xE0 | (cp >> 12)); o[1] = (char)(0x80 | ((cp >> 6) & 0x3F)); o[2] = (char)(0x80 | (cp & 0x3F)); n = 3; }
+  else { o[0] = (char)(0xF0 | (cp >> 18)); o[1] = (char)(0x80 | ((cp >> 12) & 0x3F)); o[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); o[3] = (char)(0x80 | (cp & 0x3F)); n = 4; }
+  mi_buf_add(b, o, (size_t)n);
+}
+// (a JSON string, the opening quote passed: its bytes)
+static MiBuf mi_json_str(MiJson *j) {
+  MiBuf b = { NULL, 0, 0 }; mi_buf_add(&b, "", 0);
+  while (j->p < j->end && *j->p != '"') {
+    if (*j->p == '\\' && j->p + 1 < j->end) {
+      char c = j->p[1]; j->p += 2;
+      switch (c) {
+      case 'n': mi_buf_add(&b, "\n", 1); break; case 't': mi_buf_add(&b, "\t", 1); break;
+      case 'r': mi_buf_add(&b, "\r", 1); break; case 'b': mi_buf_add(&b, "\b", 1); break;
+      case 'f': mi_buf_add(&b, "\f", 1); break;
+      case 'u': {
+        unsigned cp = 0;
+        for (int k = 0; k < 4 && j->p < j->end; k++, j->p++) { char h = *j->p; cp = cp * 16 + (unsigned)(h <= '9' ? h - '0' : (h | 32) - 'a' + 10); }
+        if (cp >= 0xD800 && cp < 0xDC00 && j->p + 6 <= j->end && j->p[0] == '\\' && j->p[1] == 'u') {
+          unsigned lo = 0; j->p += 2;
+          for (int k = 0; k < 4; k++, j->p++) { char h = *j->p; lo = lo * 16 + (unsigned)(h <= '9' ? h - '0' : (h | 32) - 'a' + 10); }
+          cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+        }
+        mi_json_utf8(&b, cp); break;
+      }
+      default: mi_buf_add(&b, &c, 1);
+      }
+    } else { mi_buf_add(&b, j->p, 1); j->p++; }
+  }
+  j->p++;
+  return b;
+}
+static MiVal mi_json_in(MiJson *j) {
+  mi_json_ws(j);
+  if (j->p >= j->end) return mi_nothing();
+  char c = *j->p;
+  if (c == '"') { j->p++; MiBuf b = mi_json_str(j); MiVal r = mi_stringn(b.p, (int)b.n); free(b.p); return r; }
+  if (c == 't') { j->p += 4; return mi_make_record("True", 0, NULL, NULL); }
+  if (c == 'f') { j->p += 5; return mi_make_record("False", 0, NULL, NULL); }
+  if (c == 'n') { j->p += 4; return mi_nothing(); }
+  if (c == '[') {
+    j->p++;
+    int rc = mi_gc_root_count;
+    MiVal *items = NULL; int n = 0, cap = 0;
+    mi_json_ws(j);
+    while (j->p < j->end && *j->p != ']') {
+      if (n == cap) { cap = cap ? cap * 2 : 8; items = mi_safe_realloc(items, (size_t)cap * sizeof(MiVal)); mi_gc_root_count = rc; for (int i = 0; i < n; i++) mi_gc_root_push(&items[i]); }
+      items[n] = mi_json_in(j); mi_gc_root_push(&items[n]); n++;
+      mi_json_ws(j); if (j->p < j->end && *j->p == ',') j->p++; mi_json_ws(j);
+    }
+    j->p++;
+    MiVal list = mi_nil();
+    mi_gc_root_push(&list);
+    for (int i = n - 1; i >= 0; i--) list = mi_cons(items[i], list);
+    mi_gc_root_count = rc;
+    free(items);
+    return list;
+  }
+  if (c == '{') {
+    j->p++;
+    int rc = mi_gc_root_count;
+    const char **names = NULL; MiVal *vals = NULL; int n = 0, cap = 0;
+    const char *tag = "";
+    MiVal bigint = mi_int(0); int isBig = 0;
+    mi_json_ws(j);
+    while (j->p < j->end && *j->p != '}') {
+      j->p++;   // (the key's quote)
+      MiBuf k = mi_json_str(j);
+      mi_json_ws(j); j->p++; mi_json_ws(j);   // (:)
+      if (strcmp(k.p, "$tag") == 0 && *j->p == '"') {
+        j->p++; MiBuf t = mi_json_str(j); tag = mi_intern(t.p, (int)t.n); free(t.p);
+      } else if (strcmp(k.p, "$int") == 0 && *j->p == '"') {
+        j->p++; MiBuf t = mi_json_str(j); bigint = mi_int(strtoll(t.p, NULL, 10)); isBig = 1; free(t.p);
+      } else {
+        if (n == cap) { cap = cap ? cap * 2 : 8; names = mi_safe_realloc(names, (size_t)cap * sizeof(char *)); vals = mi_safe_realloc(vals, (size_t)cap * sizeof(MiVal)); mi_gc_root_count = rc; for (int i = 0; i < n; i++) mi_gc_root_push(&vals[i]); }
+        names[n] = mi_intern(k.p, (int)k.n);
+        vals[n] = mi_json_in(j); mi_gc_root_push(&vals[n]); n++;
+      }
+      free(k.p);
+      mi_json_ws(j); if (j->p < j->end && *j->p == ',') j->p++; mi_json_ws(j);
+    }
+    j->p++;
+    mi_gc_root_count = rc;
+    if (isBig && n == 0) { free(names); free(vals); return bigint; }
+    const char **nm = mi_safe_malloc((size_t)(n ? n : 1) * sizeof(char *));   // (kept: a record's names outlive it here)
+    memcpy(nm, names, (size_t)n * sizeof(char *));
+    MiVal *fs = mi_alloc((size_t)(n ? n : 1) * sizeof(MiVal));
+    memcpy(fs, vals, (size_t)n * sizeof(MiVal));
+    free(names); free(vals);
+    if (tag[0] && n == 0) { free(nm); return mi_make_record(tag, 0, NULL, NULL); }
+    return mi_make_record(tag, n, nm, fs);
+  }
+  // a number: whole, an Int; else a Float
+  const char *st = j->p; int isFloat = 0;
+  while (j->p < j->end && strchr("+-0123456789.eE", *j->p)) { if (strchr(".eE", *j->p)) isFloat = 1; j->p++; }
+  char tmp[64]; size_t len = (size_t)(j->p - st); if (len > 63) len = 63;
+  memcpy(tmp, st, len); tmp[len] = '\0';
+  if (len == 0) { j->p++; return mi_nothing(); }
+  return isFloat ? mi_float(strtod(tmp, NULL)) : mi_int(strtoll(tmp, NULL, 10));
+}
+
+extern int mi_web_send(const char *kind, int klen, const char *json, int jlen);
+extern int mi_web_inbox_size(void);
+extern void mi_web_inbox_copy(char *dst);
+extern void mi_web_serve_start(void);
+
+// send (kind; data): data to the page's handler for kind. Ok, or Err with
+// none for it
+static MiVal mi_page_send(const char *kind, int klen, MiVal data, const char *fn) {
+  MiBuf b = { NULL, 0, 0 }; mi_buf_add(&b, "", 0);
+  mi_json_out(&b, data, fn, 0);
+  fflush(stdout);   // (what was printed before shows before)
+  int r = mi_web_send(kind, klen, b.p, (int)b.n);
+  free(b.p);
+  if (r != 0) {
+    char buf[512];
+    if (strcmp(fn, "page.set") == 0) snprintf(buf, sizeof(buf), "page.set: there is no page (in node, run() needs a handler for \"set\")");
+    else snprintf(buf, sizeof(buf), "%s: the page has no handler for \"%.*s\"", fn, klen, kind);
+    return mi_err(buf);
+  }
+  return mi_ok(mi_int(0));
+}
+static MiVal mi_world_page_send(MiVal spec, void *env) {
+  MI_NO_PAR("page.send");
+  (void)env;
+  int rc = mi_gc_root_count;
+  spec = mi_force(spec, NULL);
+  mi_gc_root_push(&spec);
+  if (spec.type != MI_RECORD) mi_errorf(NULL, "type error: page.send expects a record (kind = ...; data = ...), got %s", mi_type_name(spec));
+  int klen = 0;
+  char *kind = mi_web_text(spec, "kind", "page.send", &klen);
+  if (!kind) mi_errorf(NULL, "page.send: the record needs a kind field");
+  MiVal data = mi_nothing();
+  mi_gc_root_push(&data);
+  mi_rec_find(spec, "data", &data);
+  MiVal r = mi_page_send(kind, klen, data, "page.send");
+  free(kind);
+  mi_gc_root_count = rc;
+  return r;
+}
+// set (id; html): send (kind = "set"; data = (id; html)), to the page's own
+// handler: the element id has html in it
 static MiVal mi_world_page_set(MiVal spec, void *env) {
   MI_NO_PAR("page.set");
   (void)env;
@@ -3815,17 +4038,102 @@ static MiVal mi_world_page_set(MiVal spec, void *env) {
   spec = mi_force(spec, NULL);
   mi_gc_root_push(&spec);
   if (spec.type != MI_RECORD) mi_errorf(NULL, "type error: page.set expects a record (id = ...; html = ...), got %s", mi_type_name(spec));
-  int ilen = 0, hlen = 0;
-  char *id = mi_web_text(spec, "id", "page.set", &ilen);
-  if (!id) mi_errorf(NULL, "page.set: the record needs an id field");
-  char *html = mi_web_text(spec, "html", "page.set", &hlen);
-  if (!html) mi_errorf(NULL, "page.set: the record needs an html field");
+  MiVal v;
+  if (!mi_rec_find(spec, "id", &v)) mi_errorf(NULL, "page.set: the record needs an id field");
+  if (!mi_rec_find(spec, "html", &v)) mi_errorf(NULL, "page.set: the record needs an html field");
+  MiVal r = mi_page_send("set", 3, spec, "page.set");
   mi_gc_root_count = rc;
-  fflush(stdout);   // (what was printed before shows before)
-  int r = mi_web_page_set(id, ilen, html, hlen);
-  free(id); free(html);
-  if (r != 0) return mi_err("page.set: there is no page (in node, run() needs an onPage)");
-  return mi_ok(mi_int(0));
+  return r;
+}
+
+// (the next message from the page, if one has come: Just (kind; data))
+static int mi_page_take(MiVal *out) {
+  int n = mi_web_inbox_size();
+  if (n < 0) return 0;
+  char *buf = mi_safe_malloc((size_t)n + 1);
+  mi_web_inbox_copy(buf);
+  MiJson j = { buf, buf + n };
+  *out = mi_json_in(&j);
+  free(buf);
+  return 1;
+}
+
+#ifdef MI_WEB_FETCH
+// recv timeout: the next message from the page, Just (kind; data), waiting
+// up to timeout seconds for one (less than 0: as long as it takes):
+// Nothing if none came
+static MiVal mi_world_page_recv(MiVal timeout, void *env) {
+  MI_NO_PAR("page.recv");
+  (void)env;
+  timeout = mi_force(timeout, NULL);
+  double secs = timeout.type == MI_FLOAT ? timeout.as.f : timeout.type == MI_FLOAT32 ? (double)timeout.as.f32
+              : timeout.type == MI_INT ? (double)timeout.as.i
+              : (mi_errorf(NULL, "type error: page.recv expects a number of seconds, got %s", mi_type_name(timeout)), 0.0);
+  double deadline = secs < 0 ? -1 : milang_sys_time_monotonic() + secs;
+  double pause = 0.001;
+  for (;;) {
+    MiVal m;
+    if (mi_page_take(&m)) return mi_just(m);
+    if (deadline >= 0 && milang_sys_time_monotonic() >= deadline) return mi_nothing();
+    // (the others run meanwhile; it looks again sooner after a message)
+#ifdef MI_ASYNC
+    mi_async_sleep(pause);
+#else
+    milang_sys_sleep(pause);
+#endif
+    if (pause < 0.016) pause *= 2;
+  }
+}
+#endif
+
+// serve (state; step): each message from the page, as it comes, makes the
+// next state, step world state message; it ends as the program does
+// (world.process.exit). Without threads, main returns and the runtime
+// stays, the page calling in for each message.
+static MiVal mi_serve_state, mi_serve_step, mi_serve_world;
+static int mi_serving = 0;
+static void mi_serve_one(MiVal m) {
+  mi_gc_root_push(&m);
+  MiVal f = mi_apply(mi_apply(mi_serve_step, mi_serve_world), mi_serve_state);
+  mi_serve_state = mi_force(mi_apply(f, m), NULL);
+  mi_gc_root_count--;
+}
+EMSCRIPTEN_KEEPALIVE void mi_web_serve_wake(void) {
+  if (!mi_serving) return;
+  MiVal m;
+  while (mi_page_take(&m)) mi_serve_one(m);
+}
+static MiVal mi_world_page_serve(MiVal spec, void *env) {
+  MI_NO_PAR("page.serve");
+  if (mi_serving) mi_errorf(NULL, "page.serve: the program serves the page already");
+  int rc = mi_gc_root_count;
+  spec = mi_force(spec, NULL);
+  mi_gc_root_push(&spec);
+  if (spec.type != MI_RECORD) mi_errorf(NULL, "type error: page.serve expects a record (state = ...; step = ...), got %s", mi_type_name(spec));
+  MiVal st, step;
+  if (!mi_rec_find(spec, "state", &st)) mi_errorf(NULL, "page.serve: the record needs a state field");
+  if (!mi_rec_find(spec, "step", &step)) mi_errorf(NULL, "page.serve: the record needs a step field (step world state message)");
+  mi_serve_state = st; mi_serve_step = step;
+  mi_serve_world = mi_task_self ? mi_task_world : *(MiVal*)env;
+  mi_gc_register_global(&mi_serve_state); mi_gc_register_global(&mi_serve_step); mi_gc_register_global(&mi_serve_world);
+  mi_gc_root_count = rc;
+  mi_serving = 1;
+  fflush(stdout);
+#ifdef MI_WEB_FETCH
+  // (something can wait: a loop, here)
+  for (;;) {
+    MiVal m = mi_world_page_recv(mi_int(-1), NULL);
+    mi_serve_one(m.as.rec.fields[0]);
+  }
+#else
+  // (nothing can wait: what came already, then the page calls in, with a
+  // stack of its own; the frames below this one are done with)
+  mi_web_serve_wake();
+  mi_gc_root_count = 0;
+  mi_web_serve_start();
+  emscripten_exit_with_live_runtime();
+  return mi_int(0);
+#endif
 }
 
 #ifdef MI_WEB_FETCH
@@ -4051,10 +4359,19 @@ static MiVal mi_build_world(int argc, char **argv) {
   MiVal task_rec = mi_make_record("_task_", task_n, task_names, task_fields);
 
 #ifdef MI_TARGET_WEB
-  const int page_n = 1;
+#ifdef MI_WEB_FETCH
+  const int page_n = 4;
+#else
+  const int page_n = 3;
+#endif
   const char **page_names = mi_alloc(page_n * sizeof(const char*));
   MiVal *page_fields = mi_alloc(page_n * sizeof(MiVal));
-  page_names[0] = "set"; page_fields[0] = mi_native(mi_world_page_set);
+  page_names[0] = "set";   page_fields[0] = mi_native(mi_world_page_set);
+  page_names[1] = "send";  page_fields[1] = mi_native(mi_world_page_send);
+  page_names[2] = "serve"; page_fields[2] = mi_native_env(mi_world_page_serve, task_world);
+#ifdef MI_WEB_FETCH
+  page_names[3] = "recv";  page_fields[3] = mi_native(mi_world_page_recv);
+#endif
   MiVal page_rec = mi_make_record("_page_", page_n, page_names, page_fields);
 #ifdef MI_WEB_FETCH
   const int world_n = 8;

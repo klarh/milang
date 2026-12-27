@@ -12,7 +12,13 @@
 - --interpret with --target web is refused;
 - world.fetch (from a server of our own, in node: async and workers; a
   compile error without threads, and natively), and world.page.set (an
-  Err in node without a page; run()'s onPage).
+  Err in node without a page; run()'s handlers);
+- world.page.send / recv: values both ways (BigInt, Bool, Maybe, lists,
+  records), a kind with no handler; recv needs threads;
+- world.page.serve, without threads (the page calls in) and with: an
+  exit from step ends the run, an error in step is the run's error;
+- import' brings page scripts (page = ..., NAME.page.js) and JS
+  libraries (js = ..., NAME.js).
 
 The test programs themselves run on the web with
     python tests/run.py -m ./milang --mode native --run-arg=--target=web [--run-arg=--threads=async]
@@ -124,9 +130,62 @@ PAGE = '''main world =
   world.io.println (r -> Ok = "set"; Err {msg} = msg)
 '''
 
+VALUES = '''main world =
+  _ = world.page.send (kind = "show"; data = (n = 1; big = 9007199254740993; f = 1.5; s = "h\\"i\\n"; b = True; l = [1, 2]; m = Just 3; none = Nothing))
+  world.io.println (world.page.send (kind = "nobody"; data = 0))
+  world.io.println (world.page.recv 5)
+'''
+
+VALUES_RUNNER = '''import { run } from "./values.mjs";
+const r = run({ handlers: { show: (d) => {
+  console.log("got", JSON.stringify(d, (k, v) => typeof v === "bigint" ? v + "n" : v));
+  r.post("back", { x: 1, y: 2.5, big: 2n ** 60n, t: true, u: null, list: ["a", { $tag: "Just", val: 4 }] });
+} }, onOutput: (l) => console.log("out", l) });
+await r;
+'''
+
+# (state: the sum so far; "stop" exits with it, "bad" is an error)
+SERVE = '''step world n msg = msg.kind ->
+  "add" =
+    m = n + msg.data
+    _ = world.io.println m
+    m
+  "stop" = world.process.exit n
+  _ = error (msg.data + " went wrong")
+main world = world.page.serve (state = 0; step = step)
+'''
+
+SERVE_RUNNER = '''import { run } from "./serve.mjs";
+const out = (l) => console.log("out", l);
+const a = run({ onOutput: out });
+a.post("add", 1); a.post("add", 2);
+setTimeout(() => a.post("add", 4), 50);
+setTimeout(() => a.post("stop", null), 100);
+console.log("status", (await a).status);
+const errs = [];
+const b = run({ onOutput: out, onError: (l) => errs.push(l) });
+b.post("add", 5);
+setTimeout(() => b.post("bad", "x"), 50);
+const s = (await b).status;
+console.log("error status " + s + ": " + errs.join("|"));
+'''
+
+PKG_H = '// (no C)\n'
+PKG_PAGE = 'milang.on("auto", () => "from-auto-page-script");\n'
+PKG_NAMED = 'milang.on("named", () => "from-named-page-script");\n'
+PKG_JS = 'addToLibrary({ js_answer: () => 42 });\n'
+PKG_LIB_H = 'int js_answer(void);\nint js_times(int x);\n'
+PKG_LIB2 = 'addToLibrary({ js_times: (x) => x * 1000 });\n'
+PKG = '''_a = import' "pkg/thing.h" (page = "pkg/named.page.js")
+lib = import' "pkg/lib.h" (js = "pkg/more.js")
+main world =
+  world.io.println (lib.js_answer 0)
+  world.io.println (lib.js_times 1)
+'''
+
 PAGE_RUNNER = '''import { run } from "./page.mjs";
 const pages = [], out = [];
-await run({ onPage: (id, html) => pages.push([id, html]), onOutput: (l) => out.push(l) });
+await run({ handlers: { set: (d) => pages.push([d.id, d.html]) }, onOutput: (l) => out.push(l) });
 console.log(JSON.stringify({ pages, out }));
 '''
 
@@ -142,6 +201,18 @@ with tempfile.TemporaryDirectory() as tmp:
     write('fetch.mi', FETCH)
     write('page.mi', PAGE)
     write('page-runner.mjs', PAGE_RUNNER)
+    write('values.mi', VALUES)
+    write('values-runner.mjs', VALUES_RUNNER)
+    write('serve.mi', SERVE)
+    write('serve-runner.mjs', SERVE_RUNNER)
+    os.mkdir(os.path.join(tmp, 'pkg'))
+    write('pkg/thing.h', PKG_H)
+    write('pkg/thing.page.js', PKG_PAGE)
+    write('pkg/named.page.js', PKG_NAMED)
+    write('pkg/lib.h', PKG_LIB_H)
+    write('pkg/lib.js', PKG_JS)
+    write('pkg/more.js', PKG_LIB2)
+    write('pkg.mi', PKG)
 
     # the web world, run in node
     rc, out, err = run(milang, 'run', '--target', 'web', 'app.mi', '--', 'a', cwd=tmp)
@@ -214,7 +285,34 @@ with tempfile.TemporaryDirectory() as tmp:
         r = json.loads(out.strip().splitlines()[-1])
     except Exception:
         r = {}
-    check('run(): onPage', r == {'pages': [['x', '<b>hi</b>']], 'out': ['set']}, out + err)
+    check('run(): handlers.set', r == {'pages': [['x', '<b>hi</b>']], 'out': ['set']}, out + err)
+
+    # values to the page and back
+    rc, out, err = run(milang, 'compile', '--target', 'web', '--threads', 'async', 'values.mi', '-o', 'values.mjs', cwd=tmp)
+    check('compile values.mjs', rc == 0, err)
+    rc, out, err = run('node', 'values-runner.mjs', cwd=tmp)
+    check('values to JS', 'got {"n":1,"big":"9007199254740993n","f":1.5,"s":"h\\"i\\n","b":true,"l":[1,2],"m":{"$tag":"Just","val":3},"none":{"$tag":"Nothing"}}' in out, out + err)
+    check('values from JS', 'out Just (val = (kind = back; data = (x = 1; y = 2.5; big = 1152921504606846976; t = True; u = Nothing; list = [a, Just (val = 4)])))' in out, out + err)
+    check('a kind with no handler', 'out Err (msg = page.send: the page has no handler for "nobody")' in out, out + err)
+    rc, out, err = run(milang, 'run', '--target', 'web', 'values.mi', cwd=tmp)
+    check('recv needs threads', rc != 0 and 'world.page.recv is not available' in err, err)
+
+    # serving the page: without threads, and with
+    for th in ('none', 'async', 'workers'):
+        rc, out, err = run(milang, 'compile', '--target', 'web', '--threads', th, 'serve.mi', '-o', 'serve.mjs', cwd=tmp)
+        check('compile serve.mjs (%s)' % th, rc == 0, err)
+        rc, out, err = run('node', 'serve-runner.mjs', cwd=tmp)
+        check('serve (%s)' % th, out == 'out 1\nout 3\nout 7\nstatus 7\nout 5\nerror status 1: x went wrong\n', out + err)
+
+    # page scripts and JS libraries come with imports
+    rc, out, err = run(milang, 'compile', '--target', 'web', 'pkg.mi', '-o', 'pkg.mjs', cwd=tmp)
+    check('compile pkg.mjs', rc == 0, err)
+    mjs = open(os.path.join(tmp, 'pkg.mjs')).read() if rc == 0 else ''
+    check('NAME.page.js comes with the header', 'from-auto-page-script' in mjs)
+    check('page = ... comes with the import', 'from-named-page-script' in mjs)
+    rc, out, err = run('node', 'pkg.mjs', cwd=tmp)
+    rc, out, err = run(milang, 'run', '--target', 'web', 'pkg.mi', cwd=tmp)
+    check('NAME.js and js = ...: JS libraries', out == '42\n1000\n', out + err)
 
 server.shutdown()
 for f in failures:

@@ -3484,6 +3484,9 @@ worldCapabilities =
   -- (the web's: see targetWorld)
   , (["fetch"],                 Set.singleton "net")
   , (["page", "set"],           Set.singleton "page")
+  , (["page", "send"],          Set.singleton "page")
+  , (["page", "recv"],          Set.singleton "page")
+  , (["page", "serve"],         Set.singleton "page")
   ]
 
 -- | What a program is compiled for: a native program (C), or one for the
@@ -3502,6 +3505,7 @@ targetWorld (Web th) = filter (onWeb . fst) worldCapabilities
   where
     onWeb p = case p of
       ["fetch"] -> th /= ThreadsNone
+      ["page", "recv"] -> th /= ThreadsNone
       ("fs" : _) -> False
       ("process" : rest) -> rest == ["exit"]
       ["io", "readLine"] -> False

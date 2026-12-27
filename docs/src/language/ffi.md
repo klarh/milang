@@ -78,6 +78,8 @@ The options record passed to `import'` supports several `fields`:
 | `src` | `Str` | Single C source file to compile |
 | `sources` | `List` | Multiple source files: `["a.c", "b.c"]` |
 | `flags` | `Str` | Additional compiler flags (e.g. `"-O2 -Wall"`) |
+| `page` | `Str` or `List` | `--target web`: scripts for the page's side (see [The Web](../guides/web.md#javascript-in-packages)) |
+| `js` | `Str` or `List` | `--target web`: JS libraries for the program's side (`emcc --js-library`) |
 | `cc_flags` | `Str` | Flags passed only to gcc, not to the preprocessor (e.g. `"-DIMPL"`) |
 | `include` | `Str` | Additional include directory |
 | `filter` | `List` | Selective import: only import the named functions (e.g. `["SDL_Init", "SDL_Quit"]`) |

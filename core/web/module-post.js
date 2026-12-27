@@ -1,38 +1,70 @@
 // milang (--target web, a .mjs): run the program.
 //
 //   import { run } from "./app.mjs";
-//   const { status } = await run({ args: ["x"], onOutput: line => ..., onError: line => ... });
+//   const r = run({ args: ["x"], onOutput: line => ..., onError: line => ...,
+//                   handlers: { kind: (data, kind) => ... } });
+//   r.post("kind", data);            // to the program: world.page.recv, page.serve
+//   const { status } = await r;
 //
 // On a page, the program runs in a Web Worker of its own (worker: false
-// runs it on the page's thread, which it then holds until it is done); in
+// runs it on the page's thread, which it then holds while it works); in
 // node and in a worker, where it is called. Output comes a line at a time.
-// world.page.set (id; html) sets the page's element id (made, at the end of
-// #milang-page or the body, if there is none); onPage: (id, html) => ...
-// does instead (in node, world.page.set is an Err without it).
+//
+// world.page.send (kind; data) calls the handler for kind with data (as
+// JavaScript: see the runtime's mi_json_out). On a page, the handlers are
+// "set" (world.page.set: the element id's contents, the element made at the
+// end of #milang-page or the body if there is none), those of the page
+// scripts the program's imports bring (each a function body, given milang:
+// milang.on(kind, fn), milang.post(kind, data)), then opts.handlers.
 const MILANG_PROGRAM = __MILANG_PROGRAM__;
+const MILANG_PAGE_SCRIPTS = __MILANG_PAGE_SCRIPTS__;
 
 export function run(opts = {}) {
   const args = (opts.args || []).map(String);
   const onOutput = opts.onOutput || ((line) => console.log(line));
   const onError = opts.onError || ((line) => console.error(line));
   const inPage = typeof window !== "undefined" && typeof document !== "undefined";
-  const page = opts.onPage || (inPage ? setOnDocument : undefined);
+  const handlers = {};
+  let deliver = null;
+  const early = [];   // (posted before the program started)
+  const post = (kind, data) => { if (deliver) deliver(String(kind), data); else early.push([String(kind), data]); };
+  if (inPage) {
+    handlers.set = (d) => setOnDocument(String(d.id), String(d.html));
+    const milang = { on: (kind, fn) => { handlers[kind] = fn; }, post };
+    for (const script of MILANG_PAGE_SCRIPTS) script(milang);
+  }
+  Object.assign(handlers, opts.handlers || {});
+  const handle = (kind, data) => {
+    const f = handlers[kind];
+    if (!f) return false;
+    try { f(data, kind); } catch (e) { onError("page handler " + kind + ": " + ((e && e.message) || e)); }
+    return true;
+  };
+  let p;
   if (inPage && typeof Worker !== "undefined" && opts.worker !== false) {
-    return new Promise((resolve, reject) => {
+    p = new Promise((resolve, reject) => {
       const w = new Worker(import.meta.url, { type: "module", name: "milang-run" });
       w.onmessage = (e) => {
         const m = e.data;
         if ("out" in m) onOutput(m.out);
-        else if ("page" in m) page(m.page[0], m.page[1]);
         else if ("err" in m) onError(m.err);
+        else if ("send" in m) handle(m.send[0], m.send[1]);
         else if ("status" in m) { w.terminate(); resolve({ status: m.status }); }
         else if ("fail" in m) { w.terminate(); reject(new Error(m.fail)); }
       };
       w.onerror = (e) => { w.terminate(); reject(new Error(e.message || "the program's worker failed")); };
-      w.postMessage({ args });
+      // (the worker knows which kinds have a handler: send answers at once)
+      w.postMessage({ args, kinds: Object.keys(handlers), early: early.splice(0) });
+      deliver = (kind, data) => w.postMessage({ post: [kind, data] });
     });
+  } else {
+    const r = runHere(args, onOutput, onError, (kind) => kind in handlers, handle);
+    for (const [k, d] of early.splice(0)) r.deliver(k, d);
+    deliver = r.deliver;
+    p = r.done;
   }
-  return runHere(args, onOutput, onError, page);
+  p.post = post;
+  return p;
 }
 
 function setOnDocument(id, html) {
@@ -45,34 +77,51 @@ function setOnDocument(id, html) {
   el.innerHTML = html;
 }
 
-function runHere(args, onOutput, onError, onPage) {
-  return new Promise((resolve, reject) => {
-    let done = false;
+// Run the program here: (done, a promise of its end; deliver, a message to
+// it). has(kind): a handler for kind; send(kind, data) calls it.
+function runHere(args, onOutput, onError, has, send) {
+  const moduleArg = {
+    thisProgram: MILANG_PROGRAM, noInitialRun: true,
+    print: onOutput, printErr: onError,
+    miInbox: [],
+    miSend: (kind, data) => has(kind) && (send(kind, data), true),
+  };
+  let instance = null, fail = null;
+  const done = new Promise((resolve, reject) => {
+    let finished = false;
     // (in node, emscripten sets process.exitCode as the program exits: the
     // program's exit ends the run, not the node process using it)
     const node = typeof process !== "undefined" && process.versions && process.versions.node;
     const savedExitCode = node ? process.exitCode : undefined;
     // (emscripten sets process.exitCode just after onExit: put back after)
     const finish = (status) => {
-      if (done) return;
-      done = true;
+      if (finished) return;
+      finished = true;
       if (node) queueMicrotask(() => { process.exitCode = savedExitCode; });
       resolve({ status });
     };
-    milangProgram({
-      thisProgram: MILANG_PROGRAM, noInitialRun: true,
-      print: onOutput, printErr: onError, onExit: finish, onPage,
-    }).then((m) => {
+    fail = (e) => {
+      if (e && e.name === "ExitStatus") finish(e.status);
+      else if (e !== "unwind") { finished = true; reject(plainError(e)); }
+    };
+    moduleArg.onExit = finish;
+    milangProgram(moduleArg).then((m) => {
+      instance = m;
       // (the run ends when the program exits, onExit: callMain may return
-      // before, as main waits for a task or runs on a thread of its own)
-      try {
-        m.callMain(args);
-      } catch (e) {
-        if (e && e.name === "ExitStatus") finish(e.status);
-        else if (e !== "unwind") reject(plainError(e));
-      }
+      // before, as main waits for a task, runs on a thread of its own, or
+      // serves the page)
+      try { m.callMain(args); } catch (e) { fail(e); }
     }, (e) => reject(plainError(e)));
   });
+  // (a message: into the inbox; a program serving the page without threads
+  // takes it at once)
+  const deliver = (kind, data) => {
+    moduleArg.miInbox.push([kind, data]);
+    if (instance && moduleArg.miServing) {
+      try { instance._mi_web_serve_wake(); } catch (e) { fail(e); }
+    }
+  };
+  return { done, deliver };
 }
 
 // (a recursion too deep for the engine's call stack, the web's limit on
@@ -86,9 +135,14 @@ function plainError(e) {
 
 // (the worker run starts: not one of emscripten's own, em-pthread)
 if (typeof window === "undefined" && typeof self !== "undefined" && self.name === "milang-run") {
+  let r = null;
   self.onmessage = (e) => {
-    runHere(e.data.args, (line) => self.postMessage({ out: line }), (line) => self.postMessage({ err: line }),
-            (id, html) => self.postMessage({ page: [id, html] }))
-      .then((r) => self.postMessage({ status: r.status }), (err) => self.postMessage({ fail: String(err) }));
+    const m = e.data;
+    if ("post" in m) { if (r) r.deliver(m.post[0], m.post[1]); return; }
+    const kinds = new Set(m.kinds);
+    r = runHere(m.args, (line) => self.postMessage({ out: line }), (line) => self.postMessage({ err: line }),
+                (kind) => kinds.has(kind), (kind, data) => self.postMessage({ send: [kind, data] }));
+    for (const [k, d] of m.early) r.deliver(k, d);
+    r.done.then((x) => self.postMessage({ status: x.status }), (err) => self.postMessage({ fail: String(err) }));
   };
 }

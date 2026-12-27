@@ -64,10 +64,12 @@ data LinkInfo = LinkInfo
   , linkSources  :: [FilePath]  -- extra .c files to compile
   , linkIncludes :: [FilePath]  -- extra -I include directories
   , linkCCFlags  :: [String]    -- extra flags for gcc only (not preprocessor)
+  , linkPage     :: [FilePath]  -- --target web: scripts for the page's side
+  , linkJs       :: [FilePath]  -- --target web: JS libraries (emcc --js-library)
   }
 
 emptyLinkInfo :: LinkInfo
-emptyLinkInfo = LinkInfo [] [] [] []
+emptyLinkInfo = LinkInfo [] [] [] [] [] []
 
 mergeLinkInfo :: LinkInfo -> LinkInfo -> LinkInfo
 mergeLinkInfo a b = LinkInfo
@@ -75,6 +77,8 @@ mergeLinkInfo a b = LinkInfo
   (nub $ map normalise (linkSources a ++ linkSources b))
   (nub $ map normalise (linkIncludes a ++ linkIncludes b))
   (linkCCFlags a ++ linkCCFlags b)
+  (nub $ map normalise (linkPage a ++ linkPage b))
+  (nub $ map normalise (linkJs a ++ linkJs b))
 
 -- | Resolution context for import resolution
 data ResCtx = ResCtx
@@ -1463,7 +1467,7 @@ loadModuleSource ctx relPath src = do
 
 -- | Import options that are passed to the C compiler.
 buildOptionNames :: [T.Text]
-buildOptionNames = ["flags", "cc_flags", "src", "include"]
+buildOptionNames = ["flags", "cc_flags", "src", "include", "page", "js"]
 
 -- | Record a fatal import error, reported once resolution finishes.
 recordImportError :: ResCtx -> String -> IO ()
@@ -1700,8 +1704,15 @@ autoLinkInfo hdrPath = do
       includeDir = if null hdrDir || hdrDir == "." then [] else [normalise hdrDir]
       baseName = takeBaseName hdrPath
       cFile = normalise (takeDirectory hdrPath </> baseName ++ ".c")
+      -- (for the web, as the .c: name.page.js for the page's side, name.js
+      -- a JS library)
+      pageFile = normalise (takeDirectory hdrPath </> baseName ++ ".page.js")
+      jsFile = normalise (takeDirectory hdrPath </> baseName ++ ".js")
   hasCFile <- doesFileExist cFile
+  hasPage <- doesFileExist pageFile
+  hasJs <- doesFileExist jsFile
   pure $ LinkInfo sysFlags (if hasCFile then [cFile] else []) includeDir []
+    (if hasPage then [pageFile] else []) (if hasJs then [jsFile] else [])
 
 -- | Built-in map of system headers to link flags
 systemHeaderFlags :: FilePath -> [String]
@@ -1719,7 +1730,11 @@ extractImportOpts dir bs = do
       flags = concatMap (words . T.unpack . textVal) [ v | Binding { bindName = "flags", bindBody = v } <- bs, isTextVal v ]
       incls = [ normalise (dir </> T.unpack (textVal v)) | Binding { bindName = "include", bindBody = v } <- bs, isTextVal v ]
       ccFlags = extractCCFlags bs
-  pure $ LinkInfo flags srcs incls ccFlags
+      -- (page = "x.js" or ["a.js", "b.js"]; js likewise)
+      files n = [ normalise (dir </> T.unpack t)
+                | Binding { bindName = n', bindBody = v } <- bs, n' == n
+                , t <- case v of { StringLit t' -> [t']; ListLit es -> [t' | StringLit t' <- es]; _ -> [] } ]
+  pure $ LinkInfo flags srcs incls ccFlags (files "page") (files "js")
   where
     isTextVal (StringLit _) = True
     isTextVal _ = False
@@ -2088,13 +2103,17 @@ buildWeb cc noCache file threads out = do
     withFile cFile WriteMode $ \h -> nativeCodegen h hidden stripped
     writeFile preJs webNodePre
     writeFile libJs webLibrary
-    writeFile postJs (replace "__MILANG_PROGRAM__" (show programName) webModulePost)
+    -- (the page scripts the imports bring, each a function of milang)
+    pageScripts <- mapM readFile (nub (linkPage li))
+    let scripts = "[" ++ intercalate ",\n" [ "function (milang) {\n" ++ src ++ "\n}" | src <- pageScripts ] ++ "]"
+    writeFile postJs (replace "__MILANG_PAGE_SCRIPTS__" scripts (replace "__MILANG_PROGRAM__" (show programName) webModulePost))
     let kind = case ext of
           ".js" -> ["-sENVIRONMENT=node", "--pre-js", preJs]
           _ -> [ "-sMODULARIZE=1", "-sEXPORT_ES6=1", "-sEXPORT_NAME=milangProgram"
                , "-sENVIRONMENT=web,worker,node", "-sINVOKE_RUN=0"
                , "-sEXPORTED_RUNTIME_METHODS=callMain", "--extern-post-js", postJs ]
-        args = [cFile] ++ common ++ ["--js-library", libJs] ++ kind ++ ["-o", moduleOut]
+        args = [cFile] ++ common ++ ["--js-library", libJs] ++ concat [ ["--js-library", j] | j <- nub (linkJs li) ]
+               ++ kind ++ ["-o", moduleOut]
     (ec, _, err) <- readProcessWithExitCode cc args ""
     case ec of
       ExitSuccess -> pure ()
