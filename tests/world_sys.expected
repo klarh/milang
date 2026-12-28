@@ -11,5 +11,10 @@ Err
 Ok (value = b.txt)
 Err
 size 5 file 1 dir 0
+link 1 file 1
+link 1 file 0
+link 0 file 1
+1 nlink 2
+is a directory
 0
 0

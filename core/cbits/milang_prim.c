@@ -38,6 +38,18 @@ int milang_random_bytes(unsigned char *buf, int n) { return milang_sys_random_by
 int milang_stat(const char *path, int64_t *size, int *kind, double *mtime) {
   return milang_sys_stat(path, size, kind, mtime);
 }
+/* stat (follow) or lstat: 0, with out = size, kind, link, inode, nlink,
+ * dev, blocks, mode, uid, gid; else an error code (milang_reason) */
+int milang_stat2(const char *path, int follow, int64_t *out, double *mtime) {
+  milang_sys_statbuf st;
+  int e = milang_sys_stat2(path, follow, &st);
+  if (e) return e;
+  out[0] = st.size; out[1] = st.kind; out[2] = st.link; out[3] = st.inode; out[4] = st.nlink;
+  out[5] = st.dev; out[6] = st.blocks; out[7] = st.mode; out[8] = st.uid; out[9] = st.gid;
+  *mtime = st.mtime;
+  return 0;
+}
+void milang_reason(int code, char *buf, int cap) { milang_sys_reason(code, buf, cap); }
 int milang_mkdirs(const char *path) { return milang_sys_mkdirs(path); }
 /* process.run for the interpreter: see milang_sys_run. */
 int milang_run(char *const *argv, const char *cwd, char *const *env,
@@ -66,9 +78,9 @@ int milang_readlink(const char *path, char *buf, int cap) {
   return milang_sys_readlink(path, buf, cap);
 }
 
-char *milang_list_dir(const char *path, int *len) {
+char *milang_list_dir(const char *path, int *len, int *err) {
   int n = 0;
-  char **names = milang_sys_list_dir(path, &n);
+  char **names = milang_sys_list_dir(path, &n, err);
   if (!names) return NULL;
   size_t total = 0;
   for (int i = 0; i < n; i++) total += strlen(names[i]) + 1;

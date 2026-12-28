@@ -3494,22 +3494,35 @@ static MiVal mi_err(const char *msg) {
   return mi_make_rec_s("Err", 1, mi_names_msg, &m);
 }
 
+/* Err "what: path: why" (why: the error code's text) */
+static MiVal mi_sys_err(const char *what, MiVal path, int code) {
+  char why[256]; milang_sys_reason(code, why, (int)sizeof(why));
+  size_t n = strlen(what) + (size_t)path.as.str.len + strlen(why) + 8;
+  char *buf = malloc(n);
+  snprintf(buf, n, "%s: %s: %s", what, path.as.str.data, why);
+  MiVal r = mi_err(buf);
+  free(buf);
+  return r;
+}
+
 static MiVal mi_world_readFile(MiVal path, void *env) {
   MI_NO_PAR("readFile");
   (void)env;
   path = mi_expect_string(path, "fs.read.file");
-  FILE *f = fopen(path.as.str.data, "rb");
-  if (!f) {
-    char buf[512]; snprintf(buf, sizeof(buf), "Cannot open file: %s", path.as.str.data);
-    return mi_err(buf);
-  }
+  /* (a folder opens on some systems, and reads as nothing) */
+  milang_sys_statbuf st;
+  int code = milang_sys_stat2(path.as.str.data, 1, &st) == 0 && st.kind == 2 ? EISDIR : 0;
+  FILE *f = code ? NULL : fopen(path.as.str.data, "rb");
+  if (!f) return mi_sys_err("Cannot open file", path, code ? code : milang_sys_errno());
   size_t cap = 65536, total = 0, n;
   char *contents = mi_safe_malloc(cap);
   while ((n = fread(contents + total, 1, cap - total, f)) > 0) {
     total += n;
     if (total == cap) { cap *= 2; contents = mi_safe_realloc(contents, cap); }
   }
+  int failed = ferror(f) ? milang_sys_errno() : 0;
   fclose(f);
+  if (failed) { free(contents); return mi_sys_err("Cannot read file", path, failed); }
   MiVal r = mi_ok(mi_stringn(contents, (int)total));
   free(contents);
   return r;
@@ -3934,35 +3947,48 @@ static MiVal mi_world_list(MiVal path, void *env) {
   MI_NO_PAR("list");
   (void)env;
   path = mi_expect_string(path, "fs.read.list");
-  int n = 0;
-  char **names = milang_sys_list_dir(path.as.str.data, &n);
-  if (!names) {
-    char buf[512]; snprintf(buf, sizeof(buf), "Cannot list directory: %s", path.as.str.data);
-    return mi_err(buf);
-  }
+  int n = 0, code = 0;
+  char **names = milang_sys_list_dir(path.as.str.data, &n, &code);
+  if (!names) return mi_sys_err("Cannot list directory", path, code);
   MiVal lst = mi_nil();
   for (int i = n - 1; i >= 0; i--) lst = mi_cons(mi_string(names[i]), lst);
   milang_sys_free_names(names, n);
   return mi_ok(lst);
 }
+/* stat (following a symbolic link) and lstat */
+static MiVal mi_stat_record(MiVal path, int follow) {
+  path = mi_expect_string(path, follow ? "fs.read.stat" : "fs.read.lstat");
+  milang_sys_statbuf st;
+  int code = milang_sys_stat2(path.as.str.data, follow, &st);
+  if (code) return mi_sys_err(follow ? "Cannot stat" : "Cannot lstat", path, code);
+  const int n = 12;
+  const char **names = mi_alloc(n * sizeof(const char*));
+  MiVal *fields = mi_alloc(n * sizeof(MiVal));
+  names[0] = "size";    fields[0] = mi_int(st.size);
+  names[1] = "isFile";  fields[1] = mi_int(st.kind == 1);
+  names[2] = "isDir";   fields[2] = mi_int(st.kind == 2);
+  names[3] = "mtime";   fields[3] = mi_float(st.mtime);
+  names[4] = "isLink";  fields[4] = mi_int(st.link);
+  names[5] = "inode";   fields[5] = mi_int(st.inode);
+  names[6] = "nlink";   fields[6] = mi_int(st.nlink);
+  names[7] = "dev";     fields[7] = mi_int(st.dev);
+  names[8] = "blocks";  fields[8] = mi_int(st.blocks);
+  names[9] = "mode";    fields[9] = mi_int(st.mode);
+  names[10] = "uid";    fields[10] = mi_int(st.uid);
+  names[11] = "gid";    fields[11] = mi_int(st.gid);
+  MiVal r; r.type = MI_RECORD; r.as.rec.fixed_names = 0; r.as.rec.tag = ""; r.as.rec.nfields = n;
+  r.as.rec.names = names; r.as.rec.fields = fields;
+  return mi_ok(r);
+}
 static MiVal mi_world_stat(MiVal path, void *env) {
   MI_NO_PAR("stat");
   (void)env;
-  path = mi_expect_string(path, "fs.read.stat");
-  int64_t size; int kind; double mtime;
-  if (milang_sys_stat(path.as.str.data, &size, &kind, &mtime) != 0) {
-    char buf[512]; snprintf(buf, sizeof(buf), "Cannot stat: %s", path.as.str.data);
-    return mi_err(buf);
-  }
-  const char **names = mi_alloc(4 * sizeof(const char*));
-  MiVal *fields = mi_alloc(4 * sizeof(MiVal));
-  names[0] = "size";   fields[0] = mi_int(size);
-  names[1] = "isFile"; fields[1] = mi_int(kind == 1);
-  names[2] = "isDir";  fields[2] = mi_int(kind == 2);
-  names[3] = "mtime";  fields[3] = mi_float(mtime);
-  MiVal r; r.type = MI_RECORD; r.as.rec.fixed_names = 0; r.as.rec.tag = ""; r.as.rec.nfields = 4;
-  r.as.rec.names = names; r.as.rec.fields = fields;
-  return mi_ok(r);
+  return mi_stat_record(path, 1);
+}
+static MiVal mi_world_lstat(MiVal path, void *env) {
+  MI_NO_PAR("lstat");
+  (void)env;
+  return mi_stat_record(path, 0);
 }
 static MiVal mi_world_link(MiVal path, void *env) {
   MI_NO_PAR("link");
@@ -4507,7 +4533,7 @@ static MiVal mi_build_world(int argc, char **argv) {
   MiVal proc_rec = mi_make_record("_process_", proc_n, proc_names, proc_fields);
 #else
 
-  const int fsr_n = 5;
+  const int fsr_n = 6;
   const char **fsr_names = mi_alloc(fsr_n * sizeof(const char*));
   MiVal *fsr_fields = mi_alloc(fsr_n * sizeof(MiVal));
   fsr_names[2] = "list";   fsr_fields[2] = mi_native(mi_world_list);
@@ -4515,6 +4541,7 @@ static MiVal mi_build_world(int argc, char **argv) {
   fsr_names[0] = "file";   fsr_fields[0] = mi_native(mi_world_readFile);
   fsr_names[1] = "exists"; fsr_fields[1] = mi_native(mi_world_exists);
   fsr_names[4] = "link";   fsr_fields[4] = mi_native(mi_world_link);
+  fsr_names[5] = "lstat";  fsr_fields[5] = mi_native(mi_world_lstat);
   MiVal fsr_rec = mi_make_record("_fs_read_", fsr_n, fsr_names, fsr_fields);
 
   const int fsw_n = 4;

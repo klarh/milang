@@ -3731,6 +3731,7 @@ worldCapabilities =
   , (["fs", "write", "mkdir"],  Set.singleton "fs.write")
   , (["fs", "read", "list"],    Set.singleton "fs.read")
   , (["fs", "read", "stat"],    Set.singleton "fs.read")
+  , (["fs", "read", "lstat"],   Set.singleton "fs.read")
   , (["fs", "read", "link"],    Set.singleton "fs.read")
   , (["io", "readAll"],         Set.singleton "console")
   , (["time", "now"],           Set.singleton "time")
