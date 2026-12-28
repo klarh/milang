@@ -4,6 +4,23 @@
 
 Milang is a minimalist functional programming language with zero keywords. The compiler is written in Haskell, compiles Milang source (`.mi` files) to C via partial evaluation, then invokes `gcc`. Everything that looks like a keyword (`if`, `true`, `import`) is actually a function defined in the prelude.
 
+## Invariants
+
+These are fixed. Check every design against them before working it out, and
+say so first if one breaks them, even an idea proposed by the user; give each
+design option an "invariants" line.
+
+- **No ambient authority.** Capabilities travel only as explicit values:
+  `world` and its sub-records, passed as arguments. Nothing implicit or
+  global grants an effect.
+- **Effects propagate upward.** A function's effects are its callers'. A `:~`
+  declaration may only narrow them: declaring less than a function (or what
+  it calls, or what it is given) uses is a compile error.
+- **Unannotated means inferred** (types and effects alike), never "pure by
+  default".
+- **The core stays minimal.** Helpers go in libraries (milang-bits), not in
+  the prelude or `std/`.
+
 ## Implementation
 
 The compiler is in **`core/`**. It uses a unified "reduce-and-leave-residuals" architecture where parsing, type checking, trait checking, and code generation all share one partial evaluator. This is what `make` builds and `./milang` points to. (An earlier reference implementation with separate passes, `hs/`, has been removed.)
@@ -59,7 +76,8 @@ Key modules in `core/src/Core/`:
 | `Syntax.hs` | Core AST: `Expr` type with `SizedInt`/`SizedFloat`, `Binding` with domain tags (`Value`/`Lazy`/`Type`/`Trait`/`Doc`/`Parse`) |
 | `Lexer.hs` | Megaparsec-based tokenizer (indentation-sensitive) |
 | `Parser.hs` | Parses `.mi` source into `Expr`; manages operator precedence via `:!` declarations |
-| `Reduce.hs` | **The unified partial evaluator** — handles all domains, type/trait checking, quote/splice, pattern matching |
+| `Reduce.hs` | **The unified partial evaluator** — handles all domains, type checking, quote/splice, pattern matching |
+| `Capabilities.hs` | The `:~` check: follows capabilities as values from `main` (and into declared functions), whatever they are named |
 | `Prelude.hs` | Hardcoded Milang prelude source (Bool, List, Maybe, `if`, arithmetic, etc.) |
 | `Codegen.hs` | Emits self-contained C with embedded runtime (arena allocator, tagged unions, closures) |
 | `Remote.hs` | Fetches URLs, computes SHA-256 Merkle hashes for pinning |
@@ -75,6 +93,7 @@ Tests live in `tests/`. The Makefile runs all `tests/*.mi` in parallel.
 
 1. **Passing tests** — a `.mi` file that must exit 0 when run with `./milang run`.
 2. **Error tests** — a `.mi` file paired with a `.mi.errors` file. The program must fail, and every line in the `.errors` file must appear as a substring in stderr. Lines starting with `#` or blank lines are ignored.
+3. **Doc examples** — fenced `milang,run` blocks in `docs/src/` must run; `milang,error` blocks must be refused, with the text of each `-- error: TEXT` comment in the compiler's errors.
 
 `tests/lib/` contains importable helper modules used by test files.
 
