@@ -619,12 +619,16 @@ reduceD d env (App f x) =
           -- then re-dispatch so tryBuiltin1 / Lam-app paths can fire.
           With inner bs ->
             let letNames = Set.fromList [bindName b | b <- bs]
-                -- Detect mutual recursion: mark any binding whose body
-                -- references ANY With-sibling (including itself) as rec.
-                -- Prevents infinite mutual inlining (e.g. find_font / try_font).
-                bsFvs = [(bindName b, exprFreeVars (bindBody b)) | b <- bs]
-                recNames = Set.fromList [n | (n, fvs) <- bsFvs,
-                             not (Set.null (Set.intersection letNames fvs))]
+                -- Detect recursion, mutual included: a binding on a cycle
+                -- of references among the With-siblings (itself included)
+                -- is rec. Prevents infinite mutual inlining (e.g. find_font
+                -- / try_font). (Only those: a module function calling its
+                -- helpers is not recursive, and a rec one is reduced without
+                -- sharing its arguments: a big one, given to a helper that
+                -- reads it often, was reduced again at every use.)
+                recNames = Set.fromList (concat [map fst cyc | CyclicSCC cyc <- stronglyConnComp
+                             [ ((n, ()), n, Set.toList (Set.intersection letNames (exprFreeVars (bindBody b))))
+                             | b <- bs, let n = bindName b ]])
                 env' = foldl (\e b -> envInsert (bindName b) (bindBody b) e) env bs
                 env'' = env' { envLetBound = Set.union letNames (envLetBound env')
                              , envRec = Set.union recNames (envRec env') }
