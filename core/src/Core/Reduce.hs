@@ -2713,10 +2713,10 @@ substExpr var replacement = go
     go (Thunk e)       = Thunk (go e)
     go (ListLit es)    = ListLit (map go es)
     go w@(With e bs)
-      -- var is shadowed by a With binding — don't substitute in body.
-      -- Binding values may still reference the outer var (e.g. non-recursive
-      -- bindings), so substitute there.
-      | var `Set.member` letNames = With e (map goBind bs)
+      -- var is shadowed by a With binding: in the body and in every
+      -- binding, since a block's bindings are recursive (a binding that
+      -- uses the outer one, x = x + 1, was renamed by the parser)
+      | var `Set.member` letNames = w
       | not (Set.null clash) && occursIn w =
           let renames = [ (n, freshFor n w) | n <- Set.toList clash ]
               ren x = foldl (\acc (old, new) -> substExpr old (Name new) acc) x renames

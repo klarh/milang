@@ -1,0 +1,19 @@
+-- A block's own binding hides a variable of the same name from outside,
+-- in its result and in its other bindings, also once the block is inlined
+-- into a function whose parameter has that name (map's x, fold's x)
+
+point w j =
+  x = w * float j
+  [x, 7.0]
+
+points w n = map (\j -> point w j) (range 1 n)
+
+grid w n = map (\i -> map (\j -> point w (i + j)) (range 0 n)) (range 0 n)
+
+viaFold f x = fold (\acc el -> Cons (f el) acc) [] x
+
+main world =
+  n = len world.argv + 3
+  _ = world.io.println (toString (points 10.0 n))
+  _ = world.io.println (toString (grid 10.0 2))
+  world.io.println (toString (viaFold (\j -> point 1.0 j) (range 1 n)))
