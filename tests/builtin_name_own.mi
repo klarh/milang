@@ -1,0 +1,21 @@
+-- A program's own function named as a builtin (byteAt) is its own, also
+-- when a task is given it with a part of its arguments, too big to inline
+sumList xs = fold (\a x -> a + x) 0 xs
+byteAt box lazyBox w =
+  f = default (\x -> x) (w.task.recv box)
+  ls = default [] (w.task.recv box)
+  big = default 0 (w.task.recv box)
+  lz = default 0 (w.task.recv lazyBox)
+  [f 5, len ls, sumList (default [] (head ls)), big % 1000, lz]
+
+main world =
+  k = len world.argv
+  box = world.task.channel 0
+  shared = range 0 (k + 100)
+  world.task.send box (\x -> x)
+  world.task.send box [shared, shared]
+  world.task.send box (2 ** (k + 100))
+  lazyBox = world.task.channel 0
+  world.task.send lazyBox ~(sumList shared)
+  t = world.task.spawn (byteAt box lazyBox)
+  world.io.println (world.task.await t)

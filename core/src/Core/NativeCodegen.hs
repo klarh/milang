@@ -2489,8 +2489,12 @@ nativeNamespaceToC st hidden allBindings = do
                        Name x -> Map.lookup x m
                        _ -> Nothing] ]
       fixAliases m = let m' = aliasStep m in if Map.size m' == Map.size m then m else fixAliases m'
+      -- (a name the program binds to something else is its own: a
+      -- function unpack of its own is not the builtin unpack)
+      ownNames = Set.fromList [ bindName b | b <- liveBs, case bindBody b of { Builtin _ -> False; _ -> True } ]
       aliases = fixAliases (Map.fromList [ (T.pack n, T.pack n) | (n, _) <- liveBuiltinEntries
-                                         , Set.member (T.pack n) directNames ])
+                                         , Set.member (T.pack n) directNames
+                                         , not (Set.member (T.pack n) ownNames) ])
   let st' = stG { ncgWorkers = workers, ncgBuiltinAlias = aliases }
 
   -- Emit static global declarations for all namespace bindings
