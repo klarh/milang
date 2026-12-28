@@ -1,0 +1,8 @@
+# A capability is checked wherever it goes (#17)
+scanW: effect violation: scanW declared :~ [console, fs.read] but uses [fs.write]
+scanAlias: effect violation: scanAlias declared :~ [console, fs.read] but uses [fs.write]
+killer: effect violation: killer declared :~ [fs.read] but uses [fs.write]
+lister: effect violation: lister declared :~ [] but uses [fs.read]
+viaRecord: effect violation: viaRecord declared :~ [console] but uses [fs.write]
+viaMap: effect violation: viaMap declared :~ [console] but uses [fs.write]
+viaHelper: effect violation: viaHelper declared :~ [fs.read] but uses [fs.write]

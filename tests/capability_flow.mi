@@ -1,0 +1,29 @@
+-- Capabilities followed through closures, results, patterns, effects and
+-- records (#17)
+run f = f 0
+b1 :~ []
+b1 w = run (\_ -> w.io.println "x")
+mk w = \s -> w.io.println s
+b2 :~ []
+b2 w = (mk w) "x"
+b3 :~ []
+b3 w = [w.fs] -> [f] = f.write.remove "/_never_/x"; _ = 0
+b4 :~ [task]
+b4 w = w.task.spawn (\_ -> w.io.println "x")
+b5 :~ []
+b5 w = (if (1 == 1) w.io w.io).println "x"
+holder w = (go = \s -> w.io.println s)
+b6 :~ []
+b6 w = (holder w).go "x"
+pick xs = xs -> [a, ...rest] = a; _ = 0
+b7 :~ [console]
+b7 w = (pick [w.fs.write, w.fs.write]).remove "/_never_/z"
+main world =
+  b1 world
+  b2 world
+  b3 world
+  b4 world
+  b5 world
+  b6 world
+  b7 world
+  0

@@ -10,6 +10,7 @@ should_fail world =
 /* === Fix 7: Rebound println should keep effect tracking === */
 rebind_test :~ []
 rebind_test world =
+  println = world.io.println
   println "hello"
 
 /* === Trait inference: unannotated functions have effects inferred === */

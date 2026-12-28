@@ -72,6 +72,7 @@ The built-in `world` capabilities and the `std/` modules (including
 | Supply-chain integrity | `milang pin` + SHA-256 verification |
 | Native code gating | `--no-ffi`, `--no-remote-ffi` |
 | Purity tracking | Compiler tracks `world`-tainted expressions; pure code cannot perform IO |
+| Effect declarations | `:~` is checked by following each capability wherever it is passed ([Traits](traits.md)) |
 
 The design principle is simple: the only way to perform a side effect is to hold
 the right capability, and capabilities can only travel through explicit function

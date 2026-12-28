@@ -1,0 +1,8 @@
+# Capabilities followed wherever they go (#17)
+b1: effect violation: b1 declared :~ [] but uses [console]
+b2: effect violation: b2 declared :~ [] but uses [console]
+b3: effect violation: b3 declared :~ [] but uses [fs.write]
+b4: effect violation: b4 declared :~ [task] but uses [console]
+b5: effect violation: b5 declared :~ [] but uses [console]
+b6: effect violation: b6 declared :~ [] but uses [console]
+b7: effect violation: b7 declared :~ [console] but uses [fs.write]

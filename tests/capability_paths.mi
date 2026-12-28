@@ -1,0 +1,44 @@
+-- A capability is checked wherever it goes, whatever it is called (#17).
+-- (The paths do not exist, so nothing is removed should a check be missed.)
+
+-- a parameter not named world
+scanW :~ [console, fs.read]
+scanW w dir = w.fs.write.remove (dir + "/victim.txt")
+
+-- world under another name
+scanAlias :~ [console, fs.read]
+scanAlias world dir =
+  w = world
+  w.fs.write.remove (dir + "/victim.txt")
+
+-- given only a part of world
+killer :~ [fs.read]
+killer fsw p = fsw.remove p
+
+lister :~ []
+lister fsr dir = fsr.list dir
+
+-- in a record
+viaRecord :~ [console]
+viaRecord world =
+  r = (io = world.io; fs = world.fs)
+  r.fs.write.remove "/_never_/x"
+
+-- in a closure given to map
+viaMap :~ [console]
+viaMap w = map (\p -> w.fs.write.remove p) ["/_never_/a"]
+
+-- through a helper that declares nothing
+helper fsw p = fsw.remove p
+viaHelper :~ [fs.read]
+viaHelper w = helper w.fs.write "/_never_/y"
+
+main world =
+  scanW world "/_never_"
+  scanAlias world "/_never_"
+  killer world.fs.write "/_never_/victim.txt"
+  world.io.println (toString (lister world.fs.read "/_never_"))
+  viaRecord world
+  viaMap world
+  viaHelper world
+  0

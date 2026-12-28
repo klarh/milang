@@ -15,6 +15,7 @@ executable milang-core
                   , Core.Lexer
                   , Core.Parser
                   , Core.Reduce
+                  , Core.Capabilities
                   , Core.CFFI
                   , Core.Optimize
                   , Core.NativeCodegen

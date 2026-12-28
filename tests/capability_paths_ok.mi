@@ -1,0 +1,27 @@
+-- What a function is given decides what it does: declarations that cover
+-- it compile (#17)
+say :~ [console]
+say io s = io.println s
+
+-- given world, uses only console
+greet :~ [console]
+greet w = say w.io "hello"
+
+-- a closure over console, given to map
+each :~ [console]
+each w = map (\s -> w.io.println s) ["a", "b"]
+
+-- reads, under another name
+exists :~ [fs.read]
+exists fsr p = fsr.exists p
+
+-- a function nothing declares: its effects are the caller's
+shout w s = w.io.println (s + "!")
+
+main :~ [console, fs.read]
+main world =
+  greet world
+  each world
+  world.io.println (toString (exists world.fs.read "/_never_"))
+  shout world "hey"
+  0
