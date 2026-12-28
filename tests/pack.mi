@@ -1,0 +1,23 @@
+-- Packed numbers: pack, unpack and unpackAt (little-endian bytes in a string)
+main world =
+  k = len world.argv
+  -- (known only when the program runs)
+  xs = [1.5, 0.0 - 2.25, float k * 0.1]
+  b = pack "f32" xs
+  world.io.println (toString (len b))
+  world.io.println (toString (unpack "f32" (pack "f32" [1.5, 0.0 - 2.25, 0.5])))
+  world.io.println (toString (unpackAt "f32" b 1))
+  world.io.println (toString (unpackAt "f32" b 3))
+  world.io.println (toString (map (\i -> byteAt (pack "i32" [258 * k]) i) (range 0 4)))
+  world.io.println (toString (unpack "i16" (pack "i16" [0 - 1, 32767, 0 - 32768])))
+  world.io.println (toString (unpack "u8" (pack "u8" [0, 255, k])))
+  world.io.println (toString (unpack "u32" (pack "u32" [4294967295])))
+  world.io.println (toString (unpack "i64" (pack "i64" [0 - 9000000000000000000 * k])))
+  world.io.println (toString (unpack "f64" (pack "f64" [0.1 * float k])))
+  world.io.println (toString (pack "u8" [104, 105]))
+  world.io.println (toString (len (pack "u8" [0, 0, k])))
+  world.io.println (toString (unpackAt "u16" "abc" 1))
+  world.io.println (toString (world.task.try (\w -> pack "u8" [256 * k])))
+  world.io.println (toString (world.task.try (\w -> pack "q8" [k])))
+  world.io.println (toString (world.task.try (\w -> unpack "i32" (pack "u8" [k, k, k]))))
+  world.io.println (toString (world.task.try (\w -> pack "i32" [1.5 * float k])))

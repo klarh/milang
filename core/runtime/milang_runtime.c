@@ -3179,6 +3179,117 @@ static MiVal mi_builtin_fromByte(MiVal n, void *env) {
   return mi_stringn(&c, 1);
 }
 
+// pack fmt list / unpack fmt bytes / unpackAt fmt bytes i: numbers as packed
+// little-endian bytes (a string) and back. fmt: f32 f64 i8 i16 i32 i64 u8
+// u16 u32.
+typedef struct { int width; int is_float; int is_signed; const char *name; } MiPackFmt;
+static MiPackFmt mi_pack_fmt(MiVal f, const char *fn) {
+  static const MiPackFmt fmts[] = {
+    {4, 1, 1, "f32"}, {8, 1, 1, "f64"}, {1, 0, 1, "i8"}, {2, 0, 1, "i16"}, {4, 0, 1, "i32"},
+    {8, 0, 1, "i64"}, {1, 0, 0, "u8"}, {2, 0, 0, "u16"}, {4, 0, 0, "u32"} };
+  f = mi_expect_string(f, fn);
+  for (size_t i = 0; i < sizeof(fmts) / sizeof(fmts[0]); i++)
+    if (strlen(fmts[i].name) == (size_t)f.as.str.len && memcmp(fmts[i].name, f.as.str.data, f.as.str.len) == 0)
+      return fmts[i];
+  mi_errorf(NULL, "%s: unknown format \"%.*s\" (f32 f64 i8 i16 i32 i64 u8 u16 u32)", fn, f.as.str.len, f.as.str.data);
+  MiPackFmt none = {1, 0, 0, "?"}; return none;
+}
+static void mi_pack_put(char *out, MiPackFmt f, MiVal v) {
+  uint64_t u;
+  if (f.is_float) {
+    if (!mi_is_numeric(v)) mi_errorf(NULL, "type error: pack %s expects numbers, got %s", f.name, mi_type_name(v));
+    if (f.width == 4) { float x = (float)mi_as_double(v); uint32_t w; memcpy(&w, &x, 4); u = w; }
+    else { double x = mi_as_double(v); memcpy(&u, &x, 8); }
+  } else {
+    if (v.type != MI_INT && v.type != MI_SIZED_INT)
+      mi_errorf(NULL, "type error: pack %s expects Ints, got %s", f.name, mi_type_name(v));
+    int big = v.type == MI_SIZED_INT && v.as.sized.is_big;
+    int64_t n = v.type == MI_INT ? v.as.i : v.as.sized.i;
+    int bits = 8 * f.width;
+    int fits = !big && (f.is_signed
+      ? (bits == 64 || (n >= -((int64_t)1 << (bits - 1)) && n <= ((int64_t)1 << (bits - 1)) - 1))
+      : (n >= 0 && n <= (int64_t)(((uint64_t)1 << bits) - 1)));
+    if (!fits) {
+      char *buf = mi_safe_malloc(256); int len = 0, cap = 256; buf[0] = 0;
+      mi_format_val_buf(v, &buf, &len, &cap);
+      char tmp[512]; snprintf(tmp, sizeof(tmp), "pack: %s does not fit in %s", buf, f.name); free(buf);
+      mi_error(NULL, tmp);
+    }
+    u = (uint64_t)n;
+  }
+  for (int k = 0; k < f.width; k++) out[k] = (char)((u >> (8 * k)) & 0xff);
+}
+static MiVal mi_pack_get(const char *in, MiPackFmt f) {
+  uint64_t u = 0;
+  for (int k = 0; k < f.width; k++) u |= (uint64_t)(unsigned char)in[k] << (8 * k);
+  if (f.is_float) {
+    if (f.width == 4) { uint32_t w = (uint32_t)u; float x; memcpy(&x, &w, 4); return mi_float((double)x); }
+    double x; memcpy(&x, &u, 8); return mi_float(x);
+  }
+  int bits = 8 * f.width;
+  if (f.is_signed && bits < 64 && ((u >> (bits - 1)) & 1)) u |= ~(((uint64_t)1 << bits) - 1);
+  return mi_int((int64_t)u);
+}
+struct mi_pack_env { MiVal fmt; };
+static MiVal mi_builtin_pack2(MiVal lst, void *env) {
+  MiPackFmt f = mi_pack_fmt(((struct mi_pack_env *)env)->fmt, "pack");
+  size_t cap = 64, n = 0;
+  char *buf = (char*)mi_safe_malloc(cap);
+  MiVal cur = lst;
+  int rc = mi_gc_root_count; mi_gc_root_push(&cur);
+  cur = mi_force(cur, NULL);
+  while (mi_is_tag(cur, "Cons")) {
+    MiVal h = mi_force(cur.as.rec.fields[0], NULL);
+    if (n + f.width > cap) { while (cap < n + f.width) cap *= 2; buf = (char*)mi_safe_realloc(buf, cap); }
+    mi_pack_put(buf + n, f, h); n += f.width;
+    cur = mi_force(cur.as.rec.fields[1], NULL);
+  }
+  mi_gc_root_count = rc;
+  MiVal r = mi_stringn(buf, (int)n);
+  free(buf);
+  return r;
+}
+static MiVal mi_builtin_pack(MiVal fmt, void *env) {
+  (void)env; struct mi_pack_env *e = mi_nenv_alloc(sizeof(struct mi_pack_env));
+  e->fmt = mi_expect_string(fmt, "pack"); (void)mi_pack_fmt(e->fmt, "pack");
+  return mi_native_env_n(mi_builtin_pack2, e, (int)(sizeof(*e) / sizeof(MiVal)));
+}
+static MiVal mi_builtin_unpack2(MiVal str, void *env) {
+  MiPackFmt f = mi_pack_fmt(((struct mi_pack_env *)env)->fmt, "unpack");
+  str = mi_expect_string(str, "unpack");
+  if (str.as.str.len % f.width != 0)
+    mi_errorf(NULL, "unpack: %d bytes are not a whole number of %s (%d bytes each)", str.as.str.len, f.name, f.width);
+  int rc = mi_gc_root_count; mi_gc_root_push(&str);
+  MiVal lst = mi_nil(); mi_gc_root_push(&lst);
+  for (int i = str.as.str.len / f.width - 1; i >= 0; i--)
+    lst = mi_cons(mi_pack_get(str.as.str.data + (size_t)i * f.width, f), lst);
+  mi_gc_root_count = rc;
+  return lst;
+}
+static MiVal mi_builtin_unpack(MiVal fmt, void *env) {
+  (void)env; struct mi_pack_env *e = mi_nenv_alloc(sizeof(struct mi_pack_env));
+  e->fmt = mi_expect_string(fmt, "unpack"); (void)mi_pack_fmt(e->fmt, "unpack");
+  return mi_native_env_n(mi_builtin_unpack2, e, (int)(sizeof(*e) / sizeof(MiVal)));
+}
+struct mi_unpackAt_env { MiVal fmt; MiVal str; };
+static MiVal mi_builtin_unpackAt3(MiVal idx, void *env) {
+  struct mi_unpackAt_env *e = (struct mi_unpackAt_env *)env;
+  MiPackFmt f = mi_pack_fmt(e->fmt, "unpackAt");
+  int64_t i = mi_expect_index(idx, "unpackAt");
+  if (i < 0 || (i + 1) * (int64_t)f.width > (int64_t)e->str.as.str.len) return mi_nothing();
+  return mi_just(mi_pack_get(e->str.as.str.data + i * f.width, f));
+}
+static MiVal mi_builtin_unpackAt2(MiVal str, void *env) {
+  struct mi_unpackAt_env *e = mi_nenv_alloc(sizeof(struct mi_unpackAt_env));
+  e->fmt = ((struct mi_pack_env *)env)->fmt; e->str = mi_expect_string(str, "unpackAt");
+  return mi_native_env_n(mi_builtin_unpackAt3, e, (int)(sizeof(*e) / sizeof(MiVal)));
+}
+static MiVal mi_builtin_unpackAt(MiVal fmt, void *env) {
+  (void)env; struct mi_pack_env *e = mi_nenv_alloc(sizeof(struct mi_pack_env));
+  e->fmt = mi_expect_string(fmt, "unpackAt"); (void)mi_pack_fmt(e->fmt, "unpackAt");
+  return mi_native_env_n(mi_builtin_unpackAt2, e, (int)(sizeof(*e) / sizeof(MiVal)));
+}
+
 // ── Bitwise and / or / xor ──
 // Integers behave as infinite two's complement (like Haskell's Integer);
 // fixed-width operands follow the arithmetic rules (result takes the sized
@@ -3413,6 +3524,30 @@ static MiVal mi_call_replace(MiVal str, MiVal old, MiVal new_str) {
   e.str = mi_expect_string(e.str, "replace");
   e.old = mi_expect_string(e.old, "replace");
   MiVal r = mi_builtin_replace3(new_str, &e);
+  mi_gc_root_count = rc; return r;
+}
+static MiVal mi_call_pack(MiVal fmt, MiVal lst) {
+  int rc = mi_gc_root_count;
+  struct mi_pack_env e; e.fmt = fmt;
+  mi_gc_root_push(&e.fmt); mi_gc_root_push(&lst);
+  e.fmt = mi_expect_string(e.fmt, "pack");
+  MiVal r = mi_builtin_pack2(lst, &e);
+  mi_gc_root_count = rc; return r;
+}
+static MiVal mi_call_unpack(MiVal fmt, MiVal str) {
+  int rc = mi_gc_root_count;
+  struct mi_pack_env e; e.fmt = fmt;
+  mi_gc_root_push(&e.fmt); mi_gc_root_push(&str);
+  e.fmt = mi_expect_string(e.fmt, "unpack");
+  MiVal r = mi_builtin_unpack2(str, &e);
+  mi_gc_root_count = rc; return r;
+}
+static MiVal mi_call_unpackAt(MiVal fmt, MiVal str, MiVal idx) {
+  int rc = mi_gc_root_count;
+  struct mi_unpackAt_env e; e.fmt = fmt; e.str = str;
+  mi_gc_root_push(&e.fmt); mi_gc_root_push(&e.str); mi_gc_root_push(&idx);
+  e.fmt = mi_expect_string(e.fmt, "unpackAt"); e.str = mi_expect_string(e.str, "unpackAt");
+  MiVal r = mi_builtin_unpackAt3(idx, &e);
   mi_gc_root_count = rc; return r;
 }
 static MiVal mi_call_byteAt(MiVal str, MiVal idx) {

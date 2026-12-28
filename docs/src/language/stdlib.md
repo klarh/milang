@@ -96,6 +96,34 @@ than bytes, use the UTF-8 functions in `std/string` (`codepoints`,
 | `byteAt` | `Str : Num : Maybe` | The byte at an index as an integer (0–255): `Just` when the index is in range, `Nothing` otherwise. |
 | `fromByte` | `Num : Str` | A one-byte string; the argument must be 0–255. |
 
+## Packed Numbers
+
+A string holds any bytes, so numbers can be packed into one: for a GPU
+buffer, a binary file or a message to another program (`process.write`
+sends a string byte for byte). Each number takes a fixed number of bytes,
+little-endian, in the format given by name: `f32`, `f64` (floats), `i8`,
+`i16`, `i32`, `i64` (signed integers), `u8`, `u16`, `u32` (unsigned).
+Packing and unpacking run at memory speed in the runtime, unlike building
+text with `toString`.
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `pack` | `Str : List : Str` | The numbers of a list packed in a format: `pack "f32" [1.5, 2.0]` is 8 bytes. A float format takes any number; an integer format takes Ints that fit in it (an error otherwise). |
+| `unpack` | `Str : Str : List` | The numbers packed in a string: `unpack "f32" b` is a list of Floats (Ints for an integer format). The string's length must be a whole number of them. |
+| `unpackAt` | `Str : Str : Num : Maybe` | The number at an index (counting numbers, not bytes): `Just` when it is in range, `Nothing` otherwise. |
+
+```milang,run
+main world =
+  b = pack "f32" [1.5, 2.0, 0.25]
+  world.io.println (toString (len b))              -- 12
+  world.io.println (toString (unpack "f32" b))     -- [1.5, 2, 0.25]
+  world.io.println (toString (unpackAt "f32" b 2)) -- Just (val = 0.25)
+  world.io.println (toString (unpack "u8" (pack "u16" [258])))  -- [2, 1]
+```
+
+Typed views (a packed array that knows its format and length, structs
+laid out for WGSL or C) are left to libraries: milang-bits' `packed`.
+
 ## Integer and Error Builtins
 
 | Function | Signature | Description |

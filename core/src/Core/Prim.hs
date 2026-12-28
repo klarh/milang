@@ -38,7 +38,7 @@ import Foreign.C.Types (CInt(..), CDouble(..))
 import Foreign.Marshal.Alloc (allocaBytes, alloca)
 import Foreign.Ptr (Ptr)
 import Foreign.Storable (peek)
-import GHC.Float (float2Double, double2Float)
+import GHC.Float (float2Double, double2Float, castFloatToWord32, castWord32ToFloat, castDoubleToWord64, castWord64ToDouble)
 import System.IO.Unsafe (unsafeDupablePerformIO)
 
 import Core.Value
@@ -645,6 +645,26 @@ prims =
       i <- expectIndex "byteAt" i0
       pure $ if i < 0 || i >= fromIntegral (BS.length s) then mkNothing
              else mkJust (VInt (fromIntegral (BS.index s (fromIntegral i))))
+  , Prim "pack" 2 $ \[f0, l0] -> do
+      f <- expectFormat "pack" f0
+      vs <- listValues l0
+      parts <- mapM (packOne f) vs
+      pure (VStr (BL.toStrict (B.toLazyByteString (mconcat parts))))
+  , Prim "unpack" 2 $ \[f0, s0] -> do
+      f <- expectFormat "unpack" f0
+      s <- expectString "unpack" s0
+      let w = fmtWidth f
+      if BS.length s `mod` w /= 0
+        then failV (T.concat ["unpack: ", T.pack (show (BS.length s)), " bytes are not a whole number of ", fmtName f
+                             , " (", T.pack (show w), " bytes each)"])
+        else pure (listToValue [ unpackOne f s (i * w) | i <- [0 .. BS.length s `div` w - 1] ])
+  , Prim "unpackAt" 3 $ \[f0, s0, i0] -> do
+      f <- expectFormat "unpackAt" f0
+      s <- expectString "unpackAt" s0
+      i <- expectIndex "unpackAt" i0
+      let w = fmtWidth f
+      pure $ if i < 0 || (i + 1) * fromIntegral w > fromIntegral (BS.length s) then mkNothing
+             else mkJust (unpackOne f s (fromIntegral i * w))
   , Prim "fromByte" 1 $ \[n0] -> do
       n <- forceV n0
       case intOf n of
@@ -709,6 +729,71 @@ dropList n v0 = do
     _ -> pure v
 
 -- | The strings of a list (for join).
+-- | A packing format (pack, unpack, unpackAt): a float of 4 or 8 bytes,
+-- or an integer of 1, 2, 4 or 8 bytes, signed or not; little-endian
+data PackFmt = PackFloat Int | PackInt Int Bool
+
+packFormats :: [(Text, PackFmt)]
+packFormats =
+  [ ("f32", PackFloat 4), ("f64", PackFloat 8)
+  , ("i8", PackInt 1 True), ("i16", PackInt 2 True), ("i32", PackInt 4 True), ("i64", PackInt 8 True)
+  , ("u8", PackInt 1 False), ("u16", PackInt 2 False), ("u32", PackInt 4 False) ]
+
+fmtWidth :: PackFmt -> Int
+fmtWidth (PackFloat w) = w
+fmtWidth (PackInt w _) = w
+
+fmtName :: PackFmt -> Text
+fmtName f = head ([ n | (n, g) <- packFormats, same f g ] ++ ["?"])
+  where same (PackFloat a) (PackFloat b) = a == b
+        same (PackInt a x) (PackInt b y) = a == b && x == y
+        same _ _ = False
+
+expectFormat :: PrimM m => Text -> Value -> m PackFmt
+expectFormat fn v0 = do
+  s <- expectString fn v0
+  case lookup (decodeLenient s) packFormats of
+    Just f -> pure f
+    Nothing -> failV (T.concat [fn, ": unknown format \"", decodeLenient s
+                               , "\" (f32 f64 i8 i16 i32 i64 u8 u16 u32)"])
+
+-- | A list's elements, forced
+listValues :: PrimM m => Value -> m [Value]
+listValues v0 = do
+  v <- forceV v0
+  case v of
+    VRec "Cons" ((_, h) : (_, t) : _) -> do
+      h' <- forceV h
+      (h' :) <$> listValues t
+    _ -> pure []
+
+packOne :: PrimM m => PackFmt -> Value -> m B.Builder
+packOne f v = case f of
+  PackFloat w | isNumeric v -> pure (if w == 4 then B.word32LE (castFloatToWord32 (toFloat32 v))
+                                     else B.word64LE (castDoubleToWord64 (toDouble v)))
+  PackInt w signed | Just n <- intOf v ->
+    let bits = 8 * w
+        (lo, hi) = if signed then (negate (2 ^ (bits - 1)), 2 ^ (bits - 1) - 1) else (0, 2 ^ bits - 1)
+    in if n < lo || n > hi
+         then failV (T.concat ["pack: ", T.pack (show n), " does not fit in ", fmtName f])
+         else let u = fromInteger (n `mod` (2 ^ bits)) :: Word64
+              in pure (mconcat [ B.word8 (fromIntegral (u `div` (256 ^ k))) | k <- [0 .. w - 1] ])
+  _ -> failV (T.concat ["type error: pack ", fmtName f, " expects "
+                       , case f of { PackFloat _ -> "numbers"; _ -> "Ints" }, ", got ", typeName v])
+
+-- | The value at byte offset o (in range)
+unpackOne :: PackFmt -> BS.ByteString -> Int -> Value
+unpackOne f s o =
+  let w = fmtWidth f
+      u = foldr (\k acc -> acc * 256 + fromIntegral (BS.index s (o + k))) 0 [0 .. w - 1] :: Word64
+  in case f of
+       PackFloat 4 -> VFloat (float2Double (castWord32ToFloat (fromIntegral u)))
+       PackFloat _ -> VFloat (castWord64ToDouble u)
+       PackInt _ signed ->
+         let n = toInteger u
+             bits = 8 * w
+         in VInt (if signed && n >= 2 ^ (bits - 1) then n - 2 ^ bits else n)
+
 joinParts :: PrimM m => Value -> m [BS.ByteString]
 joinParts v0 = do
   v <- forceV v0

@@ -41,6 +41,9 @@ runtimeBuiltins =
   , ("error",       "mi_builtin_error")
   , ("byteAt",      "mi_builtin_byteAt")
   , ("fromByte",    "mi_builtin_fromByte")
+  , ("pack",        "mi_builtin_pack")
+  , ("unpack",      "mi_builtin_unpack")
+  , ("unpackAt",    "mi_builtin_unpackAt")
   , ("bitAnd",      "mi_builtin_bitAnd")
   , ("bitOr",       "mi_builtin_bitOr")
   , ("bitXor",      "mi_builtin_bitXor")
@@ -62,6 +65,7 @@ runtimeDirect =
   [ ("slice", 3, "mi_call_slice"), ("indexOf", 2, "mi_call_indexOf")
   , ("split", 2, "mi_call_split"), ("_joinStr", 2, "mi_call_joinStr")
   , ("replace", 3, "mi_call_replace"), ("byteAt", 2, "mi_call_byteAt")
+  , ("pack", 2, "mi_call_pack"), ("unpack", 2, "mi_call_unpack"), ("unpackAt", 3, "mi_call_unpackAt")
   , ("getField", 2, "mi_call_getField"), ("setField", 3, "mi_call_setField")
   , ("bitAnd", 2, "mi_call_bitAnd"), ("bitOr", 2, "mi_call_bitOr"), ("bitXor", 2, "mi_call_bitXor")
   , ("_fmath1", 2, "mi_call_fmath1"), ("_fmath2", 3, "mi_call_fmath2") ]

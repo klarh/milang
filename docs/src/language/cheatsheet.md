@@ -316,6 +316,11 @@ f #param = $param       -- auto-quote param: compiler quotes arg at call site
 - `byteAt s i` — byte value (0–255) at index, as `Maybe`
 - `fromByte n` — one-byte string from a byte value
 
+### Packed numbers
+- `pack "f32" xs` — numbers as little-endian bytes in a string (`f32 f64 i8 i16 i32 i64 u8 u16 u32`)
+- `unpack "f32" b` — the numbers back, as a list
+- `unpackAt "f32" b i` — the `i`th number, as `Maybe`
+
 ### Integers and errors
 - `bitAnd a b` / `bitOr a b` / `bitXor a b` — bitwise operations (two's complement)
 - `error msg` — stop with an error message
