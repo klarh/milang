@@ -260,6 +260,14 @@ isResidual (Builtin _)     = False
 isResidual (Record _ bs)   = any (isResidual . bindBody) bs
 isResidual _               = True
 
+-- | A function with the bindings it uses (a module's function, read from
+-- outside the module)
+withFn :: Expr -> Bool
+withFn (With b _) = case b of
+  Lam _ _ -> True
+  _ -> withFn b
+withFn _ = False
+
 isConcrete :: Expr -> Bool
 isConcrete (IntLit _)      = True
 isConcrete (FloatLit _)    = True
@@ -661,8 +669,10 @@ reduceD d env (App f x) =
           -- A large named function (a module's parse, insert, ...) applied
           -- to an argument not known at compile time stays a call: inlining
           -- would copy its whole body into every call site for no folding.
-          -- Lambda arguments still inline (specialising on them pays off).
-          Lam _ _ | not (envReflect env), isNamedFn env f, not (isConcrete xr), sizeExceeds maxInlineSize f' ->
+          -- Lambda arguments still inline (specialising on them pays off),
+          -- and so does a module's function read from outside (the
+          -- function with the module's bindings it uses).
+          Lam _ _ | not (envReflect env), isNamedFn env f, not (isConcrete xr), not (withFn xr), sizeExceeds maxInlineSize f' ->
             App f xr
           -- (the argument reduced above is the one the rules that reduce
           -- it look at: reduced once)
@@ -1326,6 +1336,10 @@ reduceApp _ _ f x = App f x
 -- ones too (a call left for its size elsewhere): code given to a GPU or
 -- another language can only call what it has.
 reflectFn :: Int -> Env -> Expr -> Expr
+-- (a module's function read from outside is the function with the module's
+-- bindings it uses: reflected among them, so the names in its env are
+-- theirs, not the caller's)
+reflectFn d env0 (With body bs) = reduceD d env0 (With (App (Builtin "reflect") body) bs)
 reflectFn d env0 v = case known v of
   Just fn ->
     let (defs, rt0) = walk Set.empty [] [] (Set.toList (exprFreeVars fn))
@@ -3969,7 +3983,9 @@ reduceLamArg d env p body arg ar0 _
       App _ _       -> not (isCFunctionCall e)  -- FFI calls have their own path
       BinOp _ _ _   -> True
       Case _ _      -> True
-      With _ _      -> True
+      -- (a module's function read from outside: a function, as a lambda
+      -- is, with nothing to compute once)
+      With _ _      -> not (withFn e)
       _             -> False
 -- A parameter used more than once whose argument is not shared above (a
 -- constructor application, a record, ...): reduce the argument once rather

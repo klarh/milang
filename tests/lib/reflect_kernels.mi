@@ -1,0 +1,8 @@
+-- (for reflect_module.mi: functions that use this module's operators)
+o = import "reflect_ops.mi"
+{(+); (*)} = o
+step x = x * 2 + 1
+plain x = x
+-- (reflects what it is given, using it twice)
+names g = concat (fieldNames (reflect g)) (fieldNames (reflect g))
+code g = tag (reflect g).code
