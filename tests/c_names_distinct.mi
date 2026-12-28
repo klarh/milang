@@ -1,0 +1,10 @@
+-- Each name is its own in the C made: the operator -, from a module, and
+-- the name _ were one (and x' and x_q), so - called in the statement
+-- _ = ... called that statement's value
+{(-)} = import "lib/minus_ext.mi"
+main world =
+  _ = world.io.println (toString [(x = 0.0 - 3.0; y = 0.0)])
+  _ = world.io.println (toString ((x = 5.0) - 1.0))
+  x' = 1
+  x_q = 2
+  world.io.println (toString (x' + x_q))

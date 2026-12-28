@@ -1,0 +1,3 @@
+-- (an extension of -: of records with x)
+(-) a b = (l = a; r = b) ->
+  {l = {x}} = (x = a.x - b)
