@@ -1,0 +1,9 @@
+-- reflect gives a record the code reads in env, as it gives a number:
+-- here one made of a value known only at run time
+f m v = v + m.x
+main world =
+  k = float (len world.argv)
+  m = (x = k; y = 2.0)
+  r = reflect (f m)
+  world.io.println (toString (fieldNames r.env))
+  world.io.println (toString (getField r.env "m"))
