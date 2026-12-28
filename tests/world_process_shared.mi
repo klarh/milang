@@ -1,0 +1,35 @@
+-- process.spawn's shared: memory shared with the program, put and got at
+-- byte offsets; the program finds it in MILANG_SHARED ("HANDLE:SIZE")
+ints r = r ->
+  Ok {value} = unpack "i32" value
+  _ = []
+
+main world =
+  pr = world.process
+  out = world.io.println
+  -- (Linux: the child writes "hello" at offset 0 through /proc/self/fd/N;
+  -- elsewhere we write it in its place)
+  child = "fd=${MILANG_SHARED%%:*}; if [ -e /proc/self/fd/$fd ]; then printf hello 1<>/proc/self/fd/$fd; else echo nofd; fi; echo ready; read x; echo \"$MILANG_SHARED\" | cut -d: -f2"
+  (pr.spawn (cmd = "sh"; args = ["-c", child]; shared = 64)) ->
+    Ok {value = p} =
+      said = pr.readLine p
+      _ = if (said == Just "nofd") (pr.put p 0 "hello") (Ok 0)
+      _ = if (said == Just "nofd") (pr.readLine p) Nothing
+      _ = out (pr.get p 0 5)
+      _ = out (pr.put p 8 (pack "i32" [7, -1]))
+      _ = out (ints (pr.get p 8 8))
+      _ = out (pr.put p 60 "too long")
+      _ = out (pr.get p 64 0)
+      _ = out (pr.get p 65 0)
+      _ = out (pr.get p (0 - 1) 1)
+      _ = pr.write p "go\n"
+      _ = out (pr.readLine p)
+      _ = out (pr.wait p)
+      -- (still there once it has exited)
+      out (pr.get p 0 5)
+    r = out r
+  (pr.spawn (cmd = "sh"; args = ["-c", "exit 0"])) ->
+    Ok {value = q} =
+      _ = out (pr.get q 0 1)
+      out (pr.wait q)
+    r = out r

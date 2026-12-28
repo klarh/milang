@@ -1,0 +1,12 @@
+Ok (value = hello)
+Ok (value = 0)
+[7, -1]
+Err (msg = out of the shared memory's range)
+Ok (value = )
+Err (msg = out of the shared memory's range)
+Err (msg = out of the shared memory's range)
+Just (val = 64)
+0
+Ok (value = hello)
+Err (msg = it was started without shared memory)
+0

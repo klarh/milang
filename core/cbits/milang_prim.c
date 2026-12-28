@@ -59,9 +59,12 @@ int milang_run(char *const *argv, const char *cwd, char *const *env,
   return milang_sys_run(argv, cwd, env, in, inlen, out, outlen, err, errlen, status, msg);
 }
 /* process.spawn and the rest for the interpreter: see milang_sys_spawn. */
-int milang_spawn(char *const *argv, const char *cwd, char *const *env,
+int milang_spawn(char *const *argv, const char *cwd, char *const *env, size_t shared,
                  int *id, long long *pid, const char **msg) {
-  return milang_sys_spawn(argv, cwd, env, id, pid, msg);
+  return milang_sys_spawn(argv, cwd, env, shared, id, pid, msg);
+}
+int milang_proc_shared(int id, char **ptr, size_t *len) {
+  return milang_sys_proc_shared(id, ptr, len);
 }
 int milang_proc_write(int id, const char *data, size_t len, double timeout, size_t *written, const char **msg) {
   return milang_sys_proc_write(id, data, len, timeout, written, msg);

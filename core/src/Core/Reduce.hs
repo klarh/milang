@@ -3839,6 +3839,8 @@ worldCapabilities =
   , (["process", "readLine"],      Set.singleton "process")
   , (["process", "read"],          Set.singleton "process")
   , (["process", "closeInput"],    Set.singleton "process")
+  , (["process", "put"],           Set.singleton "process")
+  , (["process", "get"],           Set.singleton "process")
   , (["process", "wait"],          Set.singleton "process")
   , (["process", "kill"],          Set.singleton "process")
   , (["task", "spawn"],         Set.singleton "task")
