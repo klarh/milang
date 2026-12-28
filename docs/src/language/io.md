@@ -106,6 +106,11 @@ and `isDir` are `0` for a link). `link` gives a link's target as written in
 it. On Windows, `inode` is the file index, `dev` the volume's serial
 number, and `mode` comes from the read-only attribute.
 
+`list`, `stat`, `lstat`, `link` and `mkdir` take a path of any length on
+Linux and macOS: one longer than the system takes in one call (4,096 bytes
+on Linux) is followed a folder at a time, the way `find` and `du` do.
+`file`, `exists` and the other writes take what the system takes.
+
 ```milang
 showFile io fs path = (fs.file path) -> Ok {value} = io.println value; Err {msg} = io.eprintln msg
 ```
