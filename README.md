@@ -35,10 +35,13 @@ Documentation source is available in the `docs/` subdirectory of the project.
 
 ### Pre-built Binaries
 
-Automated builds for Windows, macOS, and Linux (static) are available at:
-**<https://github.com/klarh/milang/actions/workflows/build.yml>**
+Each release has binaries for Linux (static, x86-64), macOS (Apple silicon)
+and Windows (x86-64), with their SHA-256 sums, on its page:
+**<https://github.com/klarh/milang/releases>**
 
-Download the artifact for your platform from any successful workflow run.
+Builds of every commit are the artifacts of its
+[workflow run](https://github.com/klarh/milang/actions/workflows/build.yml)
+(kept for 90 days; downloading needs a GitHub account).
 
 ### Prerequisites
 

@@ -4,6 +4,8 @@ name: Multi-OS Build & Test
 on:
   push:
     branches: [ "master", "test-workflows" ]
+    # (a release tag: the binaries are attached to its GitHub release)
+    tags: [ "v*" ]
   pull_request:
     branches: [ "master" ]
   workflow_dispatch:
@@ -24,6 +26,10 @@ jobs:
     steps:
     - name: Checkout repository
       uses: actions/checkout@v4
+      with:
+        # (the whole history and its tags: the version the binary reports
+        # comes from git describe, core/gen-version.sh)
+        fetch-depth: 0
 
     # ==========================================
     # NATIVE BUILD (ALL OSes): the binary the tests run
@@ -79,6 +85,9 @@ jobs:
         if [[ "${{ runner.os }}" == "macOS" ]]; then
           cp "$BIN_PATH" out/milang
         fi
+        # (a binary that cannot see the tags says 0.0.0)
+        ./milang --version
+        if ./milang --version | grep -q "milang 0\.0\.0"; then echo "no version: were the tags fetched?"; exit 1; fi
 
     - name: Upload Artifacts
       if: runner.os != 'Linux'
@@ -142,6 +151,10 @@ jobs:
     steps:
     - name: Checkout repository
       uses: actions/checkout@v4
+      with:
+        # (the whole history and its tags: the version the binary reports
+        # comes from git describe, core/gen-version.sh)
+        fetch-depth: 0
 
     # (the base image holds GHC and the Hackage dependencies already built:
     # it changes with its Dockerfile and with the .cabal file)
@@ -194,4 +207,36 @@ jobs:
     - name: Run compiled-mode tests using the static binary
       env:
         XDG_CACHE_HOME: ${{ runner.temp }}/xdg-cache
-      run: python tests/run.py -m out/milang --mode native --cc cc
+      run: |
+        out/milang --version
+        if out/milang --version | grep -q "milang 0\.0\.0"; then echo "no version: were the tags fetched?"; exit 1; fi
+        python tests/run.py -m out/milang --mode native --cc cc
+
+  # ==========================================
+  # RELEASE (A TAG): the three binaries, attached to the tag's release
+  # ==========================================
+  release:
+    name: Attach binaries to the release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-and-test, static-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - name: Download the binaries
+      uses: actions/download-artifact@v4
+      with:
+        path: artifacts
+
+    - name: Create the release
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ github.ref_name }}
+      run: |
+        mkdir release
+        cp artifacts/milang-Linux/milang release/milang-linux-x86_64
+        cp artifacts/milang-macOS/milang release/milang-macos-arm64
+        cp artifacts/milang-Windows/milang.exe release/milang-windows-x86_64.exe
+        (cd release && sha256sum * > SHA256SUMS)
+        gh release create "$TAG" release/* --repo "${{ github.repository }}" --title "milang ${TAG#v}" \
+          --notes "Binaries of milang ${TAG#v}: Linux (static), macOS (Apple silicon) and Windows. What the release adds is in core/features/${TAG#v}.txt."
