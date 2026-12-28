@@ -16,7 +16,9 @@ Each test runs under the native backend, the interpreter, or both
 (--mode).  In "both" mode the two backends must also print the same stdout.
 
 --docs DIR additionally runs every ```milang,run block in the Markdown
-files under DIR and requires it to exit 0.
+files under DIR and requires it to exit 0, and compiles every
+```milang,error block and requires it to be refused by the compiler, with
+the text of each of its `-- error: TEXT` comments in the message.
 
 --update rewrites NAME.expected from the native backend's stdout for every
 passing test that is not an error test (review the diff before committing).
@@ -78,7 +80,8 @@ parser.add_argument(
 def run_args():
     return json.loads(os.environ.get("MILANG_TEST_RUN_ARGS", "[]"))
 
-FENCE_RE = re.compile(r"```milang,run\s*\n(.*?)```", re.DOTALL)
+FENCE_RE = re.compile(r"```milang,(run|error)\s*\n(.*?)```", re.DOTALL)
+ERROR_NOTE_RE = re.compile(r"--\s*error:\s*(.*\S)")
 
 
 def invoke(milang, cc, mode, filename, timeout):
@@ -195,7 +198,14 @@ def collect_doc_examples(doc_dir, tmp_dir):
                 src = os.path.join(tmp_dir, "{}_{}.mi".format(
                     rel.replace(os.sep, "_").replace(".md", ""), i))
                 with open(src, "w", encoding="utf-8") as f:
-                    f.write(m.group(1))
+                    f.write(m.group(2))
+                if m.group(1) == "error":
+                    # (refused when compiling: the compiler's count of
+                    # errors, and what the block's comments say)
+                    with open(src + ".errors", "w", encoding="utf-8") as f:
+                        f.write("error(s)\n")
+                        for note in ERROR_NOTE_RE.findall(m.group(2)):
+                            f.write(note + "\n")
                 examples.append(("docs/{}:{}".format(rel, line), src))
     return sorted(examples)
 
