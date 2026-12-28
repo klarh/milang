@@ -1,0 +1,15 @@
+-- reflect of a module's function that uses names of its module (its own
+-- operators): read from outside, given to a function, or to a function of
+-- its own module that uses it twice
+k = import "lib/reflect_kernels.mi"
+mine g = tag (reflect g).code
+twice g = len (names g) + len (names g)
+names g = fieldNames (reflect g)
+main world =
+  _ = world.io.println (tag (reflect k.step).code)
+  _ = world.io.println (mine k.step)
+  _ = world.io.println (twice k.step)
+  _ = world.io.println (k.names k.step)
+  _ = world.io.println (k.code k.step)
+  _ = world.io.println (k.code k.plain)
+  world.io.println (k.step 3)

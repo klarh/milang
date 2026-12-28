@@ -1,0 +1,6 @@
+-- (for reflect_module.mi: operators of its own, as a library's ops are;
+-- numbers are left to the primitives)
+(+) a b = a ->
+  {x} = (x = x + b.x)
+(*) a b = a ->
+  {x} = (x = x * b)
