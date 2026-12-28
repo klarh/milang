@@ -18,9 +18,11 @@ The core compiler's central insight is that **all compilation phases** share one
 data Domain = Value | Lazy | Type | Trait | Doc | Parse
 ```
 
-Type checking and trait checking happen *during reduction*, not as separate passes. After reducing all bindings in a namespace (using SCC ordering for dependency analysis), the reducer runs `typeCheckBindings` and `traitCheckBindings` against the accumulated environment.
+Type checking and trait checking happen *during reduction*, not as separate passes. After reducing all bindings in a namespace (using SCC ordering for dependency analysis), the reducer runs `typeCheckBindings` and `capabilityWarnings` (the `:~` check, `Core/Capabilities.hs`) against the accumulated environment.
 
-**Inferred unless declared**: a function without a `:~` trait annotation has its effects inferred (`inferUnannotatedTraits`) and is not checked; an annotated one is checked against its declaration. `main` and `_main` (the auto-wrapper for main-less files) hold all capabilities unless annotated.
+**Inferred unless declared**: a function without a `:~` trait annotation has its effects inferred and is not checked; an annotated one is checked against its declaration.
+
+**Capabilities are followed as values** (`Core/Capabilities.hs`): an abstract interpretation of the program from `main`, with `world` as a capability at the path `[]` and each field access extending the path (`world.fs.write` is `[fs, write]`). Capabilities flow through parameters, local names, records, lists, case patterns and closures under any name; calling a leaf is its effect (`worldCapabilities`). A function is analysed per call, memoised by what it is given, so `killer fsw p = fsw.remove p` called with `world.fs.write` writes. A capability given to something that cannot be followed (a builtin, C, or an effect such as `task.spawn`) counts as everything under it. A declared function is also checked where it is defined, with `world` given to a parameter named `world`, so a library's declarations are checked without a `main`. This replaced a name-based check that followed only names bound to `world` (#17). `main` and `_main` (the auto-wrapper for main-less files) hold all capabilities unless annotated.
 
 ### Why This Matters
 

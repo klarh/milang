@@ -10,6 +10,7 @@ module Core.Reduce
   , worldCapabilities, Target(..), Threads(..), targetWorld, builtinEnvFor
   ) where
 
+import Core.Capabilities (CapContext(..), CapIssue(..), capabilityIssues)
 import Core.Builtins (runtimeBuiltinNames)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -901,9 +902,9 @@ evalBindings d env bindings =
         Nothing -> False
       unchecked = envInlined env || not (any fromProgram bindings)
       typeWarns  = if unchecked then [] else typeCheckBindings env2 bindings
-      traitWarns = if unchecked then [] else traitCheckBindings env2 expanded
+      traitWarns = if unchecked then [] else capabilityWarnings env2 bindings
                      ++ parPurityWarnings env2 bindings
-                     ++ worldFieldWarnings bindings
+                     ++ worldFieldWarnings env2 bindings
       env3 = foldl (\e w -> envAddWarning w e) env2 (typeWarns ++ traitWarns)
   in env3
 
@@ -940,17 +941,36 @@ parPurityWarnings env bindings =
       Quote _ -> False
       _ -> any (uses ws) (exprChildren h)
 
--- | main's world (and names bound to parts of it in main) asked for a
--- field it does not have: world.fs.read.remove is an error here, not when
--- the line runs (#21). (Only in main: a function's parameter named world
--- may be given another record.)
-worldFieldWarnings :: [Binding] -> [Warning]
-worldFieldWarnings bindings =
+-- | The :~ check (Core.Capabilities): run on a block of bindings with a
+-- main or a :~ declaration, from main, following capabilities as values
+capabilityWarnings :: Env -> [Binding] -> [Warning]
+capabilityWarnings env bindings
+  | not (any ((== Trait) . bindDomain) bindings)
+  , not (any (\b -> bindName b `elem` ["main", "_main"] && bindDomain b == Value) bindings) = []
+  | otherwise =
+      let tenv = collectTraitEnv env bindings
+          cx = CapContext
+            { ccCapabilities = worldCapabilities
+            , ccGlobal = \n -> Map.lookup n (envMap env)
+            , ccResolve = resolveEffects tenv }
+      in [ TraitWarning pos name msg | CapIssue pos name msg <- capabilityIssues cx bindings ]
+
+-- | main's world (and names bound to parts of it) asked for a field it
+-- does not have: world.fs.read.remove is an error here, not when the line
+-- runs (#21). Read from main as reduced: helpers given world are inlined,
+-- and code that `compiles` or a known condition leaves out is gone. (Only
+-- main's world: a function's parameter named world may be given another
+-- record.)
+worldFieldWarnings :: Env -> [Binding] -> [Warning]
+worldFieldWarnings env bindings =
   [ TraitWarning pos "main" msg
-  | b <- bindings, bindName b == "main", bindDomain b == Value
-  , (w:_) <- [bindParams b]
-  , (pos, msg) <- nub (go (bindPos b) (Map.singleton w []) (bindBody b)) ]
+  | b <- bindings, bindName b == "main", bindDomain b == Value, not (null (bindParams b))
+  , Just reduced <- [Map.lookup "main" (envMap env)]
+  , Lam w body <- [stripWith reduced]
+  , (pos, msg) <- nub (go (bindPos b) (Map.singleton (lamParamName w) []) body) ]
   where
+    stripWith (With e _) = stripWith e
+    stripWith e = e
     leaves = Set.fromList (map fst worldCapabilities)
     records = Set.fromList [ take k path | (path, _) <- worldCapabilities, k <- [0 .. length path - 1] ]
     fieldsOf path = nub [ p !! length path | (p, _) <- worldCapabilities, take (length path) p == path, length p > length path ]
@@ -3881,240 +3901,6 @@ dotName :: Expr -> Text -> Text
 dotName (Name n) f        = n <> "." <> f
 dotName (FieldAccess e f1) f2 = dotName e f1 <> "." <> f2
 dotName _ f               = f
-
--- | Check trait annotations on bindings.
--- Unannotated bindings have their effects inferred (not checked);
--- only explicitly annotated bindings are validated.
-traitCheckBindings :: Env -> [Binding] -> [Warning]
-traitCheckBindings env bindings =
-  let explicitTraitEnv = collectTraitEnv env bindings
-      bindingMap = Map.fromList [(bindName b, b) | b <- bindings]
-      -- Only check value/lazy bindings
-      valueBinds = filter (\b -> bindDomain b == Value || bindDomain b == Lazy) bindings
-      -- Augment trait env with inferred effects for unannotated bindings
-      augTraitEnv = inferUnannotatedTraits explicitTraitEnv bindingMap valueBinds
-  in concatMap (checkTrait explicitTraitEnv augTraitEnv bindingMap valueBinds) valueBinds
-
--- | Infer effects for unannotated bindings and add to trait env.
--- Iterates to fixpoint so transitive inferred effects propagate.
-inferUnannotatedTraits :: TraitEnv -> Map.Map Text Binding -> [Binding] -> TraitEnv
-inferUnannotatedTraits explicit bindingMap valueBinds = go explicit
-  where
-    go tenv =
-      let next = foldl (\te b ->
-            let name = bindName b
-            in if Map.member name explicit
-               then te  -- has explicit annotation, don't override
-               else let inferred = inferBindingEffects te bindingMap valueBinds b
-                    in if Set.null inferred
-                       then te
-                       else Map.insert name inferred te
-            ) tenv valueBinds
-      in if next == tenv then tenv else go next
-
--- | Check a single binding against its trait annotation.
--- Only explicitly annotated bindings are checked; unannotated ones are skipped
--- (their effects are inferred and visible to callers via the augmented trait env).
-checkTrait :: TraitEnv -> TraitEnv -> Map.Map Text Binding -> [Binding] -> Binding -> [Warning]
-checkTrait explicitTraitEnv augTraitEnv bindingMap allBindings b =
-  let name = bindName b
-      isMain = name == "main" || name == "_main"
-      hasExplicit = Map.member name explicitTraitEnv
-      -- Only check explicitly annotated bindings (skip unannotated and main)
-      skip = not hasExplicit || (isMain && not hasExplicit)
-  in if skip
-     then []
-     else let declared = case Map.lookup name explicitTraitEnv of
-                           Just d  -> d
-                           Nothing -> Set.empty
-              inferred = inferBindingEffects augTraitEnv bindingMap allBindings b
-              excess = Set.difference inferred declared
-          in if Set.null excess
-             then []
-             else [TraitWarning (bindPos b) (bindName b)
-                    ("effect violation: " <> name
-                     <> " declared :~ " <> formatEffects declared
-                     <> " but uses " <> formatEffects excess)]
-
--- | Infer effects of a binding body
-inferBindingEffects :: TraitEnv -> Map.Map Text Binding -> [Binding] -> Binding -> Effects
-inferBindingEffects traitEnv bindingMap _allBindings b =
-  let body = wrapLambda (bindParams b) (bindBody b)
-      fvs = exprFreeVars body
-      directEffects = Set.unions
-        [ case Map.lookup fv traitEnv of
-            Just effects -> effects
-            Nothing      -> Set.empty
-        | fv <- Set.toList fvs ]
-      -- Build a set of world-tainted names from bindings that reference world
-      taintedNames = inferTaintedNames bindingMap
-      worldEffects = inferWorldEffects taintedNames (bindBody b)
-      transitiveEffects = inferTransitive traitEnv bindingMap taintedNames (Set.singleton (bindName b)) fvs
-      -- Detect effects from passing world/tainted args to functions
-      argPassEffects = inferArgPassEffects taintedNames bindingMap (bindBody b)
-  in Set.unions [directEffects, worldEffects, transitiveEffects, argPassEffects]
-
--- | Build transitive world-taint set: names that reference world directly or indirectly
-inferTaintedNames :: Map.Map Text Binding -> Set.Set Text
-inferTaintedNames bindingMap =
-  let directTainted = Map.keysSet $ Map.filter (\b ->
-        let fvs = exprFreeVars (wrapLambda (bindParams b) (bindBody b))
-        in "world" `Set.member` fvs) bindingMap
-  in fixpoint directTainted
-  where
-    fixpoint current =
-      let next = Map.foldlWithKey' (\acc name b ->
-            let fvs = exprFreeVars (wrapLambda (bindParams b) (bindBody b))
-            in if not (Set.member name acc) && any (`Set.member` acc) (Set.toList fvs)
-               then Set.insert name acc
-               else acc
-            ) current bindingMap
-      in if next == current then current else fixpoint next
-
--- | Detect effects from passing world/tainted values as arguments.
--- When `f world` or `f taintedVar` appears, inline f's body with the param substituted
--- and check what world effects that produces.
-inferArgPassEffects :: Set.Set Text -> Map.Map Text Binding -> Expr -> Effects
-inferArgPassEffects tainted topBindingMap = go 0 topBindingMap
-  where
-    isWorldArg (Name "world") = True
-    isWorldArg (Name n)       = Set.member n tainted
-    isWorldArg _              = False
-
-    -- Collect application spine: App (App (App f a0) a1) a2 → (f, [a0, a1, a2])
-    collectSpine :: Expr -> (Expr, [Expr])
-    collectSpine (App f x) = let (fn, args) = collectSpine f in (fn, args ++ [x])
-    collectSpine e = (e, [])
-
-    -- Unwrap lambda params from body: \x -> \y -> e → ([x,y], e)
-    unwrapLam :: Expr -> ([Text], Expr)
-    unwrapLam (Lam p body) = let (ps, b) = unwrapLam body in (p:ps, b)
-    unwrapLam body = ([], body)
-
-    -- Check if any argument in a call is world, and trace effects through callee
-    checkWorldArgs :: Int -> Map.Map Text Binding -> Expr -> Effects
-    checkWorldArgs depth bmap expr =
-      let (fn, args) = collectSpine expr
-          worldPositions = [(i, a) | (i, a) <- zip [0..] args, isWorldArg a]
-      in case (fn, worldPositions) of
-           (Name fnName, _:_) ->
-             case Map.lookup fnName bmap of
-               Just callee ->
-                 -- Combine explicit params with lambda params from body
-                 let (lamParams, innerBody) = unwrapLam (bindBody callee)
-                     allParams = bindParams callee ++ lamParams
-                     -- Substitute ALL args into callee body for full analysis
-                     body' = foldl (\b (i, a) ->
-                       if i < length allParams
-                       then substParam (allParams !! i) a b
-                       else b) innerBody (zip [0..] args)
-                     worldEffs = inferWorldEffects tainted body'
-                     -- Recurse to catch forwarding patterns (depth-limited)
-                     fwdEffs = if depth < 3
-                               then go (depth + 1) bmap body'
-                               else Set.empty
-                 in Set.union worldEffs fwdEffs
-               Nothing -> Set.empty
-           _ -> Set.empty
-
-    go :: Int -> Map.Map Text Binding -> Expr -> Effects
-    go depth bmap expr@(App _ _) =
-      let passEffects = checkWorldArgs depth bmap expr
-          -- Also recurse into sub-expressions
-          (_, args) = collectSpine expr
-          subEffects = Set.unions (map (go depth bmap) args)
-      in Set.union passEffects subEffects
-    go depth bmap (Lam _ body) = go depth bmap body
-    go depth bmap (BinOp _ l r) = Set.union (go depth bmap l) (go depth bmap r)
-    go depth bmap (With body bs) =
-      -- Augment binding map with local With bindings
-      let localMap = foldl (\m b -> Map.insert (bindName b) b m) bmap bs
-      in Set.union (go depth localMap body)
-                   (Set.unions (map (go depth localMap . bindBody) bs))
-    go depth bmap (Case _ alts) = Set.unions [go depth bmap b | Alt _ _ b <- alts]
-    go depth bmap (Record _ bs) = Set.unions (map (go depth bmap . bindBody) bs)
-    go depth bmap (Namespace bs) = Set.unions (map (go depth bmap . bindBody) bs)
-    go depth bmap (Thunk e) = go depth bmap e
-    go depth bmap (ListLit es) = Set.unions (map (go depth bmap) es)
-    go _ _ _ = Set.empty
-
--- | Simple expression substitution for trait analysis: replace Name occurrences
-substParam :: Text -> Expr -> Expr -> Expr
-substParam var replacement = go
-  where
-    go (Name n) | n == var = replacement
-    go (App f x) = App (go f) (go x)
-    go (Lam p body) | p == var = Lam p body  -- shadowed
-                     | otherwise = Lam p (go body)
-    go (BinOp op l r) = BinOp op (go l) (go r)
-    go (FieldAccess e f) = FieldAccess (go e) f
-    go (With body bs) = With (go body) [b { bindBody = go (bindBody b) } | b <- bs]
-    go (Case s alts) = Case (go s) [Alt p g (go body) | Alt p g body <- alts]
-    go (Record t bs) = Record t [b { bindBody = go (bindBody b) } | b <- bs]
-    go (Namespace bs) = Namespace [b { bindBody = go (bindBody b) } | b <- bs]
-    go (Thunk e) = Thunk (go e)
-    go (ListLit es) = ListLit (map go es)
-    go e = e
-
--- | Walk expression for world.* field access chains
--- Now also detects access through world-tainted names (w := world; w.io.println)
-inferWorldEffects :: Set.Set Text -> Expr -> Effects
-inferWorldEffects tainted = go
-  where
-    go (FieldAccess e f) =
-      case worldChain e f of
-        Just path ->
-          let key = T.intercalate "." path
-          in case Map.lookup key worldAliases of
-               Just effs -> effs
-               Nothing   -> Set.empty
-        Nothing -> go e
-    go (App f x)       = Set.union (go f) (go x)
-    go (BinOp _ l r)   = Set.union (go l) (go r)
-    go (Lam _ body)    = go body
-    go (With body bs)  = Set.union (go body) (Set.unions (map (go . bindBody) bs))
-    go (Case s alts)   = Set.union (go s) (Set.unions [go b | Alt _ _ b <- alts])
-    go (Record _ bs)   = Set.unions (map (go . bindBody) bs)
-    go (Namespace bs)  = Set.unions (map (go . bindBody) bs)
-    go (Thunk e)       = go e
-    go (ListLit es)    = Set.unions (map go es)
-    go (Splice e)      = go e
-    go _               = Set.empty
-
-    worldChain :: Expr -> Text -> Maybe [Text]
-    worldChain (Name "world") field = Just [field]
-    worldChain (Name n) field
-      | Set.member n tainted = Just [field]
-    worldChain (FieldAccess inner f) field =
-      case worldChain inner f of
-        Just path -> Just (path ++ [field])
-        Nothing   -> Nothing
-    worldChain _ _ = Nothing
-
--- | Follow calls through non-annotated functions for transitive effects
-inferTransitive :: TraitEnv -> Map.Map Text Binding -> Set.Set Text -> Set.Set Text -> Set.Set Text -> Effects
-inferTransitive traitEnv bindingMap tainted visited fvs =
-  let toFollow = [ b | fv <- Set.toList fvs
-                     , not (Map.member fv traitEnv)
-                     , not (Set.member fv visited)
-                     , Just b <- [Map.lookup fv bindingMap] ]
-  in Set.unions
-       [ let body = wrapLambda (bindParams b) (bindBody b)
-             innerFVs = exprFreeVars body
-             visited' = Set.insert (bindName b) visited
-             direct = Set.unions [ case Map.lookup fv traitEnv of
-                                     Just effects -> effects
-                                     Nothing      -> Set.empty
-                                 | fv <- Set.toList innerFVs ]
-             worldEffs = inferWorldEffects tainted (bindBody b)
-             transitive = inferTransitive traitEnv bindingMap tainted visited' innerFVs
-         in Set.unions [direct, worldEffs, transitive]
-       | b <- toFollow ]
-
-formatEffects :: Effects -> Text
-formatEffects es
-  | Set.null es = "[]"
-  | otherwise   = "[" <> T.intercalate ", " (Set.toList es) <> "]"
 
 -- | Apply a lambda by binding its parameter to the argument (the general
 -- case of reduceApp).
