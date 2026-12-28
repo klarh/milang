@@ -1,0 +1,12 @@
+1
+Ok (value = 0)
+Ok (value = [])
+file 0 dir 1 link 0
+Ok (value = [b.txt, ln])
+size 6 file 1 dir 0 link 0
+size 6 file 1 dir 0 link 1
+size 5 file 0 dir 0 link 1
+Ok (value = b.txt)
+Err
+error
+0

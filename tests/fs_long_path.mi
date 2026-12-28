@@ -1,0 +1,36 @@
+-- fs.read.list/stat/lstat/link and fs.write.mkdir on a path longer than one
+-- system call takes (4,096 bytes on Linux): reached a folder at a time (#32)
+{charAt} = import "std/string"
+hex s = fold (\acc i -> acc + digit (byte s i / 16) + digit (byte s i % 16)) "" (range 0 (len s))
+byte s i = default 0 (byteAt s i)
+digit n = charAt "0123456789abcdef" n -> Just c = c; Nothing = "?"
+-- 25 folders of 200 bytes each, one inside the other
+segment = join "" (map (\_ -> "d") (range 0 200))
+deepen p n = if (n == 0) p (deepen (p + "/" + segment) (n - 1))
+showKind r = r -> Ok = "file " + toString r.value.isFile + " dir " + toString r.value.isDir + " link " + toString r.value.isLink; Err = "error"
+showStat r = r -> Ok = "size " + toString r.value.size + " file " + toString r.value.isFile + " dir " + toString r.value.isDir + " link " + toString r.value.isLink; Err = "error"
+-- (Windows has limits of its own, not lifted here)
+onWindows getEnv = (getEnv "OS") -> Just v = v == "Windows_NT"; _ = 0
+
+main world =
+  if (onWindows world.getEnv) (world.io.println "skipped on Windows") (check world)
+  0
+
+check world =
+  dir = "_fs_long_path_" + hex (world.random.bytes 6)
+  deep = deepen dir 25
+  world.io.println (toString (len deep > 5000))
+  world.io.println (toString (world.fs.write.mkdir deep))
+  world.io.println (toString (world.fs.read.list deep))
+  world.io.println (showKind (world.fs.read.stat deep))
+  -- (a file and a link at the bottom, made a folder at a time by the shell)
+  world.process.run (cmd = "sh"; args = ["-c", "for d in $(echo \"$1\" | tr / ' '); do cd -P \"$d\" || exit 1; done; echo hello > b.txt; ln -s b.txt ln", "sh", deep])
+  world.io.println (toString (world.fs.read.list deep))
+  world.io.println (showStat (world.fs.read.stat (deep + "/b.txt")))
+  world.io.println (showStat (world.fs.read.stat (deep + "/ln")))
+  world.io.println (showStat (world.fs.read.lstat (deep + "/ln")))
+  world.io.println (toString (world.fs.read.link (deep + "/ln")))
+  world.io.println (tag (world.fs.read.link (deep + "/b.txt")))
+  world.io.println (showKind (world.fs.read.stat (deep + "/missing")))
+  world.process.run (cmd = "rm"; args = ["-rf", dir])
+  world.io.println (toString (world.fs.read.exists dir))

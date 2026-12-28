@@ -30,6 +30,7 @@ BOOLEAN NTAPI SystemFunction036(PVOID buffer, ULONG len);
 #include <dirent.h>
 #include <stdio.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/wait.h>
@@ -107,6 +108,71 @@ static void milang_sys_reason(int code, char *buf, int cap) {
   snprintf(buf, (size_t)cap, "%s", strerror(code));
 }
 
+#ifndef _WIN32
+/* A path too long for one system call (ENAMETOOLONG: Linux takes at most
+ * 4,096 bytes) is still reached the way find and du reach it: the folders
+ * on the way are opened a few at a time, each relative to the one before,
+ * and the last part is given relative to the last of them. Each step is
+ * resolved as the whole path would be (links followed, .. by the kernel).
+ * On success: 0, *dirfd is a folder to close (or AT_FDCWD), and *rest (in
+ * *buf, to free) is relative to it. Otherwise an errno code. */
+/* (half of what one call takes: 2,048 bytes on Linux, 512 on macOS) */
+#ifdef PATH_MAX
+#define MILANG_SYS_AT_STEP (PATH_MAX / 2)
+#else
+#define MILANG_SYS_AT_STEP 512
+#endif
+static int milang_sys_at(const char *path, int *dirfd, const char **rest, char **buf) {
+  size_t n = strlen(path);
+  char *p = (char *)malloc(n + 1);
+  if (!p) return ENOMEM;
+  memcpy(p, path, n + 1);
+  int fd = AT_FDCWD;
+  char *r = p;
+  if (*r == '/') {
+    fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) { int e = errno; free(p); return e; }
+    while (*r == '/') r++;
+  }
+  while (strlen(r) >= MILANG_SYS_AT_STEP) {
+    /* the last separator in the first step's worth of the path */
+    char *cut = NULL;
+    for (char *q = r; q < r + MILANG_SYS_AT_STEP; q++) if (*q == '/') cut = q;
+    if (!cut) { if (fd != AT_FDCWD) close(fd); free(p); return ENAMETOOLONG; }
+    *cut = 0;
+    int next = openat(fd, r, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int e = errno;
+    if (fd != AT_FDCWD) close(fd);
+    if (next < 0) { free(p); return e; }
+    fd = next;
+    r = cut + 1;
+    while (*r == '/') r++;
+  }
+  *dirfd = fd;
+  *rest = *r ? r : ".";
+  *buf = p;
+  return 0;
+}
+static void milang_sys_at_done(int dirfd, char *buf) {
+  if (dirfd != AT_FDCWD) close(dirfd);
+  free(buf);
+}
+
+/* stat (follow) or lstat (not), of a path of any length. 0, or -1 with errno */
+static int milang_sys_lstat_any(const char *path, int follow, struct stat *s) {
+  if ((follow ? stat(path, s) : lstat(path, s)) == 0) return 0;
+  if (errno != ENAMETOOLONG) return -1;
+  int fd; const char *rest; char *buf;
+  int e = milang_sys_at(path, &fd, &rest, &buf);
+  if (e) { errno = e; return -1; }
+  int r = fstatat(fd, rest, s, follow ? 0 : AT_SYMLINK_NOFOLLOW);
+  e = errno;
+  milang_sys_at_done(fd, buf);
+  errno = e;
+  return r;
+}
+#endif
+
 /* What stat and lstat tell of a path */
 typedef struct {
   int64_t size, inode, nlink, dev, blocks, mode, uid, gid;
@@ -155,9 +221,9 @@ static int milang_sys_stat2(const char *path, int follow, milang_sys_statbuf *st
   return 0;
 #else
   struct stat s;
-  if (lstat(path, &s) != 0) return milang_sys_errno();
+  if (milang_sys_lstat_any(path, 0, &s) != 0) return milang_sys_errno();
   st->link = S_ISLNK(s.st_mode);
-  if (follow && st->link && stat(path, &s) != 0) return milang_sys_errno();
+  if (follow && st->link && milang_sys_lstat_any(path, 1, &s) != 0) return milang_sys_errno();
   st->kind = S_ISDIR(s.st_mode) ? 2 : S_ISREG(s.st_mode) ? 1 : S_ISLNK(s.st_mode) ? 4 : 3;
   st->size = (int64_t)s.st_size;
   st->inode = (int64_t)s.st_ino;
@@ -217,6 +283,12 @@ static int milang_sys_readlink(const char *path, char *buf, int cap) {
   return n;
 #else
   ssize_t n = readlink(path, buf, (size_t)cap - 1);
+  if (n < 0 && errno == ENAMETOOLONG) {
+    int fd; const char *rest; char *pbuf;
+    if (milang_sys_at(path, &fd, &rest, &pbuf) != 0) return -1;
+    n = readlinkat(fd, rest, buf, (size_t)cap - 1);
+    milang_sys_at_done(fd, pbuf);
+  }
   if (n < 0 || n >= cap - 1) return -1;
   buf[n] = 0;
   return (int)n;
@@ -227,7 +299,16 @@ static int milang_sys_mkdir1(const char *path) {
 #ifdef _WIN32
   return _mkdir(path);
 #else
-  return mkdir(path, 0777);
+  if (mkdir(path, 0777) == 0) return 0;
+  if (errno != ENAMETOOLONG) return -1;
+  int fd; const char *rest; char *buf;
+  int e = milang_sys_at(path, &fd, &rest, &buf);
+  if (e) { errno = e; return -1; }
+  int r = mkdirat(fd, rest, 0777);
+  e = errno;
+  milang_sys_at_done(fd, buf);
+  errno = e;
+  return r;
 #endif
 }
 
@@ -280,6 +361,17 @@ static char **milang_sys_list_dir(const char *path, int *count, int *err) {
     const char *nm = fd.cFileName;
 #else
   DIR *d = opendir(path);
+  if (!d && errno == ENAMETOOLONG) {
+    int fd, e; const char *rest; char *pbuf;
+    if ((e = milang_sys_at(path, &fd, &rest, &pbuf)) != 0) errno = e;
+    else {
+      int dfd = openat(fd, rest, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+      e = errno;
+      milang_sys_at_done(fd, pbuf);
+      if (dfd < 0) errno = e;
+      else if (!(d = fdopendir(dfd))) { e = errno; close(dfd); errno = e; }
+    }
+  }
   if (!d) { *err = milang_sys_errno(); free(names); return NULL; }
   struct dirent *ent;
   while ((ent = readdir(d)) != NULL) {
