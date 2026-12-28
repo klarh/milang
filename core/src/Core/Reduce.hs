@@ -909,12 +909,18 @@ evalBindings d env bindings =
             -- come after &&'s definition)
             -- (and constructor tags of record literals: `Cons {a = 1} t`
             -- needs Cons's definition to read the braces as its argument)
-            refs = let e = wrapLambda (bindParams b) (bindBody b)
-                   in Set.unions [exprFreeVars e, exprOpNames e, exprRecordTags e]
+            e = wrapLambda (bindParams b) (bindBody b)
+            refs = Set.unions [exprFreeVars e, exprOpNames e, exprRecordTags e]
+            -- (and a builtin operator the bindings extend, used infix:
+            -- ad u v = u + v comes after this level's (+), or its + is
+            -- the primitive. Not for the operators' own definitions, which
+            -- use each other's primitives: x + b.x in (+) is no cycle)
+            opRefs = if name `elem` openOperators then Set.empty
+                     else Set.intersection (Set.fromList openOperators) (allOpNames e)
             -- Self-references: always include (for self-recursion)
             selfRef = if name `Set.member` refs then Set.singleton name else Set.empty
             -- Cross-references: only to names NOT in parent scope or builtins
-            crossRefs = Set.intersection newOnlyNames (Set.delete name refs)
+            crossRefs = Set.intersection newOnlyNames (Set.delete name (Set.union refs opRefs))
         in Set.toList (Set.union selfRef crossRefs)
       nodes = [ (b, bindName b, depsOf b) | b <- merged ]
       sccs = stronglyConnComp nodes
@@ -4174,6 +4180,14 @@ exprRecordTags ex = case ex of
 
 -- | Operators used infix that are defined as functions (&&, |>, ...);
 -- exprFreeVars does not include them.
+-- | Every operator an expression uses infix, builtin ones too (not a
+-- module's: its code keeps the operators it was written with)
+allOpNames :: Expr -> Set.Set Text
+allOpNames ex = case ex of
+  BinOp op l r -> Set.insert op (Set.union (allOpNames l) (allOpNames r))
+  Namespace _ -> Set.empty
+  _ -> Set.unions (map allOpNames (exprChildren ex))
+
 exprOpNames :: Expr -> Set.Set Text
 exprOpNames ex = case ex of
   BinOp op l r | op `notElem` binopNames -> Set.insert op (Set.union (exprOpNames l) (exprOpNames r))
