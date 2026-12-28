@@ -1,0 +1,17 @@
+-- reflect inlines every helper a function calls, large ones from another
+-- module too (an ordinary call of unknown arguments leaves those as calls)
+b = import "lib/reflect_big.mi"
+white s = b.lit s (r = 1.0; g = 1.0; b = 1.0)
+-- (whether code calls anything by a field of a record from outside)
+callsOut ast = tag ast ->
+  "Access" = tag ast.expr == "Var" && ast.expr.name == "b"
+  "Lam" = callsOut ast.body
+  "App" = callsOut ast.fn || callsOut ast.arg
+  "With" = callsOut ast.body || any (\x -> callsOut x.val) ast.bindings
+  _ = 0
+main world =
+  r = reflect white
+  world.io.println (toString (fieldNames r.env))
+  world.io.println (toString (callsOut r.code))
+  s = (normal = (x = 0.0; y = 0.0; z = 1.0); lightDir = (x = 0.0; y = 0.0; z = 0.0 - 1.0); ambient = 0.2; lightColor = (r = 0.4; g = 0.4; b = 0.4))
+  world.io.println (toString (($r.code) s).r)

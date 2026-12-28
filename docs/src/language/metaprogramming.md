@@ -168,7 +168,10 @@ main world =
 
 `poly 2.0` reflects with `scale`, `sq` and `a` already inlined. In the
 second function, `n` is only known at run time, so its value is in `env`, and
-`fact` is recursive, so its reduced definition is in `defs`.
+`fact` is recursive, so its reduced definition is in `defs`. Every helper is
+inlined, however large and from whatever module: an ordinary call leaves a
+large function of unknown arguments as a call, but code given to another
+language can only call what it has.
 
 A library that runs the code elsewhere and gets back the fields of a record
 it made (`V x y`, as `V` in a quoted call, or as a `Rec (tag = "V"; ...)`

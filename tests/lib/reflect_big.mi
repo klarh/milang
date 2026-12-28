@@ -1,0 +1,6 @@
+-- (a helper too large to be inlined into an ordinary call of unknown
+-- arguments)
+lit s rgb =
+  d = 0.0 - (s.normal.x * s.lightDir.x + s.normal.y * s.lightDir.y + s.normal.z * s.lightDir.z)
+  k = if (d > 0.0) d 0.0
+  (r = rgb.r * (s.ambient + k * s.lightColor.r); g = rgb.g * (s.ambient + k * s.lightColor.g); b = rgb.b * (s.ambient + k * s.lightColor.b))
