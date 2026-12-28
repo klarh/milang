@@ -4,21 +4,15 @@
 
 Milang is a minimalist functional programming language with zero keywords. The compiler is written in Haskell, compiles Milang source (`.mi` files) to C via partial evaluation, then invokes `gcc`. Everything that looks like a keyword (`if`, `true`, `import`) is actually a function defined in the prelude.
 
-## Implementations
+## Implementation
 
-There are two Haskell implementations:
-
-- **`core/`** — The main implementation. Uses a unified "reduce-and-leave-residuals" architecture where parsing, type checking, trait checking, and code generation all share one partial evaluator. This is what `make` builds and `./milang` points to.
-- **`hs/`** — The original reference implementation with separate passes for each compilation phase. Kept for comparison; build with `make test-hs`.
-
-Both produce identical output on all 67 tests.
+The compiler is in **`core/`**. It uses a unified "reduce-and-leave-residuals" architecture where parsing, type checking, trait checking, and code generation all share one partial evaluator. This is what `make` builds and `./milang` points to. (An earlier reference implementation with separate passes, `hs/`, has been removed.)
 
 ## Build & Run
 
 ```bash
 make          # build core compiler, symlink ./milang in repo root
 make test     # build then run all tests in parallel
-make test-hs  # build and test the hs reference implementation
 make clean    # remove build artifacts
 ```
 
@@ -72,18 +66,6 @@ Key modules in `core/src/Core/`:
 | `CHeader.hs` | Parses C `.h` files for FFI function signatures |
 
 `Main.hs` wires the pipeline and implements CLI commands, import resolution, and the REPL.
-
-## hs Reference Implementation
-
-The hs compiler lives in `hs/` with separate modules for each pass:
-
-| Module | Role |
-|--------|------|
-| `Syntax.hs` | AST with optional type/trait/doc annotations per binding |
-| `Reduce.hs` | Partial evaluator (values only) |
-| `TypeCheck.hs` | Pre/post-reduction type inference and checking |
-| `TraitCheck.hs` | Capability/effect validation |
-| `Codegen.hs` | C code generation |
 
 ## Test Conventions
 

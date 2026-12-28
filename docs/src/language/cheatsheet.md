@@ -340,8 +340,8 @@ f #param = $param       -- auto-quote param: compiler quotes arg at call site
 - `setField r name val` — return new record with field set
 
 ### Utility
-- `id x` / `const x y` / `flip f x y`
-- `abs x` / `min a b` / `max a b`
+- `abs x`
+- `min a b` / `max a b` — in `std/math` (`{min; max} = import "std/math"`)
 
 ## Compiler Modes
 
