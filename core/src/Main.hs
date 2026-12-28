@@ -25,7 +25,7 @@ import qualified Data.Set as Set
 import qualified Data.Map.Strict as Map
 import Data.IORef
 import Data.Maybe (isJust)
-import System.IO.Unsafe (unsafePerformIO)
+import System.IO.Unsafe (unsafePerformIO, unsafeInterleaveIO)
 import Data.List (nub, isPrefixOf, isInfixOf, sort, sortOn, intercalate)
 import Control.Exception (catch, IOException, throwIO)
 import Data.Aeson.Encode.Pretty (encodePretty)
@@ -387,9 +387,11 @@ main = do
         _ -> nativeTarget
   -- (set before anything is loaded: see currentTarget)
   writeIORef targetRef (toTarget tgt)
-  cc <- resolveCC (case optCC gopts of
+  -- (looked for when first used: interpreting a program that calls no C,
+  -- formatting or docs need none)
+  cc <- unsafeInterleaveIO (resolveCC (case optCC gopts of
     Nothing | isWeb (toTarget tgt) -> Just "emcc"
-    other -> other)
+    other -> other))
   case optCommand gopts of
     CmdRun opts
       | runInterpret opts, isWeb (toTarget tgt) -> do
