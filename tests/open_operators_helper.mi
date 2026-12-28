@@ -1,0 +1,14 @@
+-- An operator extended for records (untagged, as vectors are), used in
+-- helpers: the helpers come after the extension, wherever it is written,
+-- and numbers still use the primitive
+scaled v k = v * k
+added u v = u + v
+(*) a b = a ->
+  {x; y} = (x = x * b; y = y * b)
+(+) a b = a ->
+  {x; y} = (x = x + b.x; y = y + b.y)
+main world =
+  _ = world.io.println (added (x = 1.0; y = 2.0) (x = 3.0; y = 4.0))
+  _ = world.io.println (scaled (x = 1.0; y = 2.0) 3.0)
+  _ = world.io.println (scaled 2.0 3.0)
+  world.io.println (added (len world.argv) 1)
