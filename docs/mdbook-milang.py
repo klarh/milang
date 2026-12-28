@@ -2,7 +2,9 @@
 """mdBook preprocessor that runs milang code blocks and appends output.
 
 Code blocks tagged with `milang,run` are executed via `./milang run` and
-the output is appended in a subsequent ``` block.
+the output is appended in a subsequent ``` block. Blocks tagged
+`milang,error` are programs the compiler refuses: its message is appended
+the same way (tests/run.py --docs checks that they are refused).
 
 Usage in markdown:
     ```milang,run
@@ -33,7 +35,7 @@ MILANG_BIN = os.environ.get("MILANG_BIN", os.path.join(os.path.dirname(__file__)
 TIMEOUT = 10
 
 FENCE_RE = re.compile(
-    r"```milang,run\s*\n(.*?)```",
+    r"```milang,(?:run|error)\s*\n(.*?)```",
     re.DOTALL,
 )
 
@@ -50,7 +52,7 @@ def run_snippet(code: str) -> str:
             output = result.stdout.strip()
             if result.returncode != 0 and result.stderr.strip():
                 output = result.stderr.strip() if not output else output
-            return output
+            return output.replace(f.name, "example.mi")
         except subprocess.TimeoutExpired:
             return "-- (timed out)"
         finally:
