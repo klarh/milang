@@ -245,16 +245,13 @@ sanitizeName t = case T.unpack t of
   s  -> let name = concatMap sanitizeChar s
         in if name `Set.member` cReservedWords then "_mi_" ++ name else name
   where
+    -- (one name for each: _ is __, and any other character not a letter
+    -- or digit _<its code>_, so - is not _, nor x' x_q)
     sanitizeChar c
       | c >= 'a' && c <= 'z' = [c]
       | c >= 'A' && c <= 'Z' = [c]
       | c >= '0' && c <= '9' = [c]
-      | c == '_' = [c]
-      | c == '#' = "_hash_"
-      | c == '\'' = "_q"
-      | c == '!' = "_bang"
-      | c == '?' = "_p"
-      | c == '-' = "_"
+      | c == '_' = "__"
       | otherwise = "_" ++ show (fromEnum c) ++ "_"
 
 -- | C reserved words that cannot be used as identifiers
