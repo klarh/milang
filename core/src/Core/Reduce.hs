@@ -60,6 +60,9 @@ data Env = Env
                                         -- bound): for compiles
   , envWorld :: [[Text]]                -- the world's capabilities on the
                                         -- target compiled for (compiles)
+  , envReflect :: !Bool                 -- reducing a function for reflect:
+                                        -- every helper it calls is inlined,
+                                        -- whatever its size
   } deriving (Show)
 
 data Warning
@@ -70,7 +73,7 @@ data Warning
 
 emptyEnv :: Env
 emptyEnv = Env Map.empty Set.empty Set.empty Set.empty Map.empty Map.empty [] Map.empty False Nothing Set.empty Set.empty
-               (map fst worldCapabilities)
+               (map fst worldCapabilities) False
 
 -- | Initial env with Builtin entries for all builtin names.
 -- When the prelude is evaluated, its definitions override these entries.
@@ -646,7 +649,7 @@ reduceD d env (App f x) =
           -- to an argument not known at compile time stays a call: inlining
           -- would copy its whole body into every call site for no folding.
           -- Lambda arguments still inline (specialising on them pays off).
-          Lam _ _ | isNamedFn env f, not (isConcrete xr), sizeExceeds maxInlineSize f' ->
+          Lam _ _ | not (envReflect env), isNamedFn env f, not (isConcrete xr), sizeExceeds maxInlineSize f' ->
             App f xr
           Lam _ _ -> let x' = case x of
                            Lam _ _ -> xr
@@ -1326,9 +1329,12 @@ reduceApp _ _ f x = App f x
 
 -- | reflect's result for a reduced value (see reduceD): the function as
 -- quoted code, with a record of its free names' values (env) and the
--- quoted definitions of the functions it calls by name (defs)
+-- quoted definitions of the functions it calls by name (defs). The
+-- function is reduced again with every helper it calls inlined, large
+-- ones too (a call left for its size elsewhere): code given to a GPU or
+-- another language can only call what it has.
 reflectFn :: Int -> Env -> Expr -> Expr
-reflectFn d env v = case known v of
+reflectFn d env0 v = case known v of
   Just fn ->
     let (defs, rt0) = walk Set.empty [] [] (Set.toList (exprFreeVars fn))
         -- (and the constructors of the records the code makes, which
@@ -1345,9 +1351,10 @@ reflectFn d env v = case known v of
   Nothing | Name _ <- v -> App (Builtin "reflect") v
           | otherwise -> Error "reflect needs a function known at compile time"
   where
+    env = env0 { envReflect = True }
     -- (a name of a known function, as a recursive one stays, is that function)
     known e = case e of
-      Lam _ _ -> Just e
+      Lam _ _ -> Just (reduceD d env e)
       Name n | Just l@(Lam _ _) <- envLookup n env -> Just (reduceD d env l)
       -- (a known function given some of its arguments, as a call left
       -- for its size is: the function of the rest)
