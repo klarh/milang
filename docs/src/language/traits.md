@@ -71,17 +71,26 @@ add a b = a + b
 
 ## Current Status
 
-Trait annotations are parsed, stored, and **enforced** by the compiler. The compiler performs taint analysis: it tracks the `world` value and any names that transitively reference it (via aliasing or closures), then infers the effect set of every binding. If a function's inferred effects are not a subset of its declared traits, the compiler emits an error.
+Trait annotations are parsed, stored, and **enforced** by the compiler: it
+infers the effects of every binding from its uses of `world`, and a function
+whose inferred effects are not a subset of its declared traits is a compile
+error.
 
-**Functions without a `:~` annotation are assumed pure** (`:~ []`). This means any function that performs IO must declare its effects. The only exception is `main`, which is implicitly granted all capabilities.
-
-For example, declaring `:~ []` (pure) but calling `world.io.println` inside the body is a compile error — and so is omitting the annotation entirely:
+**A function without a `:~` annotation has its effects inferred**, as its
+type is: it is not checked, and its callers take on what it does. An
+annotation is a promise the compiler holds the function to. `main` holds
+every capability (unless it is annotated too, which limits the whole
+program).
 
 ```milang
--- This is an error: no annotation, so assumed pure, but uses console
-helper world = world.io.println "oops"
-
--- Fix: add trait annotation
-helper :~ [console]
+-- Inferred: uses the console, and its callers do too
 helper world = world.io.println "ok"
+
+-- Declared pure, but uses the console: a compile error
+quiet :~ []
+quiet world = world.io.println "oops"
 ```
+
+The check follows `world` by its name, as a function's parameter or bound
+to part of it; a capability passed under another name (`greet io =
+io.println "hi"`) is not yet followed into the function.
