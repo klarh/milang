@@ -17,7 +17,7 @@ This page collects practical tips for building Milang programs and the documenta
   - `milang reduce --no-reduce file.mi` — show parsed AST before reduction (formerly `dump`)
   - `milang reduce --no-prelude file.mi` — reduce without prelude injection (formerly `raw-reduce`)
   - `milang reduce --json file.mi` — output structured JSON IR for use in external backends
-  - `milang doc file.mi -o file.md` — Markdown reference docs from `:?` annotations and `--` comments
+  - `milang doc file.mi -o file.md` — Markdown reference docs from `:?` annotations and `--` comments; comment lines indented past the `--` become code blocks (so an indented continuation of prose does too: see [Generating Reference Docs](../language/docs.md#generating-reference-docs-milang-doc))
   - `milang fmt -w file.mi ...` — format files in place (see below)
   - `milang lsp` — language server for editors (see below)
   - `milang pin file.mi` — add sha256 pins to URL imports

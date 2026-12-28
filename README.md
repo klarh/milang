@@ -135,9 +135,10 @@ main world =
 ## Repository Layout
 
 ```
-core/       Main compiler (Haskell, unified partial-evaluator architecture)
-hs/         Reference implementation (separate passes; kept for comparison)
-tests/      71 test programs covering language features
+core/       The compiler (Haskell, unified partial-evaluator architecture),
+            its C runtime, and the std modules
+tests/      Test programs (tests/*.mi, with their expected output or errors)
+            and the checks `make test` runs
 docs/       mdBook source for the documentation site
 ```
 
