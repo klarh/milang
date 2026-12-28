@@ -18,7 +18,7 @@ main world =
 | Path | Description |
 |------|-------------|
 | `world.io` | Console IO (println, print, eprintln, eprint, readLine, readAll) |
-| `world.fs.read` | Read-only filesystem (file, exists, list, stat) |
+| `world.fs.read` | Read-only filesystem (file, exists, list, stat, lstat, link) |
 | `world.fs.write` | Write filesystem (file, append, remove, mkdir) |
 | `world.fs` | Full filesystem access (read + write) |
 | `world.process` | Process execution and exit |
@@ -76,14 +76,35 @@ exists = world.fs.read.exists "data.txt"     -- 1 or 0
 world.fs.write.remove "tmp.txt"              -- Ok 0 / Err msg (a file or an empty directory)
 world.fs.write.mkdir "out/logs"              -- Ok 0 / Err msg (creates parents; Ok if it exists)
 names = world.fs.read.list "src"             -- Ok [names] / Err msg (sorted, no . or ..)
-info = world.fs.read.stat "data.txt"         -- Ok {size; isFile; isDir; mtime} / Err msg
+info = world.fs.read.stat "data.txt"         -- Ok {size; isFile; isDir; mtime; isLink; ...} / Err msg
+info = world.fs.read.lstat "current"         -- the same, of a symbolic link itself
 target = world.fs.read.link "current"        -- Ok target / Err msg (not a symbolic link)
 ```
 
-`stat` gives the size in bytes, `isFile` and `isDir` as `1`/`0`, and the
-modification time `mtime` in seconds since the Unix epoch (a Float). It
-follows symbolic links (it describes what a link points to); `link` tells a
-link from anything else, giving the target as written in the link.
+An `Err`'s message says what failed, on which path, and why, in the
+system's words: `Cannot list directory: logs: Permission denied`.
+Reading a directory as a file is an `Err` (`...: Is a directory`).
+
+`stat` gives:
+
+| Field | Meaning |
+|---|---|
+| `size` | Length in bytes |
+| `isFile`, `isDir` | `1` or `0` |
+| `mtime` | Modification time, in seconds since the Unix epoch (a Float) |
+| `isLink` | `1` if the path itself is a symbolic link |
+| `inode`, `dev` | The file's number and its filesystem's: together they name a file, so hard links to one file have the same pair |
+| `nlink` | How many hard links the file has |
+| `blocks` | Space on disk, in 512-byte blocks (a sparse file may take less than its size) |
+| `mode` | Permission bits: `rw-r--r--` (octal 644) is `420` |
+| `uid`, `gid` | Owner and group (`0` on Windows) |
+
+`stat` follows a symbolic link: it describes what the link points to (and
+is an `Err` for a link to nothing), with `isLink` saying the path was a
+link. `lstat` describes the link itself, without following it (`isFile`
+and `isDir` are `0` for a link). `link` gives a link's target as written in
+it. On Windows, `inode` is the file index, `dev` the volume's serial
+number, and `mode` comes from the read-only attribute.
 
 ```milang
 showFile io fs path = (fs.file path) -> Ok {value} = io.println value; Err {msg} = io.eprintln msg

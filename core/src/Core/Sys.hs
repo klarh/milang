@@ -4,7 +4,7 @@
 -- cbits/milang_prim.c), so compiled and interpreted programs agree.
 module Core.Sys
   ( sysTimeNow, sysTimeMonotonic, sysSleep
-  , sysRandomBytes, sysStat, sysReadLink, sysMkdirs, sysListDir, sysRun
+  , sysRandomBytes, sysStat, sysStat2, StatInfo(..), sysReason, sysReadLink, sysMkdirs, sysListDir, sysRun
   , SysRead(..), sysSpawn, sysProcWrite, sysProcRead, sysProcCloseInput, sysProcWait, sysProcKill
   ) where
 
@@ -13,7 +13,7 @@ import Data.Int (Int64)
 import Foreign.C.String (CString, peekCString)
 import Foreign.C.Types (CDouble(..), CInt(..), CSize(..), CLLong(..))
 import Foreign.Marshal.Alloc (alloca, allocaBytes, free)
-import Foreign.Marshal.Array (withArray0)
+import Foreign.Marshal.Array (withArray0, allocaArray, peekArray)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (peek)
 import Data.Word (Word8)
@@ -25,7 +25,9 @@ foreign import ccall unsafe "milang_random_bytes" c_random_bytes :: Ptr Word8 ->
 foreign import ccall unsafe "milang_stat" c_stat :: CString -> Ptr Int64 -> Ptr CInt -> Ptr CDouble -> IO CInt
 foreign import ccall unsafe "milang_readlink" c_readlink :: CString -> CString -> CInt -> IO CInt
 foreign import ccall unsafe "milang_mkdirs" c_mkdirs :: CString -> IO CInt
-foreign import ccall unsafe "milang_list_dir" c_list_dir :: CString -> Ptr CInt -> IO CString
+foreign import ccall unsafe "milang_list_dir" c_list_dir :: CString -> Ptr CInt -> Ptr CInt -> IO CString
+foreign import ccall unsafe "milang_stat2" c_stat2 :: CString -> CInt -> Ptr Int64 -> Ptr CDouble -> IO CInt
+foreign import ccall unsafe "milang_reason" c_reason :: CInt -> CString -> CInt -> IO ()
 foreign import ccall safe "milang_run" c_run
   :: Ptr CString -> CString -> Ptr CString -> CString -> CSize
   -> Ptr CString -> Ptr CSize -> Ptr CString -> Ptr CSize -> Ptr CInt -> Ptr CString -> IO CInt
@@ -65,6 +67,25 @@ sysStat path = BS.useAsCString path $ \cs ->
       mtime <- peek pMtime
       pure (Just (size, fromIntegral kind, realToFrac mtime))
 
+-- | What stat (following a symbolic link) or lstat tells of a path
+data StatInfo = StatInfo
+  { stSize :: Int64, stKind :: Int  -- ^ 1 file, 2 directory, 3 other, 4 link (not followed)
+  , stLink :: Bool, stInode, stNlink, stDev, stBlocks, stMode, stUid, stGid :: Int64
+  , stMtime :: Double }
+
+-- | stat (True: follows a link) or lstat; Left why not
+sysStat2 :: Bool -> BS.ByteString -> IO (Either String StatInfo)
+sysStat2 follow path = BS.useAsCString path $ \cs -> allocaArray 10 $ \out -> alloca $ \pMtime -> do
+  r <- c_stat2 cs (if follow then 1 else 0) out pMtime
+  if r /= 0 then Left <$> sysReason (fromIntegral r) else do
+    [size, kind, link, ino, nl, dev, blocks, mode, uid, gid] <- peekArray 10 out
+    mtime <- peek pMtime
+    pure (Right (StatInfo size (fromIntegral kind) (link /= 0) ino nl dev blocks mode uid gid (realToFrac mtime)))
+
+-- | The text of an error code (errno's, or a Windows error's)
+sysReason :: Int -> IO String
+sysReason code = allocaBytes 256 $ \buf -> c_reason (fromIntegral code) buf 256 >> peekCString buf
+
 -- | A symbolic link's target (Nothing: not a link)
 sysReadLink :: BS.ByteString -> IO (Maybe BS.ByteString)
 sysReadLink path = BS.useAsCString path $ \cs -> allocaBytes 4096 $ \buf -> do
@@ -74,14 +95,15 @@ sysReadLink path = BS.useAsCString path $ \cs -> allocaBytes 4096 $ \buf -> do
 sysMkdirs :: BS.ByteString -> IO Bool
 sysMkdirs path = BS.useAsCString path $ \cs -> (== 0) <$> c_mkdirs cs
 
-sysListDir :: BS.ByteString -> IO (Maybe [BS.ByteString])
-sysListDir path = BS.useAsCString path $ \cs -> alloca $ \pLen -> do
-  out <- c_list_dir cs pLen
-  if out == nullPtr then pure Nothing else do
+-- | A directory's entries, sorted; Left why not
+sysListDir :: BS.ByteString -> IO (Either String [BS.ByteString])
+sysListDir path = BS.useAsCString path $ \cs -> alloca $ \pLen -> alloca $ \pErr -> do
+  out <- c_list_dir cs pLen pErr
+  if out == nullPtr then Left <$> (peek pErr >>= sysReason . fromIntegral) else do
     len <- peek pLen
     bytes <- BS.packCStringLen (out, fromIntegral len)  -- copies now, before free
     free out
-    pure (Just (filter (not . BS.null) (BS.split 0 bytes)))
+    pure (Right (filter (not . BS.null) (BS.split 0 bytes)))
 
 -- | Run a program directly (no shell): argv (program first), working
 -- directory, extra "NAME=value" environment entries and standard input.

@@ -1,10 +1,14 @@
--- world.time, world.random, fs.read.list/stat/link, fs.write.mkdir, io.readAll
-{charAt} = import "std/string"
+-- world.time, world.random, fs.read.list/stat/lstat/link, fs.write.mkdir, io.readAll
+{charAt; endsWith} = import "std/string"
 hex s = fold (\acc i -> acc + digit (byte s i / 16) + digit (byte s i % 16)) "" (range 0 (len s))
 byte s i = default 0 (byteAt s i)
 digit n = charAt "0123456789abcdef" n -> Just c = c; Nothing = "?"
 showDir r = r -> Ok = "file " + toString r.value.isFile + " dir " + toString r.value.isDir; Err = "error"
 showStat r = r -> Ok = "size " + toString r.value.size + " file " + toString r.value.isFile + " dir " + toString r.value.isDir; Err = "error"
+showLink r = r -> Ok = "link " + toString r.value.isLink + " file " + toString r.value.isFile; Err = "error"
+-- (a hard link: the same file, so the same inode and device, twice linked)
+sameFile a b = a -> Ok = (b -> Ok = toString (a.value.inode == b.value.inode && a.value.dev == b.value.dev) + " nlink " + toString a.value.nlink; Err = "error"); Err = "error"
+whyNot r = r -> Ok = "read"; Err = if (endsWith r.msg "Is a directory") "is a directory" r.msg
 
 main world =
   t0 = world.time.monotonic 0
@@ -26,6 +30,13 @@ main world =
   world.io.println (toString (world.fs.read.link (dir + "/ln")))
   world.io.println (tag (world.fs.read.link (dir + "/b.txt")))
   world.io.println (showStat (world.fs.read.stat (dir + "/ln")))
+  world.io.println (showLink (world.fs.read.stat (dir + "/ln")))
+  world.io.println (showLink (world.fs.read.lstat (dir + "/ln")))
+  world.io.println (showLink (world.fs.read.lstat (dir + "/b.txt")))
+  world.process.run (cmd = "ln"; args = [dir + "/b.txt", dir + "/hard"])
+  world.io.println (sameFile (world.fs.read.stat (dir + "/b.txt")) (world.fs.read.stat (dir + "/hard")))
+  world.io.println (whyNot (world.fs.read.file (dir + "/sub")))
+  world.fs.write.remove (dir + "/hard")
   world.fs.write.remove (dir + "/ln")
   world.fs.write.remove (dir + "/sub/deeper")
   world.fs.write.remove (dir + "/sub")

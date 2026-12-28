@@ -8,6 +8,8 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <stdio.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #ifdef _WIN32
@@ -83,31 +85,99 @@ static int milang_sys_random_bytes(unsigned char *buf, size_t n) {
 #endif
 }
 
-/* kind: 1 = regular file, 2 = directory, 3 = other. 0 on success. */
-static int milang_sys_stat(const char *path, int64_t *size, int *kind, double *mtime) {
+/* Why something failed: a nonzero code, errno's or (with this bit) a
+ * Windows error's, which milang_sys_reason describes. */
+#define MILANG_SYS_WINERR 0x20000000
+static int milang_sys_errno(void) { return errno ? errno : EIO; }
 #ifdef _WIN32
-  /* stat() describes a symbolic link itself: open what it points to */
-  DWORD attrs = GetFileAttributesA(path);
-  if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
-    HANDLE h = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    if (h == INVALID_HANDLE_VALUE) return -1;
-    BY_HANDLE_FILE_INFORMATION fi;
-    BOOL ok = GetFileInformationByHandle(h, &fi);
-    CloseHandle(h);
-    if (!ok) return -1;
-    *size = (int64_t)(((uint64_t)fi.nFileSizeHigh << 32) | fi.nFileSizeLow);
-    *kind = (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 2 : 1;
-    uint64_t t = ((uint64_t)fi.ftLastWriteTime.dwHighDateTime << 32) | fi.ftLastWriteTime.dwLowDateTime;
-    *mtime = (double)((t - 116444736000000000ULL) / 10000000ULL);
-    return 0;
+static int milang_sys_winerr(void) { return MILANG_SYS_WINERR | (int)(GetLastError() & 0xFFFF); }
+#endif
+
+/* The text of an error code, into buf */
+static void milang_sys_reason(int code, char *buf, int cap) {
+#ifdef _WIN32
+  if (code & MILANG_SYS_WINERR) {
+    DWORD n = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL,
+                             (DWORD)(code & ~MILANG_SYS_WINERR), 0, buf, (DWORD)cap, NULL);
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == '.' || buf[n - 1] == ' ')) buf[--n] = 0;
+    if (n == 0) snprintf(buf, (size_t)cap, "Windows error %d", code & ~MILANG_SYS_WINERR);
+    return;
   }
 #endif
-  struct stat st;
-  if (stat(path, &st) != 0) return -1;
-  *size = (int64_t)st.st_size;
-  *kind = (st.st_mode & S_IFMT) == S_IFDIR ? 2 : (st.st_mode & S_IFMT) == S_IFREG ? 1 : 3;
-  *mtime = (double)st.st_mtime;
+  snprintf(buf, (size_t)cap, "%s", strerror(code));
+}
+
+/* What stat and lstat tell of a path */
+typedef struct {
+  int64_t size, inode, nlink, dev, blocks, mode, uid, gid;
+  int kind;      /* 1 regular file, 2 directory, 3 other, 4 symbolic link (not followed) */
+  int link;      /* the path itself is a symbolic link */
+  double mtime;  /* seconds since the Unix epoch */
+} milang_sys_statbuf;
+
+/* stat (follow = 1: what a link points to) or lstat (follow = 0: the link
+ * itself). 0 on success, else an error code. blocks are 512 bytes (on
+ * Windows, the space the file takes, rounded up); mode is the permission
+ * bits (on Windows, made from the read-only attribute); uid and gid are 0
+ * on Windows. */
+static int milang_sys_stat2(const char *path, int follow, milang_sys_statbuf *st) {
+  memset(st, 0, sizeof *st);
+#ifdef _WIN32
+  DWORD attrs = GetFileAttributesA(path);
+  if (attrs == INVALID_FILE_ATTRIBUTES) return milang_sys_winerr();
+  int islink = 0;
+  if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) {
+    WIN32_FIND_DATAA fd;
+    HANDLE fh = FindFirstFileA(path, &fd);
+    if (fh != INVALID_HANDLE_VALUE) { islink = fd.dwReserved0 == 0xA000000CUL; FindClose(fh); }
+  }
+  HANDLE h = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                         FILE_FLAG_BACKUP_SEMANTICS | (follow ? 0 : FILE_FLAG_OPEN_REPARSE_POINT), NULL);
+  if (h == INVALID_HANDLE_VALUE) return milang_sys_winerr();
+  BY_HANDLE_FILE_INFORMATION fi;
+  if (!GetFileInformationByHandle(h, &fi)) { int e = milang_sys_winerr(); CloseHandle(h); return e; }
+  CloseHandle(h);
+  st->link = islink;
+  st->kind = (islink && !follow) ? 4 : (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 2 : 1;
+  st->size = (int64_t)(((uint64_t)fi.nFileSizeHigh << 32) | fi.nFileSizeLow);
+  st->inode = (int64_t)(((uint64_t)fi.nFileIndexHigh << 32) | fi.nFileIndexLow);
+  st->nlink = (int64_t)fi.nNumberOfLinks;
+  st->dev = (int64_t)fi.dwVolumeSerialNumber;
+  uint64_t used = (uint64_t)st->size;
+  if (st->kind == 1) {
+    DWORD hi = 0, lo = GetCompressedFileSizeA(path, &hi);
+    if (lo != INVALID_FILE_SIZE || GetLastError() == NO_ERROR) used = ((uint64_t)hi << 32) | lo;
+  }
+  st->blocks = (int64_t)((used + 511) / 512);
+  st->mode = st->kind == 4 ? 0777 : (fi.dwFileAttributes & FILE_ATTRIBUTE_READONLY) ? 0555 : st->kind == 2 ? 0755 : 0644;
+  uint64_t t = ((uint64_t)fi.ftLastWriteTime.dwHighDateTime << 32) | fi.ftLastWriteTime.dwLowDateTime;
+  st->mtime = (double)((t - 116444736000000000ULL) / 10000000ULL);
+  return 0;
+#else
+  struct stat s;
+  if (lstat(path, &s) != 0) return milang_sys_errno();
+  st->link = S_ISLNK(s.st_mode);
+  if (follow && st->link && stat(path, &s) != 0) return milang_sys_errno();
+  st->kind = S_ISDIR(s.st_mode) ? 2 : S_ISREG(s.st_mode) ? 1 : S_ISLNK(s.st_mode) ? 4 : 3;
+  st->size = (int64_t)s.st_size;
+  st->inode = (int64_t)s.st_ino;
+  st->nlink = (int64_t)s.st_nlink;
+  st->dev = (int64_t)s.st_dev;
+  st->blocks = (int64_t)s.st_blocks;
+  st->mode = (int64_t)(s.st_mode & 07777);
+  st->uid = (int64_t)s.st_uid;
+  st->gid = (int64_t)s.st_gid;
+  st->mtime = (double)s.st_mtime;
+  return 0;
+#endif
+}
+
+/* kind: 1 = regular file, 2 = directory, 3 = other. 0 on success. */
+static int milang_sys_stat(const char *path, int64_t *size, int *kind, double *mtime) {
+  milang_sys_statbuf st;
+  int e = milang_sys_stat2(path, 1, &st);
+  if (e) return e;
+  *size = st.size; *kind = st.kind; *mtime = st.mtime;
   return 0;
 }
 
@@ -192,10 +262,11 @@ static int milang_sys_cmp_names(const void *a, const void *b) {
 /* The entries of a directory (without . and ..), sorted bytewise.
  * Returns a malloc'd array of malloc'd names and sets *count, or NULL on
  * error.  Free with milang_sys_free_names. */
-static char **milang_sys_list_dir(const char *path, int *count) {
+static char **milang_sys_list_dir(const char *path, int *count, int *err) {
   int n = 0, cap = 16;
   char **names = (char **)malloc(cap * sizeof(char *));
-  if (!names) return NULL;
+  *err = 0;
+  if (!names) { *err = ENOMEM; return NULL; }
 #ifdef _WIN32
   size_t plen = strlen(path);
   char *pat = (char *)malloc(plen + 3);
@@ -204,12 +275,12 @@ static char **milang_sys_list_dir(const char *path, int *count) {
   WIN32_FIND_DATAA fd;
   HANDLE h = FindFirstFileA(pat, &fd);
   free(pat);
-  if (h == INVALID_HANDLE_VALUE) { free(names); return NULL; }
+  if (h == INVALID_HANDLE_VALUE) { *err = milang_sys_winerr(); free(names); return NULL; }
   do {
     const char *nm = fd.cFileName;
 #else
   DIR *d = opendir(path);
-  if (!d) { free(names); return NULL; }
+  if (!d) { *err = milang_sys_errno(); free(names); return NULL; }
   struct dirent *ent;
   while ((ent = readdir(d)) != NULL) {
     const char *nm = ent->d_name;

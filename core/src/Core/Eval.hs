@@ -52,6 +52,8 @@ import Foreign.Ptr (nullPtr)
 
 import Core.Prim
 import Core.Sys
+import GHC.IO.Exception (IOException(..), IOErrorType(..))
+import Foreign.C.Error (Errno(..), eNOENT, eACCES, eISDIR)
 import Core.Syntax
 import Core.Value
 
@@ -479,6 +481,40 @@ expectStr fn v0 = do
     VStr s -> pure s
     _ -> failV (T.concat ["type error: ", fn, " expects a String, got ", typeName v])
 
+-- | fs.read.stat (following a symbolic link) and fs.read.lstat
+statFn :: Bool -> BS.ByteString -> Value -> IO Value
+statFn follow name p = do
+  path <- expectStr (TE.decodeUtf8 ("fs.read." <> name)) p
+  r <- sysStat2 follow path
+  pure $ case r of
+    Left why -> mkErr ("Cannot " <> name <> ": " <> path <> ": " <> reasonBytes why)
+    Right st -> mkOk (VRec ""
+      [ ("size", VInt (fromIntegral (stSize st)))
+      , ("isFile", flag (stKind st == 1))
+      , ("isDir", flag (stKind st == 2))
+      , ("mtime", VFloat (stMtime st))
+      , ("isLink", flag (stLink st))
+      , ("inode", int stInode), ("nlink", int stNlink), ("dev", int stDev), ("blocks", int stBlocks)
+      , ("mode", int stMode), ("uid", int stUid), ("gid", int stGid) ])
+      where int f = VInt (fromIntegral (f st))
+  where flag b = VInt (if b then 1 else 0)
+
+-- | Why a file could not be read, as the C runtime says it (strerror)
+ioReason :: IOException -> IO String
+ioReason e = case ioe_errno e of
+  Just n -> sysReason (fromIntegral n)
+  Nothing -> case ioe_type e of
+    NoSuchThing -> errnoReason eNOENT
+    PermissionDenied -> errnoReason eACCES
+    InappropriateType -> errnoReason eISDIR
+    _ -> pure (ioe_description e)
+
+errnoReason :: Errno -> IO String
+errnoReason (Errno n) = sysReason (fromIntegral n)
+
+reasonBytes :: String -> BS.ByteString
+reasonBytes = TE.encodeUtf8 . T.pack
+
 pathOf :: BS.ByteString -> FilePath
 pathOf = T.unpack . TE.decodeUtf8With TEE.lenientDecode
 
@@ -686,10 +722,13 @@ buildWorld argv = world
       [ ("read", VRec "_fs_read_"
           [ ("file", ioFn "fs.read.file" $ \p -> do
                 path <- expectStr "fs.read.file" p
-                r <- try (BS.readFile (pathOf path))
-                pure $ case r of
-                  Right s -> mkOk (VStr s)
-                  Left (_ :: IOException) -> mkErr ("Cannot open file: " <> path))
+                -- (a folder opens on some systems, and reads as nothing)
+                isDir <- doesDirectoryExist (pathOf path)
+                r <- if isDir then pure (Left (errnoReason eISDIR)) else
+                       either (Left . ioReason) Right <$> try (BS.readFile (pathOf path))
+                case r of
+                  Right s -> pure (mkOk (VStr s))
+                  Left why -> why >>= \w -> pure (mkErr ("Cannot open file: " <> path <> ": " <> reasonBytes w)))
           , ("exists", ioFn "fs.read.exists" $ \p -> do
                 path <- expectStr "fs.read.exists" p
                 e <- doesPathExist (pathOf path)
@@ -698,24 +737,16 @@ buildWorld argv = world
                 path <- expectStr "fs.read.list" p
                 r <- sysListDir path
                 pure $ case r of
-                  Just names -> mkOk (listToValue (map VStr names))
-                  Nothing -> mkErr ("Cannot list directory: " <> path))
-          , ("stat", ioFn "fs.read.stat" $ \p -> do
-                path <- expectStr "fs.read.stat" p
-                r <- sysStat path
-                pure $ case r of
-                  Just (size, kind, mtime) -> mkOk (VRec ""
-                    [ ("size", VInt (fromIntegral size))
-                    , ("isFile", VInt (if kind == 1 then 1 else 0))
-                    , ("isDir", VInt (if kind == 2 then 1 else 0))
-                    , ("mtime", VFloat mtime) ])
-                  Nothing -> mkErr ("Cannot stat: " <> path))
+                  Right names -> mkOk (listToValue (map VStr names))
+                  Left why -> mkErr ("Cannot list directory: " <> path <> ": " <> reasonBytes why))
+          , ("stat", ioFn "fs.read.stat" (statFn True "stat"))
           , ("link", ioFn "fs.read.link" $ \p -> do
                 path <- expectStr "fs.read.link" p
                 r <- sysReadLink path
                 pure $ case r of
                   Just target -> mkOk (VStr target)
                   Nothing -> mkErr ("Not a symbolic link: " <> path))
+          , ("lstat", ioFn "fs.read.lstat" (statFn False "lstat"))
           ])
       , ("write", VRec "_fs_write_"
           [ ("file", ioFn2 "fs.write.file" $ writeFileV "fs.write.file" "write" BS.writeFile)
