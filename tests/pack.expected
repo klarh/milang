@@ -1,0 +1,17 @@
+12
+[1.5, -2.25, 0.5]
+Just (val = -2.25)
+Nothing
+[Just (val = 2), Just (val = 1), Just (val = 0), Just (val = 0)]
+[-1, 32767, -32768]
+[0, 255, 1]
+[4294967295]
+[-9000000000000000000]
+[0.1]
+hi
+3
+Nothing
+Err (msg = pack: 256 does not fit in u8)
+Err (msg = pack: unknown format "q8" (f32 f64 i8 i16 i32 i64 u8 u16 u32))
+Err (msg = unpack: 3 bytes are not a whole number of i32 (4 bytes each))
+Err (msg = type error: pack i32 expects Ints, got Float)

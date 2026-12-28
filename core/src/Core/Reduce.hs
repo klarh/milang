@@ -1419,7 +1419,7 @@ builtinNames = Set.fromList (map primName prims) <> Set.fromList
   , "tag", "fields", "fieldNames", "getField", "setField"
   , "replace", "slice", "indexOf", "split", "join"
   , "concat"
-  , "error", "byteAt", "fromByte", "bitAnd", "bitOr", "bitXor"
+  , "error", "byteAt", "fromByte", "pack", "unpack", "unpackAt", "bitAnd", "bitOr", "bitXor"
   , "compiles", "reflect"
   ]
 
