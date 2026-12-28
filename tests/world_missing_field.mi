@@ -1,0 +1,8 @@
+-- Asking main's world for something it does not hold is a compile error,
+-- also through a name bound to part of it (a function's own world, as in
+-- the lambda, may be another record)
+main world =
+  other = \world -> world.custom
+  fs = world.fs
+  fs.read.remove "never-removed.txt"
+  0

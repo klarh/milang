@@ -1,0 +1,1 @@
+world.fs.read has no remove (it has file, exists, list, stat, lstat, link)

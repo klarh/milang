@@ -903,6 +903,7 @@ evalBindings d env bindings =
       typeWarns  = if unchecked then [] else typeCheckBindings env2 bindings
       traitWarns = if unchecked then [] else traitCheckBindings env2 expanded
                      ++ parPurityWarnings env2 bindings
+                     ++ worldFieldWarnings bindings
       env3 = foldl (\e w -> envAddWarning w e) env2 (typeWarns ++ traitWarns)
   in env3
 
@@ -938,6 +939,47 @@ parPurityWarnings env bindings =
       Lam p body -> uses (Set.delete p ws) body
       Quote _ -> False
       _ -> any (uses ws) (exprChildren h)
+
+-- | main's world (and names bound to parts of it in main) asked for a
+-- field it does not have: world.fs.read.remove is an error here, not when
+-- the line runs (#21). (Only in main: a function's parameter named world
+-- may be given another record.)
+worldFieldWarnings :: [Binding] -> [Warning]
+worldFieldWarnings bindings =
+  [ TraitWarning pos "main" msg
+  | b <- bindings, bindName b == "main", bindDomain b == Value
+  , (w:_) <- [bindParams b]
+  , (pos, msg) <- nub (go (bindPos b) (Map.singleton w []) (bindBody b)) ]
+  where
+    leaves = Set.fromList (map fst worldCapabilities)
+    records = Set.fromList [ take k path | (path, _) <- worldCapabilities, k <- [0 .. length path - 1] ]
+    fieldsOf path = nub [ p !! length path | (p, _) <- worldCapabilities, take (length path) p == path, length p > length path ]
+    -- (the world path an expression names, if it is a chain from one)
+    pathOf ws e = case e of
+      Name n -> Map.lookup n ws
+      FieldAccess x f -> (++ [f]) <$> pathOf ws x
+      _ -> Nothing
+    check pos ws e = case pathOf ws e of
+      Just path | not (null path), let parent = init path
+                , parent `Set.member` records, not (path `Set.member` records), not (path `Set.member` leaves) ->
+          [ (pos, "world" <> T.concat (map ("." <>) parent) <> " has no " <> last path
+                  <> " (it has " <> T.intercalate ", " (fieldsOf parent) <> ")") ]
+      _ -> []
+    go pos ws e = case e of
+      FieldAccess x _ -> case check pos ws e of
+        [] -> go pos ws x
+        errs -> errs
+      Lam p body -> go pos (Map.delete (lamParamName p) (Map.delete p ws)) body
+      With body bs ->
+        let ws' = foldl (\acc d -> case (bindParams d, pathOf acc (bindBody d)) of
+                           ([], Just path) -> Map.insert (bindName d) path acc
+                           _ -> Map.delete (bindName d) acc) ws bs
+        in concat [ go (maybe pos Just (bindPos d)) (foldr Map.delete ws' (bindParams d)) (bindBody d) | d <- bs ]
+           ++ go pos ws' body
+      Case sc alts -> go pos ws sc ++ concat [ maybe [] (go pos ws') g ++ go pos ws' a
+                                             | Alt pat g a <- alts, let ws' = foldr Map.delete ws (Set.toList (patVars pat)) ]
+      Quote _ -> []
+      _ -> concatMap (go pos ws) (exprChildren e)
 
 -- | Partition bindings into value/lazy vs annotation domains
 partitionBindings :: [Binding] -> ([Binding], [Binding])
