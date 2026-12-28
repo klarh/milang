@@ -1401,7 +1401,10 @@ reflectFn d env0 v = case known v of
       | otherwise = case envLookup n env of
           Just l@(Lam _ _) -> Just (Left (reduceD d env l))
           Just (Builtin _) -> Nothing
-          Just (Record _ _) -> Nothing
+          -- (a constructor's value, Nothing or True, is itself; another
+          -- record the code reads, made of values known only at run time
+          -- or not, is in env)
+          Just (Record t []) | not (T.null t) -> Nothing
           _ -> Just (Right ())
     -- (a constructor's definition makes a record tagged with its name, or
     -- with the end of it: a module's hoisted copy is _S<n>_M_V)
