@@ -3439,6 +3439,43 @@ static MiVal mi_builtin_getField(MiVal rec, void *env) {
   struct mi_getField_env *e = mi_nenv_alloc(sizeof(struct mi_getField_env));
   e->rec = rec; return mi_native_env_n(mi_builtin_getField2, e, (int)(sizeof(*e) / sizeof(MiVal)));
 }
+// A field name made at run time (setField's), kept for good: a record's
+// names are plain C strings the collector does not follow, so one must not
+// point into a string's bytes, which a collection moves or reuses. One copy
+// of each name, in a hash table (shared by all threads).
+static const char *mi_field_name(const char *s, size_t n) {
+  static char **tab = NULL; static size_t cap = 0, used = 0;
+#ifdef MI_THREADS
+  static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+  pthread_mutex_lock(&mu);
+#endif
+  if (2 * (used + 1) > cap) {
+    size_t ncap = cap ? cap * 2 : 256;
+    char **nt = (char **)calloc(ncap, sizeof(char *));
+    if (!nt) { fprintf(stderr, "milang: out of memory\n"); abort(); }
+    for (size_t i = 0; i < cap; i++) if (tab[i]) {
+      size_t h = 1469598103934665603ull;
+      for (const char *q = tab[i]; *q; q++) h = (h ^ (unsigned char)*q) * 1099511628211ull;
+      size_t j = h & (ncap - 1);
+      while (nt[j]) j = (j + 1) & (ncap - 1);
+      nt[j] = tab[i];
+    }
+    free(tab); tab = nt; cap = ncap;
+  }
+  size_t h = 1469598103934665603ull;
+  for (size_t i = 0; i < n; i++) h = (h ^ (unsigned char)s[i]) * 1099511628211ull;
+  size_t j = h & (cap - 1);
+  while (tab[j] && !(strlen(tab[j]) == n && memcmp(tab[j], s, n) == 0)) j = (j + 1) & (cap - 1);
+  if (!tab[j]) {
+    char *c = mi_safe_malloc(n + 1); memcpy(c, s, n); c[n] = '\0';
+    tab[j] = c; used++;
+  }
+  const char *r = tab[j];
+#ifdef MI_THREADS
+  pthread_mutex_unlock(&mu);
+#endif
+  return r;
+}
 struct mi_setField_env { MiVal rec; };
 struct mi_setField_env2 { MiVal rec; MiVal name; };
 static MiVal mi_builtin_setField3(MiVal val, void *env) {
@@ -3455,7 +3492,7 @@ static MiVal mi_builtin_setField3(MiVal val, void *env) {
     r.as.rec.names[i] = e->rec.as.rec.names[i];
     r.as.rec.fields[i] = (strcmp(e->rec.as.rec.names[i], e->name.as.str.data) == 0) ? val : e->rec.as.rec.fields[i];
   }
-  if (!found) { r.as.rec.names[n] = e->name.as.str.data; r.as.rec.fields[n] = val; }
+  if (!found) { r.as.rec.names[n] = mi_field_name(e->name.as.str.data, (size_t)e->name.as.str.len); r.as.rec.fields[n] = val; }
   return r;
 }
 static MiVal mi_builtin_setField_ignore(MiVal val, void *env) { (void)val; return *(MiVal *)env; }

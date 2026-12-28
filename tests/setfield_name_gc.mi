@@ -1,0 +1,13 @@
+-- a field added at run time (r <- (f = ..), or setField with a name built
+-- while running) keeps its name through garbage collections
+churn n acc = if (n == 0) acc (churn (n - 1) (len (toString (range 0 (n % 50))) + acc))
+grow r i = setField r ("f" + toString i) (i * i)
+main world =
+  k = len (world.io.readAll 0) + 3
+  r0 = (a = 1)
+  r = fold grow r0 (range 0 k)
+  added = r <- (late = k)
+  _ = churn 20000 0
+  _ = world.io.println (fieldNames r)
+  _ = world.io.println (getField r "f2")
+  world.io.println added.late
