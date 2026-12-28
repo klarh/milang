@@ -193,6 +193,45 @@ writes. A program still running when yours exits is stopped then: its
 input is closed and it is asked to stop, and killed if it has not after a
 second.
 
+#### Memory shared with a program
+
+For a lot of data at a time (a frame's geometry, a simulation's state),
+`spawn` takes `shared = n`: *n* bytes of memory, zeroed, shared with the
+program. Your program writes and reads them at byte offsets, and the pipe
+says when to look:
+
+```milang
+send world p xs =
+  pr = world.process
+  bytes = pack "f32" xs
+  _ = pr.put p 0 bytes                                  -- Ok 0
+  _ = pr.write p ("frame " + toString (len bytes) + "\n")  -- the doorbell
+  pr.readLine p                                         -- Just "done": it has read them
+```
+
+| Function | Gives |
+|----------|-------|
+| `put p offset bytes` | `Ok 0` once the bytes are written at `offset` |
+| `get p offset n` | `Ok` the `n` bytes at `offset` (a copy) |
+
+Both give `Err msg` outside the memory, or for a program started without
+it. The memory stays readable after the program exits.
+
+The program finds it in its environment: `MILANG_SHARED` is
+`HANDLE:SIZE`, an inherited file descriptor (Linux, macOS) or handle
+(Windows) and the size in bytes. In C:
+
+```c
+long long h; unsigned long long n;
+sscanf(getenv("MILANG_SHARED"), "%lld:%llu", &h, &n);
+char *mem = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, (int)h, 0);
+// Windows: MapViewOfFile((HANDLE)(intptr_t)h, FILE_MAP_ALL_ACCESS, 0, 0, n)
+```
+
+Nothing orders the two sides' reads and writes but the messages on the
+pipe: write, then say so; read once told. Use halves (or a ring) of the
+memory to write one part while the program reads another.
+
 ## Time
 
 ```milang

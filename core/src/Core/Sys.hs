@@ -5,7 +5,7 @@
 module Core.Sys
   ( sysTimeNow, sysTimeMonotonic, sysSleep
   , sysRandomBytes, sysStat, sysStat2, StatInfo(..), sysReason, sysReadLink, sysMkdirs, sysListDir, sysRun
-  , SysRead(..), sysSpawn, sysProcWrite, sysProcRead, sysProcCloseInput, sysProcWait, sysProcKill
+  , SysRead(..), sysSpawn, sysProcShared, sysProcWrite, sysProcRead, sysProcCloseInput, sysProcWait, sysProcKill
   ) where
 
 import qualified Data.ByteString as BS
@@ -33,7 +33,9 @@ foreign import ccall safe "milang_run" c_run
   -> Ptr CString -> Ptr CSize -> Ptr CString -> Ptr CSize -> Ptr CInt -> Ptr CString -> IO CInt
 
 foreign import ccall safe "milang_spawn" c_spawn
-  :: Ptr CString -> CString -> Ptr CString -> Ptr CInt -> Ptr CLLong -> Ptr CString -> IO CInt
+  :: Ptr CString -> CString -> Ptr CString -> CSize -> Ptr CInt -> Ptr CLLong -> Ptr CString -> IO CInt
+foreign import ccall unsafe "milang_proc_shared" c_proc_shared
+  :: CInt -> Ptr (Ptr Word8) -> Ptr CSize -> IO CInt
 foreign import ccall safe "milang_proc_write" c_proc_write
   :: CInt -> CString -> CSize -> CDouble -> Ptr CSize -> Ptr CString -> IO CInt
 foreign import ccall safe "milang_proc_read" c_proc_read
@@ -139,15 +141,16 @@ sysRun argv cwd env input =
     maybeCStrings (Just ss) k = withCStrings ss k
 
 -- | Start a program that keeps running (process.spawn): argv, working
--- directory, extra environment. Right (id, pid), or Left why it could not.
-sysSpawn :: [BS.ByteString] -> Maybe BS.ByteString -> Maybe [BS.ByteString]
+-- directory, extra environment, bytes of memory to share with it (0:
+-- none). Right (id, pid), or Left why it could not.
+sysSpawn :: [BS.ByteString] -> Maybe BS.ByteString -> Maybe [BS.ByteString] -> Int
          -> IO (Either String (Int, Int64))
-sysSpawn argv cwd env =
+sysSpawn argv cwd env shared =
   withCStrings argv $ \pArgv ->
   maybeCString cwd $ \pCwd ->
   maybeCStrings env $ \pEnv ->
   alloca $ \pId -> alloca $ \pPid -> alloca $ \pMsg -> do
-    r <- c_spawn pArgv pCwd pEnv pId pPid pMsg
+    r <- c_spawn pArgv pCwd pEnv (fromIntegral shared) pId pPid pMsg
     if r /= 0 then Left <$> (peek pMsg >>= peekCString) else do
       i <- peek pId
       pid <- peek pPid
@@ -160,6 +163,17 @@ sysSpawn argv cwd env =
     maybeCString (Just s') k = BS.useAsCString s' k
     maybeCStrings Nothing k = k nullPtr
     maybeCStrings (Just ss) k = withCStrings ss k
+
+-- | The memory shared with a spawned program (spawn's shared), mapped until
+-- we exit: Right (Just (where, bytes)), Right Nothing when it was started
+-- without, Left () when there is no such program
+sysProcShared :: Int -> IO (Either () (Maybe (Ptr Word8, Int)))
+sysProcShared i = alloca $ \pp -> alloca $ \pn -> do
+  r <- c_proc_shared (fromIntegral i) pp pn
+  case r of
+    0 -> do { p <- peek pp; n <- peek pn; pure (Right (Just (p, fromIntegral n))) }
+    1 -> pure (Right Nothing)
+    _ -> pure (Left ())
 
 -- | Write to a spawned program's input, waiting up to the timeout
 -- (negative: no limit): Right Nothing once all is written, Right (Just n)

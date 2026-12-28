@@ -35,6 +35,10 @@ BOOLEAN NTAPI SystemFunction036(PVOID buffer, ULONG len);
 #include <signal.h>
 #include <sys/wait.h>
 #include <pthread.h>
+#include <sys/mman.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 extern char **environ;
 #endif
 
@@ -695,6 +699,8 @@ typedef struct {
 #endif
   char *buf; size_t start, len, cap;   /* output read, from buf + start */
   int eof, exited, status;
+  char *shm; size_t shmlen;            /* memory shared with it (spawn's
+                                          shared), mapped here, or NULL */
 } milang_sys_proc;
 
 static milang_sys_proc **milang_sys_procs = NULL;
@@ -740,12 +746,75 @@ static int milang_sys_proc_poll_exit(milang_sys_proc *p) {
 
 static void milang_sys_proc_cleanup(void);
 
+/* Memory to share with a program started next (spawn's shared): size bytes,
+ * zeroed, mapped at *ptr; its descriptor (POSIX) or handle (Windows) in *h,
+ * for the program to inherit. 0, or -1 with *msg. (Linux: a memfd; other
+ * POSIX systems: a POSIX shared memory object, unlinked at once; Windows: a
+ * file mapping backed by the paging file.) */
+static int milang_sys_region_new(size_t size, long long *h, char **ptr, const char **msg) {
+#if defined(__EMSCRIPTEN__)
+  (void)size; (void)h; (void)ptr; *msg = "no shared memory on this target"; return -1;
+#elif defined(_WIN32)
+  HANDLE m = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
+                                (DWORD)((unsigned long long)size >> 32), (DWORD)(size & 0xffffffffu), NULL);
+  if (!m) { *msg = "cannot create shared memory"; return -1; }
+  void *v = MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, size);
+  if (!v) { CloseHandle(m); *msg = "cannot map shared memory"; return -1; }
+  *h = (long long)(intptr_t)m; *ptr = (char *)v; return 0;
+#else
+  int fd = -1;
+#if defined(__linux__) && defined(SYS_memfd_create)
+  fd = (int)syscall(SYS_memfd_create, "milang-shared", 1u /* MFD_CLOEXEC */);
+#endif
+  if (fd < 0) {
+    static int counter = 0;
+    char name[64];
+    for (int tries = 0; fd < 0 && tries < 100; tries++) {
+      snprintf(name, sizeof name, "/milang.%ld.%d", (long)getpid(), __sync_fetch_and_add(&counter, 1));
+      fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+    }
+    if (fd < 0) { *msg = "cannot create shared memory"; return -1; }
+    shm_unlink(name);
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+  }
+  if (ftruncate(fd, (off_t)size) != 0) { close(fd); *msg = "cannot size shared memory"; return -1; }
+  void *v = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (v == MAP_FAILED) { close(fd); *msg = "cannot map shared memory"; return -1; }
+  *h = fd; *ptr = (char *)v; return 0;
+#endif
+}
+static void milang_sys_region_close_handle(long long h) {
+#if defined(_WIN32)
+  CloseHandle((HANDLE)(intptr_t)h);
+#elif !defined(__EMSCRIPTEN__)
+  close((int)h);
+#else
+  (void)h;
+#endif
+}
+
 /* Start argv[0] with arguments argv[1..], in cwd (or ours) with env added
  * to our environment (see milang_sys_run). 0 with *id set, or -1 with a
  * static message in *msg. */
-static int milang_sys_spawn(char *const *argv, const char *cwd, char *const *env,
-                            int *id, long long *pidout, const char **msg) {
+static int milang_sys_spawn(char *const *argv, const char *cwd, char *const *env0,
+                            size_t shared, int *id, long long *pidout, const char **msg) {
   milang_sys_proc *p = (milang_sys_proc *)calloc(1, sizeof *p);
+  /* (memory shared with it: the program finds it in MILANG_SHARED,
+   * "HANDLE:SIZE", its descriptor or handle and size in bytes) */
+  long long rh = -1; char *rptr = NULL;
+  char **envx = NULL; char rvar[80];
+  char *const *env = env0;
+  if (shared > 0) {
+    if (milang_sys_region_new(shared, &rh, &rptr, msg) != 0) { free(p); return -1; }
+    snprintf(rvar, sizeof rvar, "MILANG_SHARED=%lld:%llu", rh, (unsigned long long)shared);
+    size_t n = 0;
+    if (env0) while (env0[n]) n++;
+    envx = (char **)calloc(n + 2, sizeof *envx);
+    for (size_t i = 0; i < n; i++) envx[i] = env0[i];
+    envx[n] = rvar;
+    env = envx;
+    p->shm = rptr; p->shmlen = shared;
+  }
 #ifdef _WIN32
   milang_sys_buf cl = {0}, eblk = {0};
   milang_sys_win_cmdline(argv, &cl);
@@ -755,7 +824,9 @@ static int milang_sys_spawn(char *const *argv, const char *cwd, char *const *env
   if (!CreatePipe(&inR, &inW, &sa, 0) || !CreatePipe(&outR, &outW, &sa, 0)) {
     HANDLE hs[4] = { inR, inW, outR, outW };
     for (int i = 0; i < 4; i++) if (hs[i]) CloseHandle(hs[i]);
-    free(cl.buf); free(eblk.buf); free(p);
+    free(cl.buf); free(eblk.buf);
+    if (rptr) { UnmapViewOfFile(rptr); milang_sys_region_close_handle(rh); }
+    free(envx); free(p);
     *msg = "cannot create pipe"; return -1;
   }
   SetHandleInformation(inW, HANDLE_FLAG_INHERIT, 0);
@@ -765,12 +836,16 @@ static int milang_sys_spawn(char *const *argv, const char *cwd, char *const *env
   si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
   PROCESS_INFORMATION pi; memset(&pi, 0, sizeof pi);
   fflush(stdout); fflush(stderr);
+  if (rh != -1) SetHandleInformation((HANDLE)(intptr_t)rh, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
   BOOL started = CreateProcessA(NULL, cl.buf, NULL, NULL, TRUE, 0, eblk.buf, cwd, &si, &pi);
   DWORD lasterr = started ? 0 : GetLastError();
+  if (rh != -1) milang_sys_region_close_handle(rh);
   CloseHandle(inR); CloseHandle(outW);
   free(cl.buf); free(eblk.buf);
   if (!started) {
-    CloseHandle(inW); CloseHandle(outR); free(p);
+    CloseHandle(inW); CloseHandle(outR);
+    if (rptr) UnmapViewOfFile(rptr);
+    free(envx); free(p);
     *msg = lasterr == ERROR_DIRECTORY ? "cannot change to the working directory"
          : "cannot run the program (not found?)";
     return -1;
@@ -798,10 +873,13 @@ static int milang_sys_spawn(char *const *argv, const char *cwd, char *const *env
   pid_t pid = fork();
   if (pid < 0) {
     close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]);
-    close(pfail[0]); close(pfail[1]); free(cenv); free(p);
+    close(pfail[0]); close(pfail[1]); free(cenv);
+    if (rptr) { munmap(rptr, shared); milang_sys_region_close_handle(rh); }
+    free(envx); free(p);
     *msg = "cannot fork"; return -1;
   }
   if (pid == 0) {
+    if (rh >= 0) fcntl((int)rh, F_SETFD, 0);
     dup2(pin[0], 0); dup2(pout[1], 1);
     close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]); close(pfail[0]);
     int code = 0;
@@ -813,6 +891,7 @@ static int milang_sys_spawn(char *const *argv, const char *cwd, char *const *env
   }
   close(pin[0]); close(pout[1]); close(pfail[1]);
   free(cenv);
+  if (rh >= 0) milang_sys_region_close_handle(rh);  /* (the mapping stays) */
   int failcode = 0;
   ssize_t fr;
   while ((fr = read(pfail[0], &failcode, sizeof failcode)) < 0 && errno == EINTR) {}
@@ -820,7 +899,9 @@ static int milang_sys_spawn(char *const *argv, const char *cwd, char *const *env
   if (fr == (ssize_t)sizeof failcode) {
     int ws;
     while (waitpid(pid, &ws, 0) < 0 && errno == EINTR) {}
-    close(pin[1]); close(pout[0]); free(p);
+    close(pin[1]); close(pout[0]);
+    if (rptr) munmap(rptr, shared);
+    free(envx); free(p);
     *msg = failcode == 1 ? "cannot change to the working directory" : "cannot run the program (not found?)";
     return -1;
   }
@@ -828,6 +909,7 @@ static int milang_sys_spawn(char *const *argv, const char *cwd, char *const *env
   pthread_mutex_init(&p->inmu, NULL); pthread_mutex_init(&p->outmu, NULL);
   *pidout = (long long)pid;
 #endif
+  free(envx);
   MILANG_SYS_TABLE_LOCK();
   if (milang_sys_nprocs == 0) atexit(milang_sys_proc_cleanup);
   milang_sys_procs = (milang_sys_proc **)realloc(milang_sys_procs, (size_t)(milang_sys_nprocs + 1) * sizeof *milang_sys_procs);
@@ -835,6 +917,16 @@ static int milang_sys_spawn(char *const *argv, const char *cwd, char *const *env
   *id = milang_sys_nprocs;
   MILANG_SYS_TABLE_UNLOCK();
   return 0;
+}
+
+/* The memory shared with a program (spawn's shared): 0 with *ptr and *len
+ * set, 1 when it was started without, -1 when there is no such program.
+ * (Mapped until our program exits: what it wrote can be read after it ends.) */
+static int milang_sys_proc_shared(int id, char **ptr, size_t *len) {
+  milang_sys_proc *p = milang_sys_proc_get(id);
+  if (!p) return -1;
+  if (!p->shm) return 1;
+  *ptr = p->shm; *len = p->shmlen; return 0;
 }
 
 /* Write data to the program's input, waiting up to timeout seconds (< 0:

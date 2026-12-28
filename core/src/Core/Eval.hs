@@ -48,7 +48,10 @@ import System.IO
 import System.Process (readCreateProcessWithExitCode, shell)
 import qualified System.Info
 
-import Foreign.Ptr (nullPtr)
+import Foreign.Ptr (Ptr, nullPtr, plusPtr, castPtr)
+import Data.Word (Word8)
+import qualified Data.ByteString.Unsafe as BSU
+import Foreign.Marshal.Utils (copyBytes)
 
 import Core.Prim
 import Core.Sys
@@ -474,6 +477,9 @@ ioFn name f = VBuiltin name $ \v -> do
 ioFn2 :: Text -> (Value -> Value -> IO Value) -> Value
 ioFn2 name f = VBuiltin name (\x -> pure (ioFn name (f x)))
 
+ioFn3 :: Text -> (Value -> Value -> Value -> IO Value) -> Value
+ioFn3 name f = VBuiltin name (\x -> pure (ioFn2 name (f x)))
+
 expectStr :: Text -> Value -> IO BS.ByteString
 expectStr fn v0 = do
   v <- forceV v0
@@ -795,6 +801,8 @@ buildWorld argv = world
       , ("readLine", ioFn "process.readLine" (procReadV "process.readLine" True (pure 0)))
       , ("read", ioFn2 "process.read" (\h n -> procReadV "process.read" False (expectCount "process.read" n) h))
       , ("closeInput", ioFn "process.closeInput" procCloseInputV)
+      , ("put", ioFn3 "process.put" procPutV)
+      , ("get", ioFn3 "process.get" procGetV)
       , ("wait", ioFn "process.wait" procWaitV)
       , ("kill", ioFn "process.kill" procKillV)
       , ("exit", ioFn "process.exit" $ \c -> do
@@ -921,8 +929,10 @@ spawnProcV spec0 = do
   env <- field "env" >>= traverse (strs "env")
   forM_ (concat env) $ \e -> unless (BC.elem '=' e) $
     failV ("process.spawn: env entries are \"NAME=value\", got \"" <> TE.decodeUtf8With TEE.lenientDecode e <> "\"")
+  shared <- field "shared" >>= maybe (pure 0) (\v -> expectCount "process.spawn shared" v)
+  when (shared < 0) $ failV ("process.spawn: shared is a number of bytes (0 or more), got " <> T.pack (show shared))
   hFlush stdout
-  r <- sysSpawn (cmd : args) cwd env
+  r <- sysSpawn (cmd : args) cwd env shared
   pure $ case r of
     Left msg -> mkErr (BC.pack msg <> ": " <> cmd)
     Right (i, pid) -> mkOk (VRec "Process" [("id", VInt (fromIntegral i)), ("pid", VInt (fromIntegral pid))])
@@ -998,6 +1008,39 @@ procReadV fn line count h = do
             more <- pollWait deadline tries
             if more then go (tries + 1) else pure (VRec "Timeout" [])
   go (0 :: Int)
+
+-- | put p offset bytes / get p offset n: the memory shared with a program
+-- (spawn's shared), written or read at a byte offset
+procRegion :: Text -> Value -> Int -> Int -> IO (Either Value (Ptr Word8))
+procRegion fn h off n = do
+  (i, _) <- procOf fn h
+  r <- sysProcShared i
+  case r of
+    Left () -> noProc fn
+    Right Nothing -> pure (Left (mkErr "it was started without shared memory"))
+    Right (Just (p, size))
+      | off < 0 || n < 0 || off + n > size -> pure (Left (mkErr "out of the shared memory's range"))
+      | otherwise -> pure (Right (p `plusPtr` off))
+
+procPutV :: Value -> Value -> Value -> IO Value
+procPutV h o b = do
+  off <- expectCount "process.put" o
+  bytes <- expectStr "process.put" b
+  r <- procRegion "process.put" h off (BS.length bytes)
+  case r of
+    Left e -> pure e
+    Right p -> do
+      BSU.unsafeUseAsCStringLen bytes $ \(src, n) -> copyBytes p (castPtr src) n
+      pure (mkOk (VInt 0))
+
+procGetV :: Value -> Value -> Value -> IO Value
+procGetV h o c = do
+  off <- expectCount "process.get" o
+  n <- expectCount "process.get" c
+  r <- procRegion "process.get" h off n
+  case r of
+    Left e -> pure e
+    Right p -> mkOk . VStr <$> BS.packCStringLen (castPtr p, n)
 
 procCloseInputV :: Value -> IO Value
 procCloseInputV h = do

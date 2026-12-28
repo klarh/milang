@@ -3937,9 +3937,14 @@ static MiVal mi_world_spawn(MiVal spec, void *env) {
     }
     envs[n] = NULL;
   }
+  int64_t shared = 0;
+  if (mi_rec_find(spec, "shared", &v)) {
+    shared = mi_expect_index(v, "process.spawn shared");
+    if (shared < 0) mi_errorf(NULL, "process.spawn: shared is a number of bytes (0 or more), got %lld", (long long)shared);
+  }
   mi_gc_root_count = rc;
   int id = 0; long long pid = 0; const char *msg = NULL;
-  int r = milang_sys_spawn(argv, cwd, envs, &id, &pid, &msg);
+  int r = milang_sys_spawn(argv, cwd, envs, (size_t)shared, &id, &pid, &msg);
   char buf[1024];
   if (r != 0) snprintf(buf, sizeof(buf), "%s: %s", msg, cmd);
   for (int i = 0; i < argc; i++) free(argv[i]);
@@ -3985,6 +3990,57 @@ static MiVal mi_world_proc_write2(MiVal s, void *env) {
 static MiVal mi_world_proc_write(MiVal h, void *env) {
   (void)env; struct mi_proc_env *e = mi_nenv_alloc(sizeof(struct mi_proc_env));
   e->h = h; return mi_native_env_n(mi_world_proc_write2, e, 1);
+}
+// put p offset bytes / get p offset n: the memory shared with a program
+// (spawn's shared), written or read at a byte offset
+static int mi_proc_region(MiVal h, const char *fn, char **ptr, size_t *len) {
+  double t;
+  int id = mi_process_of(h, fn, &t);
+  int r = milang_sys_proc_shared(id, ptr, len);
+  if (r < 0) mi_errorf(NULL, "%s: no such process", fn);
+  return r == 0;
+}
+struct mi_proc_put_env { MiVal h; MiVal off; };
+static MiVal mi_world_proc_put3(MiVal bytes, void *env) {
+  MI_NO_PAR("process.put");
+  struct mi_proc_put_env *e = (struct mi_proc_put_env *)env;
+  bytes = mi_expect_string(bytes, "process.put");
+  int64_t off = mi_expect_index(e->off, "process.put");
+  char *ptr; size_t len;
+  if (!mi_proc_region(e->h, "process.put", &ptr, &len)) return mi_err("it was started without shared memory");
+  if (off < 0 || (uint64_t)off + (uint64_t)bytes.as.str.len > (uint64_t)len)
+    return mi_err("out of the shared memory's range");
+  memcpy(ptr + off, bytes.as.str.data, (size_t)bytes.as.str.len);
+  return mi_ok(mi_int(0));
+}
+static MiVal mi_world_proc_put2(MiVal off, void *env) {
+  struct mi_proc_put_env *e = mi_nenv_alloc(sizeof(struct mi_proc_put_env));
+  e->h = ((struct mi_proc_env *)env)->h; e->off = off;
+  return mi_native_env_n(mi_world_proc_put3, e, 2);
+}
+static MiVal mi_world_proc_put(MiVal h, void *env) {
+  (void)env; struct mi_proc_env *e = mi_nenv_alloc(sizeof(struct mi_proc_env));
+  e->h = h; return mi_native_env_n(mi_world_proc_put2, e, 1);
+}
+static MiVal mi_world_proc_get3(MiVal n, void *env) {
+  MI_NO_PAR("process.get");
+  struct mi_proc_put_env *e = (struct mi_proc_put_env *)env;
+  int64_t off = mi_expect_index(e->off, "process.get");
+  int64_t cnt = mi_expect_index(n, "process.get");
+  char *ptr; size_t len;
+  if (!mi_proc_region(e->h, "process.get", &ptr, &len)) return mi_err("it was started without shared memory");
+  if (off < 0 || cnt < 0 || (uint64_t)off + (uint64_t)cnt > (uint64_t)len)
+    return mi_err("out of the shared memory's range");
+  return mi_ok(mi_stringn(ptr + off, (int)cnt));
+}
+static MiVal mi_world_proc_get2(MiVal off, void *env) {
+  struct mi_proc_put_env *e = mi_nenv_alloc(sizeof(struct mi_proc_put_env));
+  e->h = ((struct mi_proc_env *)env)->h; e->off = off;
+  return mi_native_env_n(mi_world_proc_get3, e, 2);
+}
+static MiVal mi_world_proc_get(MiVal h, void *env) {
+  (void)env; struct mi_proc_env *e = mi_nenv_alloc(sizeof(struct mi_proc_env));
+  e->h = h; return mi_native_env_n(mi_world_proc_get2, e, 1);
 }
 static MiVal mi_proc_read(MiVal h, int line, int64_t max, const char *fn) {
   MI_NO_PAR(fn);
@@ -4700,7 +4756,7 @@ static MiVal mi_build_world(int argc, char **argv) {
   fs_names[1] = "write"; fs_fields[1] = fsw_rec;
   MiVal fs_rec = mi_make_record("_fs_", fs_n, fs_names, fs_fields);
 
-  const int proc_n = 10;
+  const int proc_n = 12;
   const char **proc_names = mi_alloc(proc_n * sizeof(const char*));
   MiVal *proc_fields = mi_alloc(proc_n * sizeof(MiVal));
   proc_names[0] = "exec"; proc_fields[0] = mi_native(mi_world_exec);
@@ -4713,6 +4769,8 @@ static MiVal mi_build_world(int argc, char **argv) {
   proc_names[7] = "closeInput"; proc_fields[7] = mi_native(mi_world_proc_closeInput);
   proc_names[8] = "wait"; proc_fields[8] = mi_native(mi_world_proc_wait);
   proc_names[9] = "kill"; proc_fields[9] = mi_native(mi_world_proc_kill);
+  proc_names[10] = "put"; proc_fields[10] = mi_native(mi_world_proc_put);
+  proc_names[11] = "get"; proc_fields[11] = mi_native(mi_world_proc_get);
   MiVal proc_rec = mi_make_record("_process_", proc_n, proc_names, proc_fields);
 #endif
 
