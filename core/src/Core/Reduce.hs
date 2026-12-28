@@ -63,6 +63,15 @@ data Env = Env
   , envReflect :: !Bool                 -- reducing a function for reflect:
                                         -- every helper it calls is inlined,
                                         -- whatever its size
+  , envDone :: !(Map.Map Text (Int, Maybe Expr))
+                                        -- a block's value bindings as
+                                        -- evalBindings reduced them, in the
+                                        -- order it did (Nothing: not to be
+                                        -- kept as it is):
+                                        -- evalBindings reduced them: the
+                                        -- block keeps these, not reducing
+                                        -- each again (and so every block in
+                                        -- it, twice at each level)
   } deriving (Show)
 
 data Warning
@@ -73,7 +82,7 @@ data Warning
 
 emptyEnv :: Env
 emptyEnv = Env Map.empty Set.empty Set.empty Set.empty Map.empty Map.empty [] Map.empty False Nothing Set.empty Set.empty
-               (map fst worldCapabilities) False
+               (map fst worldCapabilities) False Map.empty
 
 -- | Initial env with Builtin entries for all builtin names.
 -- When the prelude is evaluated, its definitions override these entries.
@@ -360,12 +369,12 @@ reduceWith prep env e = case e of
   Namespace _ ->
     let allBs = prep (expandSpreads (nsBindings e))
         letNames = Set.fromList [bindName b | b <- allBs]
-        envWithLet = env { envLetBound = Set.union letNames (envLetBound env) }
+        envWithLet = env { envLetBound = Set.union letNames (envLetBound env), envDone = Map.empty }
         env' = evalBindings maxDepth envWithLet allBs
         expanded = concatMap expandUnion allBs
         (valueBs, annotBs) = partitionBindings expanded
         mergedValues = mergeOpenDefs valueBs
-        valBs' = map (reduceBind maxDepth env') mergedValues
+        valBs' = keptBindings maxDepth env' mergedValues
         annBs' = map (reduceBind maxDepth env') annotBs
     in (Namespace (valBs' ++ annBs'), reverse (envWarns env'))
   _ -> (reduceD maxDepth env e, [])
@@ -380,12 +389,12 @@ reduceWithEnv env e = case e of
   Namespace _ ->
     let allBs = expandSpreads (nsBindings e)
         letNames = Set.fromList [bindName b | b <- allBs]
-        envWithLet = env { envLetBound = Set.union letNames (envLetBound env) }
+        envWithLet = env { envLetBound = Set.union letNames (envLetBound env), envDone = Map.empty }
         env' = evalBindings maxDepth envWithLet allBs
         expanded = concatMap expandUnion allBs
         (valueBs, annotBs) = partitionBindings expanded
         mergedValues = mergeOpenDefs valueBs
-        valBs' = map (reduceBind maxDepth env') mergedValues
+        valBs' = keptBindings maxDepth env' mergedValues
         annBs' = map (reduceBind maxDepth env') annotBs
     in (env', Namespace (valBs' ++ annBs'), reverse (envWarns env'))
   _ -> (env, reduceD maxDepth env e, [])
@@ -655,6 +664,9 @@ reduceD d env (App f x) =
           -- Lambda arguments still inline (specialising on them pays off).
           Lam _ _ | not (envReflect env), isNamedFn env f, not (isConcrete xr), sizeExceeds maxInlineSize f' ->
             App f xr
+          -- (the argument reduced above is the one the rules that reduce
+          -- it look at: reduced once)
+          Lam p body | not (isQuotedParam p), not (isLamExpr x) -> reduceLamArg d env p body x xr pureArg
           Lam _ _ -> let x' = case x of
                            Lam _ _ -> xr
                            _       -> x
@@ -703,10 +715,10 @@ reduceD d env (With body bindings)
   where clash = Set.filter (`Set.member` envFVCache env) (Set.fromList (map bindName bindings))
 reduceD d env (With body bindings) =
   let letNames = Set.fromList [bindName b | b <- bindings]
-      envWithLet = env { envLetBound = Set.union letNames (envLetBound env) }
+      envWithLet = env { envLetBound = Set.union letNames (envLetBound env), envDone = Map.empty }
       env' = evalBindings d envWithLet bindings
       body' = reduceD d env' body
-      bs' = map (reduceBind d env') bindings
+      bs' = keptBindings d env' bindings
       keepBinding b = isResidual (bindBody b) || envIsImpure (bindName b) env'
       residualBs0 = filter keepBinding bs'
       -- (a binding whose value is known is dropped: not while what is left
@@ -1058,6 +1070,12 @@ evalSCC d env (AcyclicSCC b) =
       val = if bindDomain b' == Lazy
             then bindBody b'
             else reduceD d env body
+      -- (what the block keeps of it: the same reduction, when the body is
+      -- the binding's own, not merged with an open definition; and when
+      -- it was reduced, so the block knows what came before it)
+      done e = e { envDone = Map.insert name (Map.size (envDone e), kept) (envDone e) }
+      kept | bindDomain b == Value, b' == b, name `notElem` openOperators = Just val
+           | otherwise = Nothing
       -- Bindings annotated :~ [pure] are never marked impure — the user asserts
       -- the call chain is side-effect-free, and the trait checker validates that
       -- independently.  For all other bindings, mark impure if world-tainted OR
@@ -1091,8 +1109,8 @@ evalSCC d env (AcyclicSCC b) =
       env4 | name `elem` openOperators, isFunctionValue val = env3 { envRec = Set.insert name (envRec env3) }
            | otherwise = env3
   in case val of
-       Error _ -> env4  -- don't insert error nodes (type mismatches, etc.)
-       _       -> envInsert name val env4
+       Error _ -> done env4  -- don't insert error nodes (type mismatches, etc.)
+       _       -> envInsert name val (done env4)
 
 evalSCC _ env (CyclicSCC bs) =
   let recNames = Set.fromList (map bindName bs)
@@ -1113,6 +1131,33 @@ evalSCC _ env (CyclicSCC bs) =
   in markEffects env2
 
 -- ── Reduce a binding's body ──────────────────────────────────────
+
+-- | A binding of a block (or the top level) as it is kept: its value as
+-- evalBindings reduced it (envDone), or reduced here. Only for a name
+-- bound once among bs (one bound twice has two values), reduced after
+-- each of them it names: evalBindings's order does not wait for a name
+-- the enclosing scope has too ((*) defined in a block, used before it),
+-- and that use is reduced again here, with the block's.
+keptBindings :: Int -> Env -> [Binding] -> [Binding]
+keptBindings d env bs = map (keptBinding d env once) bs
+  where once = Map.keysSet (Map.filter (== (1 :: Int)) (Map.fromListWith (+) [(bindName b, 1) | b <- bs]))
+
+keptBinding :: Int -> Env -> Set.Set Text -> Binding -> Binding
+keptBinding d env once b
+  | bindDomain b == Value
+  , bindName b `Set.member` once
+  , Just (i, Just v) <- Map.lookup (bindName b) done
+  , all (before i) (Set.toList (Set.intersection once refs)) = b { bindBody = v, bindParams = [] }
+  | otherwise = reduceBind d env b
+  where
+    done = envDone env
+    e = wrapLambda (bindParams b) (bindBody b)
+    -- (every operator it uses: a builtin one too, which a block may extend)
+    refs = Set.delete (bindName b) (Set.unions [exprFreeVars e, allOps e, exprRecordTags e])
+    allOps ex = case ex of
+      BinOp op l r -> Set.insert op (Set.union (allOps l) (allOps r))
+      _ -> Set.unions (map allOps (exprChildren ex))
+    before i n = maybe False (\(j, _) -> j < i) (Map.lookup n done)
 
 reduceBind :: Int -> Env -> Binding -> Binding
 reduceBind d env b =
@@ -1197,64 +1242,7 @@ reduceApp d env (Lam p body) arg
 -- inlining chains (str_reverse -> map -> fold ...) from copying the same
 -- expression into every use site at each level.
 reduceApp d env (Lam p body) arg
-  | usedTwice p body
-  , ar <- pruneDeadWith (reduceD (d - 1) env arg)
-  , isSharedComputation ar =
-    let used = Set.unions [ exprFreeVars ar, exprAllVars body, Map.keysSet (envMap env)
-                          , envFVCache env ]
-        fresh = freshName p used
-        body' = substExpr p (Name fresh) body
-        env' = (envInsert fresh (Name fresh) env)
-                 { envLetBound = Set.insert fresh (envLetBound env) }
-        result = reduceD (d - 1) env' body'
-        binding = Binding { bindName = fresh, bindParams = [], bindBody = ar
-                          , bindDomain = Value, bindPos = Nothing }
-    in if fresh `Set.member` exprFreeVars result
-         then With result [binding]
-         else result
-  where
-    usedTwice v e = length (take 2 (occ v e)) >= 2
-    occ v (Name n) | n == v = [()]
-    occ v e = concatMap (occ v) (exprChildren e)
-    isSharedComputation e = case e of
-      App _ _       -> not (isCFunctionCall e)  -- FFI calls have their own path
-      BinOp _ _ _   -> True
-      Case _ _      -> True
-      With _ _      -> True
-      _             -> False
--- A parameter used more than once whose argument is not shared above (a
--- constructor application, a record, ...): reduce the argument once rather
--- than once per use. Nested calls such as  f (g (f x))  with f using its
--- parameter several times would otherwise redo the inner work at every use,
--- at every level: exponential time for a small result.
-reduceApp d env (Lam p body) arg
-  | needsReduction arg
-  , length (take 2 (occurrences p body)) >= 2
-  , ar <- reduceD (d - 1) env arg
-  , ar /= arg
-  , not (isWorldTainted env ar) =
-    reduceAppLam d env p body ar
-  where
-    needsReduction e = case e of
-      App _ _ -> not (isCFunctionCall e)
-      Record _ _ -> True
-      FieldAccess _ _ -> True
-      _ -> False
-    occurrences v (Name n) | n == v = [()]
-    occurrences v e = concatMap (occurrences v) (exprChildren e)
--- A parameter the body never uses: the argument is still evaluated (calls
--- are strict) when it has an effect, before the body.
-reduceApp d env (Lam p body) arg
-  | not (isQuotedParam p)
-  , not (lamParamName p `Set.member` exprFreeVars body)
-  , hasEffect env arg            -- checked before reducing: arguments left
-  , ar <- reduceD (d - 1) env arg  -- unreduced must stay so (call-by-name)
-  , hasEffect env ar =
-    let used = Set.unions [ exprFreeVars ar, exprAllVars body, Map.keysSet (envMap env), envFVCache env ]
-        fresh = freshName "_arg" used
-    in With (reduceD (d - 1) env body)
-            [Binding { bindName = fresh, bindParams = [], bindBody = ar, bindDomain = Value, bindPos = Nothing }]
-reduceApp d env (Lam p body) arg = reduceAppLam d env p body arg
+  | not (isQuotedParam p) = reduceLamArg d env p body arg (pruneDeadWith (reduceD (d - 1) env arg)) False
 
 -- Sized type constructors: Int' N val, UInt' N val, Float' N val
 -- Int'/UInt'/Float' are uppercase names, so they auto-construct as records.
@@ -3943,6 +3931,78 @@ dotName :: Expr -> Text -> Text
 dotName (Name n) f        = n <> "." <> f
 dotName (FieldAccess e f1) f2 = dotName e f1 <> "." <> f2
 dotName _ f               = f
+
+-- | A lambda applied to its argument, given the argument reduced (ar0: the
+-- caller's, when it has reduced it already; lazy, reduced only if a rule
+-- needs it): reduced once, whichever rules look at it. (done: the caller
+-- has reduced it, and it has no effect: then it is what the parameter
+-- stands for, reduced, wherever it is used, not reduced there again.)
+isLamExpr :: Expr -> Bool
+isLamExpr e = case e of
+  Lam _ _ -> True
+  _ -> False
+
+reduceLamArg :: Int -> Env -> Text -> Expr -> Expr -> Expr -> Bool -> Expr
+reduceLamArg d env p body arg ar0 _
+  | usedTwice p body
+  , ar <- ar0
+  , isSharedComputation ar =
+    let used = Set.unions [ exprFreeVars ar, exprAllVars body, Map.keysSet (envMap env)
+                          , envFVCache env ]
+        fresh = freshName p used
+        body' = substExpr p (Name fresh) body
+        env' = (envInsert fresh (Name fresh) env)
+                 { envLetBound = Set.insert fresh (envLetBound env) }
+        result = reduceD (d - 1) env' body'
+        binding = Binding { bindName = fresh, bindParams = [], bindBody = ar
+                          , bindDomain = Value, bindPos = Nothing }
+    in if fresh `Set.member` exprFreeVars result
+         then With result [binding]
+         else result
+  where
+    usedTwice v e = length (take 2 (occ v e)) >= 2
+    occ v (Name n) | n == v = [()]
+    occ v e = concatMap (occ v) (exprChildren e)
+    isSharedComputation e = case e of
+      App _ _       -> not (isCFunctionCall e)  -- FFI calls have their own path
+      BinOp _ _ _   -> True
+      Case _ _      -> True
+      With _ _      -> True
+      _             -> False
+-- A parameter used more than once whose argument is not shared above (a
+-- constructor application, a record, ...): reduce the argument once rather
+-- than once per use. Nested calls such as  f (g (f x))  with f using its
+-- parameter several times would otherwise redo the inner work at every use,
+-- at every level: exponential time for a small result.
+reduceLamArg d env p body arg ar0 _
+  | needsReduction arg
+  , length (take 2 (occurrences p body)) >= 2
+  , ar <- ar0
+  , ar /= arg
+  , not (isWorldTainted env ar) =
+    reduceAppLam d env p body ar
+  where
+    needsReduction e = case e of
+      App _ _ -> not (isCFunctionCall e)
+      Record _ _ -> True
+      FieldAccess _ _ -> True
+      _ -> False
+    occurrences v (Name n) | n == v = [()]
+    occurrences v e = concatMap (occurrences v) (exprChildren e)
+-- A parameter the body never uses: the argument is still evaluated (calls
+-- are strict) when it has an effect, before the body.
+reduceLamArg d env p body arg ar0 _
+  | not (lamParamName p `Set.member` exprFreeVars body)
+  , hasEffect env arg            -- checked before reducing: arguments left
+  , ar <- ar0                    -- unreduced must stay so (call-by-name)
+  , hasEffect env ar =
+    let used = Set.unions [ exprFreeVars ar, exprAllVars body, Map.keysSet (envMap env), envFVCache env ]
+        fresh = freshName "_arg" used
+    in With (reduceD (d - 1) env body)
+            [Binding { bindName = fresh, bindParams = [], bindBody = ar, bindDomain = Value, bindPos = Nothing }]
+reduceLamArg d env p body arg ar0 done
+  | done, ar0 /= arg, not (isWorldTainted env ar0) = reduceAppLam d env p body ar0
+reduceLamArg d env p body arg _ _ = reduceAppLam d env p body arg
 
 -- | Apply a lambda by binding its parameter to the argument (the general
 -- case of reduceApp).
