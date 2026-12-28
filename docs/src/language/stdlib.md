@@ -204,14 +204,23 @@ at once, see tasks (`world.task`) in [IO & the World](./io.md#tasks).
 |----------|-----------|-------------|
 | `gc_manage` | `Pointer : Native : Managed` | Wrap an FFI pointer with a finalizer for automatic GC cleanup. See [C FFI — Memory Management](./ffi.md#memory-management-for-ffi-pointers). |
 
-Compiled programs collect garbage with a copying collector. Two environment
-variables help when looking into memory use:
+Compiled programs collect garbage with a copying collector. The first
+collection comes once 8 MiB has been allocated, and each later one once the
+program has allocated the larger of 8 MiB and twice what the last collection
+kept. A program that keeps little alive therefore stays at a few megabytes,
+and one that keeps a lot pays for a collection only as often as its live data
+doubles. Each half of a `par` collects on the same rule, on its own heap.
+
+Two environment variables help when looking into memory use:
 
 - `MILANG_GC_STATS=1` reports each collection on stderr (memory before and
   after, closure environments kept, roots).
-- `MILANG_GC_STRESS=n` collects after every `n` bytes allocated. It is slow;
+- `MILANG_GC_STRESS=n` collects after every `n` bytes allocated, in place of
+  the rule above. With a small `n` it is slow, and that is its use:
   `make test-stress` runs the test suite this way under AddressSanitizer, so
   that a value the collector failed to keep is reported where it is used.
+  With `n` of a few megabytes it bounds memory more tightly than the rule
+  above, at the cost of more collections when much data stays alive.
 
 ## Operators
 

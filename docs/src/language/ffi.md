@@ -496,7 +496,8 @@ MyObj* myobj_create(long val) {
 ### How the GC works
 
 Compiled programs allocate values in an arena. When it has grown past a
-threshold (64 MB, then twice the data that survived the last collection),
+threshold (8 MiB, then the larger of 8 MiB and twice the data that
+survived the last collection; see [Memory Management](./stdlib.md#memory-management)),
 the next iteration of a tail-recursive loop runs a copying collection:
 everything reachable from the program's live variables is copied to a fresh
 arena and the old one is freed. Memory in long-running loops therefore stays

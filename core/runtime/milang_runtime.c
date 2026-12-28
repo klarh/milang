@@ -61,7 +61,12 @@ static MI_TLS int mi_par_depth = 0;
 
 // ── Arena allocator ──
 #define MI_ARENA_BLOCK_SIZE (1024 * 1024)
-#define MI_ARENA_GC_THRESHOLD (64 * 1024 * 1024)
+// The first collection comes after 8 MiB has been allocated; each later one
+// after the larger of that and twice what the last one kept (a small tool
+// stays small, and one with much live data still collects seldom)
+#ifndef MI_ARENA_GC_THRESHOLD
+#define MI_ARENA_GC_THRESHOLD (8 * 1024 * 1024)
+#endif
 // (a half of par collects sooner: many run at once, and their collections
 // leave the waiting heaps' data alone, so they are cheap)
 #ifndef MI_PAR_GC_THRESHOLD
