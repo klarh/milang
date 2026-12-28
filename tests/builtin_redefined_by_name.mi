@@ -1,0 +1,8 @@
+-- A prelude name the program binds to another builtin, passed by name and
+-- called (#31): the prelude's signature for it no longer applies
+floor = toUpper
+
+main world =
+  world.io.println (toString (map floor ["a", "b"]))
+  world.io.println (floor "c")
+  0

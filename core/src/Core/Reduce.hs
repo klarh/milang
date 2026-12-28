@@ -3155,10 +3155,11 @@ detectUnion b = case bindBody b of
 collectTypeEnv :: Env -> [Binding] -> TypeEnv
 collectTypeEnv _env bindings =
   let -- User value bindings: names redefined in non-prelude source
+      -- (a builtin's binding has no position: it is not the user's)
       userValues = Set.fromList [bindName b
                                 | b <- bindings
                                 , bindDomain b == Value || bindDomain b == Lazy
-                                , not (isPreludePos (bindPos b))]
+                                , Just pos <- [bindPos b], not (isPreludePos (Just pos))]
       -- All annotations, tagged with whether they're from prelude
       allAnnots = [(bindName b, bindBody b, isPreludePos (bindPos b))
                   | b <- bindings, bindDomain b == Type]
@@ -3166,10 +3167,19 @@ collectTypeEnv _env bindings =
       annotMap = Map.fromListWith (++) [(n, [(e, fromPrelude)]) | (n, e, fromPrelude) <- allAnnots]
   in foldl (go userValues annotMap) builtinTypeEnv bindings
   where
+    -- (only a value's body says what type the name has: a `::`, `:~`, `:?`
+    -- or `:!` body read as an expression would be a list or a string)
+    go userValues annotMap tenv b
+      | bindDomain b /= Type && bindDomain b /= Value && bindDomain b /= Lazy = tenv
     go userValues annotMap tenv b =
       case Map.lookup (bindName b) annotMap of
-        -- Skip prelude annotations when user has redefined the name
-        Just pairs | all snd pairs, Set.member (bindName b) userValues -> inferOrDetect tenv b
+        -- (a signature the user's value replaces: its body is a type)
+        Just pairs | all snd pairs, Set.member (bindName b) userValues
+                   , bindDomain b == Type -> tenv
+        -- Skip prelude annotations when user has redefined the name (and
+        -- the builtin's type: the name is the user's value now)
+        Just pairs | all snd pairs, Set.member (bindName b) userValues ->
+          inferOrDetect (Map.delete (bindName b) tenv) b
         Just pairs ->
           let types = [exprToType tenv e | (e, _) <- pairs]
           in case types of
@@ -3719,7 +3729,7 @@ typeCheckBindings env bindings =
       tenv = collectTypeEnv env bindings
       -- Only check value/lazy bindings, not annotation bindings
       valueBinds = filter (\b -> bindDomain b == Value || bindDomain b == Lazy) bindings
-      origWarns = concatMap (checkTypeBinding tenv localAnnots) valueBinds
+      origWarns = concatMap (checkTypeBinding tenv localAnnots . dropCompilesBranches) valueBinds
                   ++ concatMap (ctorLiteralWarns env) valueBinds
       -- Also check reduced bodies for operand errors: after inlining,
       -- composition type mismatches (e.g. 2 * toString(...)) become visible.
@@ -3729,6 +3739,24 @@ typeCheckBindings env bindings =
             checkOperands tenv (bindPos b) (bindName b) val
           _ -> []) valueBinds
   in origWarns ++ reducedWarns
+
+-- | A binding as its source is checked: without the code an
+-- `if (compiles #(...))` keeps for when that code compiles (it is the code
+-- compiles checked, and what is left of it is checked where it is used,
+-- in the reduced body); the other branch stands for the whole `if`.
+dropCompilesBranches :: Binding -> Binding
+dropCompilesBranches b = b { bindBody = go (bindBody b) }
+  where
+    go e = case e of
+      App (App (App i c) _) other | isNamed "if" i, isCompilesCall c -> go other
+      _ -> mapChildren go e
+    isCompilesCall c = case c of
+      App g (Quote _) -> isNamed "compiles" g
+      _ -> False
+    isNamed n g = case g of
+      Name m -> stripShadowPrefix m == n
+      Builtin m -> m == n
+      _ -> False
 
 -- | `Tag (fields)` for a declared constructor names exactly its fields:
 -- Rect (width = 3; height = 4) is Rect 3 4; a missing or unknown field is
