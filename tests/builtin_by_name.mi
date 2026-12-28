@@ -1,0 +1,23 @@
+-- A builtin with a prelude signature, passed by name (#31), and a function
+-- with a :? doc line, passed by name
+double x = x * 2
+double :? "Twice x"
+fl :: Float : Int
+fl = floor
+
+main world =
+  world.io.println (toString (map floor [1.5, 2.5]))
+  world.io.println (toString (map round [1.4, 2.6]))
+  world.io.println (toString (map ceil [1.2, 2.0]))
+  world.io.println (toString (map float [3, 4]))
+  world.io.println (toString (map len ["a", "bb"]))
+  world.io.println (toString (map toInt ["5", "x"]))
+  world.io.println (toString (map toFloat ["2.5"]))
+  world.io.println (toString (map fromByte [104, 105]))
+  world.io.println (toString (1.5 |> floor))
+  world.io.println (toString ("abc" |> len))
+  world.io.println (toString (fold bitOr 0 [1, 2, 4]))
+  world.io.println (toString ((fromByte >> toUpper) 97))
+  world.io.println (toString (map fl [1.5, 2.5]))
+  world.io.println (toString (map double [1, 2]))
+  0
