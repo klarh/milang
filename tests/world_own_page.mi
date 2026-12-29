@@ -1,0 +1,8 @@
+-- A native program can give its world a part only the web has (a page of
+-- its own): functions using world.page then compile, given that world.
+lib = import "lib/own_page.mi"
+send world m = world.page.send m
+main world =
+  w = world <- (page = (send = \m -> world.io.println ("sent " + m)))
+  _ = send w "here"
+  send (lib.withPage world) "there"

@@ -687,7 +687,7 @@ checkResolved file resolved =
       modErrs = moduleUnboundErrors file resolved
       msgs = dedupByLine (map fmtWarn userWarns ++ privateAccessErrors resolved
                           ++ (if null modErrs then unboundNameErrors resolved reduced else modErrs)
-                          ++ targetWorldErrors reduced ++ reflectErrors reduced)
+                          ++ targetWorldErrors resolved reduced ++ reflectErrors reduced)
   in (msgs, dedupByLine (sourceWarnings resolved), reduced)
 
 -- | Uses of reflect left unresolved in the program's own bindings after
@@ -717,9 +717,10 @@ reflectErrors _ = []
 -- | Uses of a part of the world the target has not (world.fs on the
 -- web), in the program's own bindings after reduction (so not in a branch
 -- compiles left out). A part no target has is left to the runtime, which
--- names the missing field.
-targetWorldErrors :: Expr -> [(Maybe SrcPos, String)]
-targetWorldErrors (Namespace bs) =
+-- names the missing field; so is a part the program gives a world itself
+-- (w <- (page = ..): a library drawing natively through a page of its own).
+targetWorldErrors :: Expr -> Expr -> [(Maybe SrcPos, String)]
+targetWorldErrors prog (Namespace bs) =
   [ (bindPos b, T.unpack (sourceName (bindName b)) ++ ": " ++ intercalate ", " missing
       ++ (if length missing == 1 then " is" else " are") ++ " not available on the " ++ targetName ++ " target"
       ++ (if all (`elem` withThreads) missing then threadsHint else ""))
@@ -727,10 +728,18 @@ targetWorldErrors (Namespace bs) =
   , maybe False (not . ("<" `isPrefixOf`) . srcFile) (bindPos b)
   , let missing = [ "world." ++ T.unpack (T.intercalate "." p)
                   | p <- nub (chains (foldr Lam (bindBody b) (bindParams b)))
-                  , not (any (p `isPrefixOf`) here), any (p `isPrefixOf`) native ]
+                  , not (any (p `isPrefixOf`) here), any (p `isPrefixOf`) native
+                  , not (any (`Set.member` given) (take 1 p)) ]
   , not (null missing) ]
   where
     here = map fst (targetWorld currentTarget)
+    -- (the fields the program, as written, sets with <-: in an imported
+    -- module, setField with the field's name)
+    given = Set.fromList (setFields prog)
+    setFields ex = case ex of
+      BinOp "<-" l (Record _ bs') -> map bindName bs' ++ concatMap setFields (l : map bindBody bs')
+      App (App (App (Builtin "setField") r) (StringLit k)) v -> k : concatMap setFields [r, v]
+      _ -> concatMap setFields (exprChildren ex)
     native = map fst worldCapabilities
     withThreads = [ "world." ++ T.unpack (T.intercalate "." p) | (p, _) <- targetWorld (Web ThreadsAsync) ]
     targetName = case currentTarget of Web _ -> "web"; Native -> "native"
@@ -756,7 +765,7 @@ targetWorldErrors (Namespace bs) =
     chain al (FieldAccess i f) = (++ [f]) <$> chain al i
     chain al (Name n) = Map.lookup n al
     chain _ _ = Nothing
-targetWorldErrors _ = []
+targetWorldErrors _ _ = []
 
 -- | A binding's name as written: without the prefix the compiler gives
 -- copies of the prelude's and modules' bindings (_S<n>_, _S<n>_M_)
@@ -1072,6 +1081,42 @@ dedupByLine msgs =
       -- Reconstruct with original positions
       posMap = Map.fromList [(lineKey pos, pos) | (pos, _) <- msgs]
   in [(Map.findWithDefault Nothing k posMap, msg) | (k, msg) <- Map.toList grouped]
+
+-- | A module the program reads only as m.field (never m itself: passed,
+-- or kept in a value) keeps only the bindings those fields need, so a
+-- call into a library left as written (m.f x, f too large to inline) does
+-- not bring all of the library into the C. (Only in a program whose main
+-- is a function of the world: another prints its bindings, modules and all.)
+pruneModules :: Expr -> Expr
+pruneModules (Namespace top)
+  | any (\b -> bindName b == "main" && mainFn b) top = Namespace (map prune top)
+  where
+    prune b
+      | Namespace mbs <- bindBody b, null (bindParams b), bindDomain b `elem` [Value, Lazy]
+      , Just fields <- fieldsOnly (bindName b)
+      = let vbs = [x | x <- mbs, bindDomain x `elem` [Value, Lazy]]
+            names = Set.fromList (map bindName vbs)
+            keep = reach vbs names (Set.intersection fields names)
+        in b { bindBody = Namespace [x | x <- mbs, bindName x `Set.member` keep] }
+      | otherwise = b
+    -- (the fields of m the program reads; Nothing if it uses m otherwise)
+    fieldsOnly m = fmap Set.fromList (sequence (concatMap (usesOf m) (map bindBody top)))
+    usesOf m e = case e of
+      FieldAccess (Name n) f | n == m -> [Just f]
+      Name n | n == m -> [Nothing]
+      _ -> concatMap (usesOf m) (exprChildren e)
+    mainFn b = not (null (bindParams b)) || isLam (bindBody b)
+    isLam (Lam _ _) = True
+    isLam _ = False
+    -- (the names among a module's bindings that these need, by name)
+    reach vbs names = go
+      where
+        go seen =
+          let more = Set.unions [ Set.intersection names (exprFreeVars (foldr Lam (bindBody x) (bindParams x)))
+                                | x <- vbs, bindName x `Set.member` seen ]
+              seen' = Set.union seen more
+          in if seen' == seen then seen else go seen'
+pruneModules e = e
 
 -- | Strip deeply nested Namespace content from circular imports for codegen.
 -- Only strips Namespace nesting that contains circular module references
@@ -1972,7 +2017,7 @@ cmdRun cc noCache opts = do
   let file = runFile opts
   (reduced, li) <- loadAndReduce cc noCache file
   hidden0 <- scriptHidden file reduced
-  let stripped = optimize (stripDeepModules 3 reduced)
+  let stripped = optimize (stripDeepModules 3 (pruneModules reduced))
       hidden = hidden0 <> optimizerNames stripped
   -- (headers are found relative to the program, as when compiling it)
   ffi <- ffiHooks cc (("-I" ++ takeDirectory file) : linkArgs li) stripped
@@ -2014,7 +2059,7 @@ cmdCompileNative cc noCache opts = do
   cwd <- getCurrentDirectory
   (reduced, li) <- loadAndReduce cc noCache file
   hidden0 <- scriptHidden file reduced
-  let stripped = optimize (stripDeepModules 3 reduced)
+  let stripped = optimize (stripDeepModules 3 (pruneModules reduced))
       hidden = hidden0 <> optimizerNames stripped
       extraFlags = nub ("-lm" : "-pthread" : linkFlags li)
       extraSrcs  = nub (linkSources li)
@@ -2064,7 +2109,7 @@ cmdRunNative cc noCache opts = do
       Nothing -> pure ()
   (reduced, li) <- loadAndReduce cc noCache file
   hidden0 <- scriptHidden file reduced
-  let stripped = optimize (stripDeepModules 3 reduced)
+  let stripped = optimize (stripDeepModules 3 (pruneModules reduced))
       hidden = hidden0 <> optimizerNames stripped
       cFile = dropExtension file ++ "_native.c"
       binBase = takeDirectory file </> (takeBaseName file ++ "_native")
@@ -2160,7 +2205,7 @@ buildWeb cc noCache file threads out = do
   cwd <- getCurrentDirectory
   (reduced, li) <- loadAndReduce cc noCache file
   hidden0 <- scriptHidden file reduced
-  let stripped = optimize (stripDeepModules 3 reduced)
+  let stripped = optimize (stripDeepModules 3 (pruneModules reduced))
       hidden = hidden0 <> optimizerNames stripped
       ext = takeExtension out
       -- (the native-only libraries are not there)
