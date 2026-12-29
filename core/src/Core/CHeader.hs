@@ -11,7 +11,9 @@ import qualified Data.Set as Set
 import Data.Char (isAlpha, isAlphaNum, isSpace, isUpper, isLower, isDigit, isHexDigit, digitToInt)
 import Data.Bits (shiftL, shiftR, (.|.), (.&.), xor, complement)
 import System.Process (readProcess)
-import Control.Exception (try, SomeException)
+import Control.Exception (try, throwIO, SomeException)
+import Control.Concurrent (forkIO)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import System.FilePath (takeFileName)
 import System.Info (os)
 
@@ -47,7 +49,11 @@ runPreprocessor cc args input = do
 
 parseCHeader :: String -> FilePath -> IO (Either String ([CFunSig], [CEnumConst]))
 parseCHeader cc path = do
-  r <- runPreprocessor cc ["-E", path] ""
+  -- (the three passes at once: each is a run of the compiler, which for
+  -- emcc is seconds of starting up)
+  (r, (dr, origin)) <- both (runPreprocessor cc ["-E", path] "")
+                            (both (extractDefines cc ["-E", path] "")
+                                  (runPreprocessor cc ["-dD", "-E", path] ""))
   case r of
     Left err -> pure $ Left err
     Right output -> do
@@ -55,8 +61,6 @@ parseCHeader cc path = do
       -- (only the header's own: not the compiler's predefined macros,
       -- like MinGW's WIN32, nor those of the system headers it includes)
       defineConsts <- do
-        dr <- extractDefines cc ["-E", path] ""
-        origin <- runPreprocessor cc ["-dD", "-E", path] ""
         pure $ case dr of
           Right dout -> keepDefinedIn True origin (parseDefineConstants dout)
           Left _     -> []
@@ -86,15 +90,15 @@ parseCHeader cc path = do
 parseCHeaderInclude :: String -> String -> IO (Either String ([CFunSig], [CEnumConst]))
 parseCHeaderInclude cc hdr = do
   let input = "#include <" ++ hdr ++ ">\n"
-  r <- runPreprocessor cc ["-E", "-xc", "-"] input
+  (r, (dr, origin)) <- both (runPreprocessor cc ["-E", "-xc", "-"] input)
+                            (both (extractDefines cc ["-E", "-xc", "-"] input)
+                                  (runPreprocessor cc ["-dD", "-E", "-xc", "-"] input))
   case r of
     Left err -> pure $ Left err
     Right output -> do
       -- Extract #define constants via a separate -dM pass
       -- (not the compiler's predefined macros)
       defineConsts <- do
-        dr <- extractDefines cc ["-E", "-xc", "-"] input
-        origin <- runPreprocessor cc ["-dD", "-E", "-xc", "-"] input
         pure $ case dr of
           Right dout -> keepDefinedIn False origin (parseDefineConstants dout)
           Left _     -> []
@@ -869,6 +873,18 @@ keepDefinedIn userOnly (Right out) cs =
       ('\\':c:r) -> let (a, b) = quoted r in ('\\':c:a, b)
       ('"':r) -> ([], r)
       (c:r) -> let (a, b) = quoted r in (c:a, b)
+
+-- | Two actions run at once (the second in a thread of its own; an
+-- exception of it is raised here)
+both :: IO a -> IO b -> IO (a, b)
+both a b = do
+  v <- newEmptyMVar
+  _ <- forkIO (try b >>= putMVar v)
+  x <- a
+  y <- takeMVar v
+  case y of
+    Left e -> throwIO (e :: SomeException)
+    Right y' -> pure (x, y')
 
 -- | Run gcc -dM -E to extract all macro definitions as text
 extractDefines :: String -> [String] -> String -> IO (Either String String)
