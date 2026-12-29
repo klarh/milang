@@ -32,7 +32,8 @@ cSizedBits n
 -- | Codegen state
 data CGState = CGState
   { cgNextId   :: IORef Int
-  , cgTopDefs  :: IORef [String]
+  , cgTopDefs  :: IORef [T.Text]   -- (as text: a large program's C, kept
+                                   -- as Strings, is gigabytes)
   , cgIncludes :: IORef [String]
   }
 
@@ -43,7 +44,7 @@ freshId st = do
   pure n
 
 addTopDef :: CGState -> String -> IO ()
-addTopDef st s = modifyIORef (cgTopDefs st) (s :)
+addTopDef st s = let t = T.pack s in t `seq` modifyIORef' (cgTopDefs st) (t :)
 
 cfunctionToC :: CGState -> String -> CType -> [CType] -> IO String
 cfunctionToC st cname retTy allParamTys = do

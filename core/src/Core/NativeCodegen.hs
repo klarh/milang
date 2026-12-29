@@ -28,7 +28,8 @@ data NType = NInt | NFloat | NString | NRecord Text | NClosure | NUnknown
 -- | State for native code generation
 data NCGState = NCGState
   { ncgNextId   :: IORef Int
-  , ncgTopDefs  :: IORef [String]    -- top-level C function/struct defs (reversed)
+  , ncgTopDefs  :: IORef [Text]      -- top-level C function/struct defs (reversed;
+                                     -- as text: as Strings, gigabytes)
   , ncgIncludes :: IORef [String]    -- #include directives (reversed)
   , ncgScope    :: Map.Map Text String  -- milang name → C variable name
   , ncgGlobals  :: Set.Set Text        -- names that are static globals (don't capture)
@@ -108,7 +109,7 @@ freshId st = do
   pure n
 
 addTopDef :: NCGState -> String -> IO ()
-addTopDef st s = modifyIORef (ncgTopDefs st) (s :)
+addTopDef st s = let t = T.pack s in t `seq` modifyIORef' (ncgTopDefs st) (t :)
 
 addInclude :: NCGState -> String -> IO ()
 addInclude st s = modifyIORef (ncgIncludes st) (s :)
@@ -2430,7 +2431,7 @@ nativeCodegen h hidden expr = do
     hPutStrLn h ""
   defs <- readIORef (ncgTopDefs st)
   -- (identical functions and structs, copies made by inlining, merged)
-  let (defs', mainCode') = dedupeC (T.pack (unlines tagDecls)) (T.pack (concat (reverse defs))) (T.pack mainCode)
+  let (defs', mainCode') = dedupeC (T.pack (unlines tagDecls)) (T.concat (reverse defs)) (T.pack mainCode)
   hPutStr h (T.unpack defs')
   hPutStrLn h ""
   hPutStr h (T.unpack mainCode')
@@ -2449,7 +2450,7 @@ ffiLibrarySource bridge cfuns = do
   pure $ concat
     [ "#define MI_NO_CRASH_HANDLER\n", runtimeSource, "\n"
     , unlines (nub (reverse incs)), unlines tagDecls, "\n"
-    , concat (reverse defs), "\n", bridge, "\n"
+    , T.unpack (T.concat (reverse defs)), "\n", bridge, "\n"
     , concat [ "BR_EXPORT MiVal *mi_ffi_value_" ++ show k ++ "(void) { return br_box(" ++ c ++ "); }\n"
              | (k, c) <- zip [0 :: Int ..] codes ]
     ]
