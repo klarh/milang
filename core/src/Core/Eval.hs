@@ -321,7 +321,7 @@ compileName cx sc n
           -- reducer: (+) given as a function, an extension's fallback)
           | n `elem` binopNames -> \_ -> pure (primOp lbl n)
           -- (reflect left to run time: in a function that was not inlined)
-          | n == "reflect" -> \_ -> throwIn lbl "reflect needs a function known at compile time"
+          | n == "reflect" -> \_ -> throwIn lbl "reflect needs a function known at compile time (a function defined by name, as at the top level, not a value computed at run time)"
           | otherwise -> \_ -> throwIn lbl ("unbound variable: " <> n)
   where lbl = cxLabel cx
 
@@ -1194,7 +1194,7 @@ evalClosed budget reflectV e = do
       noGc = VBuiltin "gc_manage" (\_ -> pure (VBuiltin "gc_manage" (\_ -> failV "gc_manage is not available at compile time")))
       -- (reflect, by the reducer: a function's code, from the code it was
       -- made from)
-      reflectB = VBuiltin "reflect" (\f -> forceV f >>= reflectV >>= maybe (failV "reflect needs a function known at compile time") pure)
+      reflectB = VBuiltin "reflect" (\f -> forceV f >>= reflectV >>= maybe (failV "reflect needs a function known at compile time (a function defined by name, as at the top level, not a value computed at run time)") pure)
       cx = Ctx "<compile time>" (Map.insert "reflect" reflectB (Map.insert "gc_manage" noGc prims')) noFFI cache
   r <- try (do
          setAllocationCounter budget

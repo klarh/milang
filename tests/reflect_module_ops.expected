@@ -1,0 +1,4 @@
+Lam (param = x; body = App (fn = App (fn = Var (name = +); arg = App (fn = App (fn = Var (name = *); arg = Var (name = x)); arg = Int (val = 2))); arg = Int (val = 1)))
+Lam (param = x; body = App (fn = App (fn = Var (name = +); arg = App (fn = App (fn = Var (name = +); arg = App (fn = App (fn = Var (name = *); arg = Var (name = x)); arg = Int (val = 2))); arg = Int (val = 1))); arg = Var (name = x)))
+[+, *]
+10
