@@ -2246,9 +2246,16 @@ emitBindings0 afterGC st0 bindings = do
       (closureDecls, scope1, st1, patches) <- goAssign stWithFwd fwdDecls bindingScope [] selfRecNames closureBs
       -- Then process non-closures (patches are already resolved)
       (otherDecls, scope2, st2, _) <- goAssign st1 [] scope1 [] selfRecNames otherBs
-      -- Order: fwdDecls + closure assignments + patches + other assignments
-      let finalSt' = st2 { ncgForwardDecls = ncgForwardDecls st }
-      pure (closureDecls ++ patches ++ otherDecls, scope2, finalSt')
+      -- Order: fwdDecls + closure assignments + their patches + other
+      -- assignments, each followed by the patches that capture it (a
+      -- closure capturing a value of the group, f x = x + k with k = ..,
+      -- gets k once k is assigned, not the empty variable before it)
+      let otherCVars = Set.fromList (map snd otherBs)
+          (latePatches, earlyPatches) = partition ((`Set.member` otherCVars) . fst) patches
+          otherDecls' = concat [ d : [ pc | (v, pc) <- latePatches, v == cv ]
+                               | (d, (_, cv)) <- zip otherDecls otherBs ]
+          finalSt' = st2 { ncgForwardDecls = ncgForwardDecls st }
+      pure (closureDecls ++ map snd earlyPatches ++ otherDecls', scope2, finalSt')
     else
       go st [] bindingScope selfRecNames bsWithCVars
   where
@@ -2317,7 +2324,7 @@ emitBindings0 afterGC st0 bindings = do
       writeIORef (ncgEnvPatches curSt) patchesBefore
       let newPatches = take (length patchesAfter - length patchesBefore) patchesAfter
           resolvedPatches = map (\(envType, field, val) ->
-            "((" ++ envType ++ " *)" ++ cvar ++ ".as.native.env)->" ++ field ++ " = " ++ val ++ "; ")
+            (val, "((" ++ envType ++ " *)" ++ cvar ++ ".as.native.env)->" ++ field ++ " = " ++ val ++ "; "))
             newPatches
       let assign = if bindDomain b == Lazy
             then cvar ++ " = " ++ code ++ "; "
