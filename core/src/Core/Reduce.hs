@@ -334,8 +334,9 @@ effectfulCall env e = case fst (collectApp e) of
           [] -> Nothing
 
 collectApp :: Expr -> (Expr, [Expr])
-collectApp (App f x) = let (h, args) = collectApp f in (h, args ++ [x])
-collectApp e         = (e, [])
+collectApp = go []
+  where go acc (App f x) = go (x : acc) f
+        go acc e         = (e, acc)
 
 -- | Unwrap a chain of Lam constructors into param names and inner body.
 collectLams :: Expr -> ([Text], Expr)

@@ -1100,11 +1100,20 @@ pruneModules (Namespace top)
         in b { bindBody = Namespace [x | x <- mbs, bindName x `Set.member` keep] }
       | otherwise = b
     -- (the fields of m the program reads; Nothing if it uses m otherwise)
-    fieldsOnly m = fmap Set.fromList (sequence (concatMap (usesOf m) (map bindBody top)))
-    usesOf m e = case e of
-      FieldAccess (Name n) f | n == m -> [Just f]
-      Name n | n == m -> [Nothing]
-      _ -> concatMap (usesOf m) (exprChildren e)
+    -- (one walk for all of them: a walk per module made this the
+    -- program's size times its modules)
+    fieldsOnly m = case Map.lookup m uses of
+      Nothing -> Just Set.empty
+      Just fs -> fs
+    modNames = Set.fromList [ bindName b | b <- top, Namespace _ <- [bindBody b] ]
+    uses = foldl (flip usesIn) Map.empty (map bindBody top)
+    usesIn e acc = case e of
+      FieldAccess (Name n) f | n `Set.member` modNames ->
+        Map.insertWith both n (Just (Set.singleton f)) acc
+      Name n | n `Set.member` modNames -> Map.insert n Nothing acc
+      _ -> foldl (flip usesIn) acc (exprChildren e)
+    both (Just a) (Just b) = Just (Set.union a b)
+    both _ _ = Nothing
     mainFn b = not (null (bindParams b)) || isLam (bindBody b)
     isLam (Lam _ _) = True
     isLam _ = False
