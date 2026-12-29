@@ -25,7 +25,12 @@ data Tok = TId !Text !Bool   -- identifier; True: a field name (after . or ->)
 
 data Kind = KFun | KStruct | KOther deriving (Eq, Ord)
 
-data Item = Item { itKind :: !Kind, itName :: !Text, itToks :: [Tok] }
+data Item = Item { itKind :: !Kind, itName :: !Text, itText :: !Text }
+
+-- | An item's tokens, made where they are used (not kept: for a large
+-- program, holding them all is gigabytes the collector copies)
+itToks :: Item -> [Tok]
+itToks = tokenize . itText
 
 -- | dedupeC globals defs main: the definitions with duplicates merged, and
 -- main with its uses pointed at what they were merged into. globals is C
@@ -155,17 +160,17 @@ splitItems = go . T.lines
           in case rest of
                (end : rest') ->
                  let txt = T.intercalate "\n" (l : body ++ [end])
-                 in Item KStruct (structName end) (tokenize txt) : go rest'
+                 in Item KStruct (structName end) txt : go rest'
                [] -> other l : go ls
       | "static " `T.isPrefixOf` l, "{" `T.isSuffixOf` l, T.any (== '(') l =
           let (body, rest) = break (== "}") ls
           in case rest of
                (end : rest') ->
                  let txt = T.intercalate "\n" (l : body ++ [end])
-                 in Item KFun (funName l) (tokenize txt) : go rest'
+                 in Item KFun (funName l) txt : go rest'
                [] -> other l : go ls
       | otherwise = other l : go ls
-    other l = Item KOther "" (tokenize l)
+    other l = Item KOther "" l
     isStructEnd x = "} " `T.isPrefixOf` x && ";" `T.isSuffixOf` x
     structName x = T.strip (T.dropEnd 1 (T.drop 2 x))
     funName l = lastIdent (T.takeWhile (/= '(') l)
@@ -199,7 +204,8 @@ tokenize = go False
             in TOther num : go False rest'
         | otherwise ->
             let (o, rest') = T.span (\x -> not (isAlpha x || x == '_' || x == '"' || x == '\'' || x == '.' || x == '-' || x == '/' || isDigit x)) rest
-            in TOther (T.cons c o) : go False rest'
+            -- (a slice of t, as the other tokens are: not copied)
+            in TOther (T.take (T.length o + 1) t) : go False rest'
     -- the length of a literal's body and closing quote, after its opening one
     literalLength q s = lenFrom 0 s
       where
