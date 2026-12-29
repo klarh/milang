@@ -4,8 +4,8 @@
 module Main where
 
 import System.Exit (exitFailure, exitWith, ExitCode(..))
-import System.IO (hPutStrLn, stderr, withFile, IOMode(..), stdout, hFlush, hSetBuffering, BufferMode(..), hFileSize, readFile')
-import System.Process (readProcessWithExitCode, createProcess, proc, waitForProcess, CreateProcess(delegate_ctlc, env))
+import System.IO (hPutStrLn, stderr, withFile, IOMode(..), stdout, hFlush, hSetBuffering, BufferMode(..), hFileSize, readFile', openFile)
+import System.Process (readProcessWithExitCode, createProcess, proc, waitForProcess, CreateProcess(delegate_ctlc, env, std_in, std_out, std_err), StdStream(..))
 import System.Directory (removeFile, doesFileExist, getCurrentDirectory, findExecutable, canonicalizePath, makeAbsolute,
                          getXdgDirectory, XdgDirectory(..), createDirectoryIfMissing, renameFile, listDirectory,
                          getModificationTime, setModificationTime, doesPathExist)
@@ -18,6 +18,7 @@ import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy.Char8 as BSL
 import qualified Data.Text as T
 import Data.Char (isDigit, isSpace)
+import Text.Read (readMaybe)
 import qualified Data.Text.IO as TIO
 import qualified Data.Text.Encoding as TE
 import Data.FileEmbed (embedDir)
@@ -39,7 +40,8 @@ import Core.Reduce (primOperatorsToBinOps, reduce, reduceProgram, reduceWithEnv,
 import Core.Eval (runInterpreted)
 import Core.FFIBridge (ffiHooks)
 import Core.Optimize (optimize)
-import Core.NativeCodegen (nativeCodegen)
+import Core.Sys (sysCpuCount)
+import Core.NativeCodegen (nativeCodegen, nativeCodegenParts, CParts(..), renderSingle, renderSplit)
 import Core.Builtins (runtimeBuiltinNames)
 import Core.Prim (binopNames)
 import Core.Prelude (preludeBindings, preludeSrc, ffiNamespace)
@@ -2072,6 +2074,76 @@ runProgram name exe args = do
     signalHint 2  = " (interrupted)"
     signalHint _  = ""
 
+
+-- ── The C compiled in parts ─────────────────────────────────────
+-- A large program's C is compiled as several files at once (each its share
+-- of the program's functions: see renderSplit), as many at a time as there
+-- are processors, then linked. Not with GCC, which compiles one file in
+-- parallel itself (-flto=auto, see ccOptFlags). MILANG_C_SPLIT=0 keeps one
+-- file; =1 splits every program, for GCC too, in as many parts as it can.
+
+-- | The program's C in parts to compile at once, if it is to be split
+cSplit :: [String] -> CParts -> IO (Maybe ([(FilePath, T.Text)], [T.Text], T.Text))
+cSplit optFlags parts = do
+  force <- lookupEnv "MILANG_C_SPLIT"
+  n <- sysCpuCount
+  let wanted = case force of
+        Just "0" -> False
+        Just "1" -> True
+        _ -> "-flto=auto" `notElem` optFlags
+      -- (forced: in as many parts as can be, to test it)
+      minSize = if force == Just "1" then 1 else splitMinSize
+      r@(_, files, _) = renderSplit n minSize parts
+  -- (not a program including C headers: one may define functions, a
+  -- single-header library's under its -D, which every file would define)
+  pure (if wanted && length files >= 2 && null (cpIncludes parts) then Just r else Nothing)
+
+-- | The flags to compile parts with: not GCC's -flto=auto (the parts are
+-- compiled at once already: see cSplit)
+splitFlags :: [String] -> [String]
+splitFlags = filter (/= "-flto=auto")
+
+-- | Characters of C a part has at least (each part also compiles the
+-- runtime's functions it uses: a part much smaller is mostly that)
+splitMinSize :: Int
+splitMinSize = 60000
+
+-- | Compile a program's C in parts in dir (each with cflags), then link
+-- the objects (link: its arguments, given the objects). The C compiler's
+-- exit and errors. (The compilers run as processes, as many at a time as
+-- there are processors, each writing its errors to a file of its own:
+-- waiting on one blocks this program, not them.)
+compileSplit :: String -> [String] -> ([FilePath] -> [String]) -> FilePath
+             -> ([(FilePath, T.Text)], [T.Text], T.Text) -> IO (ExitCode, String)
+compileSplit cc cflags link dir (hdrs, files, mainF) = do
+  mapM_ (\(h, t) -> TIO.writeFile (dir </> h) t) hdrs
+  let srcs = [ dir </> ("part" ++ show i ++ ".c") | i <- [0 .. length files - 1] ] ++ [dir </> "main.c"]
+  mapM_ (uncurry TIO.writeFile) (zip srcs (files ++ [mainF]))
+  n <- sysCpuCount
+  let start f = do
+        let errF = f ++ ".err"
+        errH <- openFile errF WriteMode
+        (_, _, _, ph) <- createProcess (proc cc (cflags ++ ["-c", f, "-o", f ++ ".o"]))
+                           { std_in = NoStream, std_out = UseHandle errH, std_err = UseHandle errH }
+        pure (ph, errF)
+      -- (started: the processes running, oldest first)
+      run [] started = mapM finish started
+      run (f : rest) started
+        | length started >= n = case started of
+            p : ps -> do r <- finish p; (r :) <$> run (f : rest) ps
+            [] -> pure []
+        | otherwise = do p <- start f; run rest (started ++ [p])
+      finish (ph, errF) = do
+        c <- waitForProcess ph
+        e <- readFile' errF
+        pure (c, e)
+  rs <- run srcs []
+  case [ r | r@(ExitFailure _, _) <- rs ] of
+    r : _ -> pure r
+    [] -> do
+      (c, _, e) <- readProcessWithExitCode cc (link [ f ++ ".o" | f <- srcs ]) ""
+      pure (c, e)
+
 -- | Emit C using native function codegen
 cmdCompileNative :: String -> Bool -> CompileOpts -> IO ()
 cmdCompileNative cc noCache opts = do
@@ -2091,13 +2163,22 @@ cmdCompileNative cc noCache opts = do
     Just f | not (isCOutput f) -> do
       let cFile = dropExtension file ++ "_native.c"
           gccArgs = optFlags ++ ["-o", f, cFile, "-I" ++ cwd] ++ extraIncls ++ extraSrcs ++ extraCCFlags ++ extraFlags
-      withFile cFile WriteMode $ \h -> do
-        hPutStrLn h $ "// Compile: " ++ unwords ([cc] ++ optFlags ++ ["-o", f, cFile, "-I" ++ cwd] ++ extraIncls ++ extraSrcs ++ extraCCFlags ++ extraFlags)
-        hPutStrLn h ""
-        nativeCodegen h hidden stripped
-      (gccExit, _, gccErr) <- readProcessWithExitCode cc gccArgs ""
+      parts <- nativeCodegenParts hidden stripped
+      split <- cSplit optFlags parts
+      (gccExit, gccErr) <- case split of
+        Just sp -> withSystemTempDirectory "milang-c" $ \dir ->
+          compileSplit cc (splitFlags optFlags ++ ["-I" ++ cwd, "-I" ++ takeDirectory file] ++ extraIncls ++ extraCCFlags)
+            (\objs -> splitFlags optFlags ++ ["-o", f] ++ objs ++ extraSrcs ++ extraCCFlags ++ extraFlags) dir sp
+        Nothing -> do
+          withFile cFile WriteMode $ \h -> do
+            hPutStrLn h $ "// Compile: " ++ unwords ([cc] ++ optFlags ++ ["-o", f, cFile, "-I" ++ cwd] ++ extraIncls ++ extraSrcs ++ extraCCFlags ++ extraFlags)
+            hPutStrLn h ""
+            TIO.hPutStr h (renderSingle parts)
+          (c, _, e) <- readProcessWithExitCode cc gccArgs ""
+          when (c == ExitSuccess) $ removeFile cFile
+          pure (c, e)
       case gccExit of
-        ExitSuccess -> removeFile cFile
+        ExitSuccess -> pure ()
         ExitFailure code -> do
           hPutStrLn stderr $ "error: C compilation failed (" ++ cc ++ " exit " ++ show code ++ ")"
           unless (null gccErr) $ hPutStrLn stderr gccErr
@@ -2146,7 +2227,17 @@ cmdRunNative cc noCache opts = do
       findExisting (p:ps) = do
         e <- doesFileExist p
         if e then return p else findExisting ps
-  withFile cFile WriteMode $ \h -> nativeCodegen h hidden stripped
+  parts <- nativeCodegenParts hidden stripped
+  TIO.writeFile cFile (renderSingle parts)
+  split <- cSplit optFlags parts
+  -- (the binary out, from the C: one file, or in parts)
+  let buildTo out = case split of
+        Just sp -> withSystemTempDirectory "milang-c" $ \dir ->
+          compileSplit cc (splitFlags optFlags ++ ["-I" ++ cwd, "-I" ++ takeDirectory file] ++ extraIncls ++ extraCCFlags)
+            (\objs -> splitFlags optFlags ++ ["-o", out] ++ objs ++ extraSrcs ++ extraCCFlags ++ extraFlags) dir sp
+        Nothing -> do
+          (c, _, e) <- readProcessWithExitCode cc (optFlags ++ ["-o", out, cFile, "-I" ++ cwd] ++ extraIncls ++ extraSrcs ++ extraCCFlags ++ extraFlags) ""
+          pure (c, e)
   let compileFailed code gccErr = do
         hPutStrLn stderr $ "error: C compilation failed (" ++ cc ++ " exit " ++ show code ++ ")"
         unless (null gccErr) $ hPutStrLn stderr gccErr
@@ -2159,7 +2250,7 @@ cmdRunNative cc noCache opts = do
   noBinCache <- maybe False (`notElem` ["", "0"]) <$> lookupEnv "MILANG_NO_BIN_CACHE"
   if noCache || noBinCache
     then do
-      (gccExit, _, gccErr) <- readProcessWithExitCode cc gccArgs ""
+      (gccExit, gccErr) <- buildTo binBase
       case gccExit of
         ExitSuccess -> pure ()
         ExitFailure code -> compileFailed code gccErr
@@ -2186,8 +2277,7 @@ cmdRunNative cc noCache opts = do
         -- of programs with the same C never see half a binary)
         absC <- makeAbsolute cFile
         let tmp = dir </> (key ++ "." ++ take 12 (hashBytes (BS8.pack absC)) ++ ".tmp" ++ exeExt)
-            args' = optFlags ++ ["-o", tmp, cFile, "-I" ++ cwd] ++ extraIncls ++ extraSrcs ++ extraCCFlags ++ extraFlags
-        (gccExit, _, gccErr) <- readProcessWithExitCode cc args' ""
+        (gccExit, gccErr) <- buildTo tmp
         case gccExit of
           -- (on Windows the rename fails while another run of the same
           -- program has its binary open: that binary is this one, built
@@ -2240,7 +2330,9 @@ buildWeb cc noCache file threads out = do
         preJs = tmp </> "node-pre.js"
         postJs = tmp </> "module-post.js"
         libJs = tmp </> "library.js"
-    withFile cFile WriteMode $ \h -> nativeCodegen h hidden stripped
+    parts <- nativeCodegenParts hidden stripped
+    split <- cSplit optFlags parts
+    when (split == Nothing) $ TIO.writeFile cFile (renderSingle parts)
     writeFile preJs webNodePre
     writeFile libJs webLibrary
     -- (the page scripts the imports bring, each a function of milang)
@@ -2252,9 +2344,16 @@ buildWeb cc noCache file threads out = do
           _ -> [ "-sMODULARIZE=1", "-sEXPORT_ES6=1", "-sEXPORT_NAME=milangProgram"
                , "-sENVIRONMENT=web,worker,node", "-sINVOKE_RUN=0"
                , "-sEXPORTED_RUNTIME_METHODS=callMain", "--extern-post-js", postJs ]
-        args = [cFile] ++ common ++ ["--js-library", libJs] ++ concat [ ["--js-library", j] | j <- nub (linkJs li) ]
+        linkArgs srcs = srcs ++ common ++ ["--js-library", libJs] ++ concat [ ["--js-library", j] | j <- nub (linkJs li) ]
                ++ kind ++ ["-o", moduleOut]
-    (ec, _, err) <- readProcessWithExitCode cc args ""
+    (ec, err) <- case split of
+      Just sp -> withSystemTempDirectory "milang-c" $ \dir ->
+        compileSplit cc (splitFlags optFlags ++ ["-I" ++ cwd, "-I" ++ takeDirectory file] ++ nub (map ("-I" ++) (linkIncludes li))
+                           ++ nub (linkCCFlags li) ++ webFlags threads)
+          linkArgs dir sp
+      Nothing -> do
+        (c, _, e) <- readProcessWithExitCode cc (linkArgs [cFile]) ""
+        pure (c, e)
     case ec of
       ExitSuccess -> pure ()
       ExitFailure code -> do
@@ -2369,8 +2468,16 @@ ccOptFlags cc = do
   let isGcc = case r of
         Just (ExitSuccess, out, _) -> "Free Software Foundation" `isInfixOf` out
         _ -> False
+      -- (GCC 10 on: -flto=auto splits the program, one C file, into
+      -- partitions compiled in parallel, as many as there are cores)
+      gccMajor = case r of
+        Just (_, out, _) -> case [ w | w <- words (takeWhile (/= '\n') out), (d : _) <- [w], isDigit d, '.' `elem` w ] of
+          w : _ -> readMaybe (takeWhile isDigit w) :: Maybe Int
+          [] -> Nothing
+        _ -> Nothing
   pure $ "-O2" : if isGcc
     then ["-fno-schedule-insns2", "-fno-gcse", "-fno-expensive-optimizations", "-fno-tree-pta"]
+         ++ [ "-flto=auto" | maybe False (>= 10) gccMajor ]
     else []
 
 -- | The binary cache's key: what the C compiler is given (the compiler,

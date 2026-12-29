@@ -84,6 +84,17 @@ The generated C compiles with `gcc` (or `clang`) and links against the standard 
 gcc output.c -o program
 ```
 
+A large program's C is compiled on every processor at once. With GCC (10
+or later), milang passes `-flto=auto`, which splits the one file's work
+into parts compiled in parallel. With another C compiler (clang, or emcc
+for `--target web`), milang writes the program as several files instead,
+each a share of its functions with a header declaring the rest, compiles
+them at once, and links them. (A program that includes C headers stays
+one file: a header may define functions, which every file would define.)
+`MILANG_C_SPLIT=0` keeps one file;
+`MILANG_C_SPLIT=1` splits every program, in as many parts as it can (to
+test the split).
+
 `milang run` keeps the binaries it compiles in a cache (`~/.cache/milang/bin`
 on Linux): running a program again whose C is the same (with the same C
 compiler, flags, FFI sources and headers) starts the cached binary without

@@ -32,6 +32,7 @@ int milang_strtod(const char *s, double *out) {
 #include "../runtime/milang_sys.c"
 
 double milang_time_now(void) { return milang_sys_time_now(); }
+int milang_cpu_count(void) { return milang_sys_cpu_count(); }
 double milang_time_monotonic(void) { return milang_sys_time_monotonic(); }
 void milang_sleep(double secs) { milang_sys_sleep(secs); }
 int milang_random_bytes(unsigned char *buf, int n) { return milang_sys_random_bytes(buf, (size_t)n); }
