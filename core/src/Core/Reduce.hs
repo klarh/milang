@@ -64,6 +64,9 @@ data Env = Env
   , envReflect :: !Bool                 -- reducing a function for reflect:
                                         -- every helper it calls is inlined,
                                         -- whatever its size
+  , envPreReduced :: !(Set.Set Text)   -- functions hoisted out of a module
+                                        -- reduced when it was loaded (see
+                                        -- hoistModules): kept as they are
   , envDone :: !(Map.Map Text (Int, Maybe Expr))
                                         -- a block's value bindings as
                                         -- evalBindings reduced them, in the
@@ -83,7 +86,7 @@ data Warning
 
 emptyEnv :: Env
 emptyEnv = Env Map.empty Set.empty Set.empty Set.empty Map.empty Map.empty [] Map.empty False Nothing Set.empty Set.empty
-               (map fst worldCapabilities) False Map.empty
+               (map fst worldCapabilities) False Set.empty Map.empty
 
 -- | Initial env with Builtin entries for all builtin names.
 -- When the prelude is evaluated, its definitions override these entries.
@@ -775,8 +778,18 @@ reduceD d env (FieldAccess e field) =
         Record _ bs -> any (\b -> bindName b /= field && hasEffect env (bindBody b)) bs
         _ -> False
       result = if othersEffect then FieldAccess e' field else reduceFieldAccess e' field
+      -- (a function of a module reduced when it was loaded, with the
+      -- bindings of it that it uses, is reduced already: reduced again
+      -- here, reading one function redid most of its module)
+      fromReduced = case e' of
+        Namespace bs -> any isReducedMarker bs
+        _ -> False
   in case result of
-       With _ _ -> reduceD d env result
+       With _ _ | not fromReduced -> reduceD d env result
+       -- (an operator open to others' types names itself inside, as
+       -- { (+) = ...; ... }: renamed there, as reducing it would, so the
+       -- two are not one name to code generation)
+       With v bs -> With v (map unshadowSelf bs)
        _        -> result
 
 -- A module reduced when it was loaded (markReduced) is not reduced again
@@ -950,7 +963,7 @@ evalBindings d env bindings =
       -- (functions hoisted out of a module reduced when it was loaded:
       -- see hoistModules)
       reducedNames = Set.fromList [ bindName b | b <- bindings, isReducedMarker' b ]
-      env2 = foldl (evalSCC d reducedNames) env1 sccs
+      env2 = foldl (evalSCC d reducedNames) env1 { envPreReduced = Set.union reducedNames (envPreReduced env1) } sccs
       -- Type and trait checking integrated into the unified reducer
       -- Use original bindings (not expanded) for type checking to avoid
       -- expandUnion constructor bindings overriding detectUnion arity-0 types
@@ -1193,6 +1206,12 @@ keptBindings d env bs = map (keptBinding d env once) bs
 
 keptBinding :: Int -> Env -> Set.Set Text -> Binding -> Binding
 keptBinding d env once b
+  -- (a function hoisted out of a module reduced when it was loaded, a
+  -- recursive one too, or one using one, which envDone does not have)
+  | bindDomain b == Value, bindName b `Set.member` envPreReduced env
+  , not (isNamespaceVal (bindBody b)), bindName b `notElem` openOperators
+  , bindName b `Set.member` once =
+      b { bindBody = wrapLambda (bindParams b) (bindBody b), bindParams = [] }
   | bindDomain b == Value
   , bindName b `Set.member` once
   , Just (i, Just v) <- Map.lookup (bindName b) done
@@ -1728,10 +1747,12 @@ reduceFieldAccess (Namespace bs) field =
   let valueBs = [b | b <- bs, bindDomain b == Value || bindDomain b == Lazy]
   in case [(wrapLambda (bindParams b) (bindBody b)) | b <- valueBs, bindName b == field] of
     (v:_) ->
-      let fvs = exprFreeVars v
+      -- (and the operators they use: a module's own (+), used infix)
+      let refs x = Set.union (exprFreeVars x) (allOpNames x)
+          fvs = refs v
           nsNames = Set.fromList (map bindName valueBs)
           directDeps = Set.intersection fvs nsNames
-          allDeps = closureNsDeps valueBs directDeps nsNames
+          allDeps = closureNsDepsBy refs valueBs directDeps nsNames
           depBs = [b | b <- valueBs, bindName b `Set.member` allDeps]
           in if Set.null allDeps
          then v
@@ -1774,7 +1795,11 @@ isPrivateName n = case T.uncons n of
 -- Given a set of directly needed names and the full set of namespace names,
 -- expand to include all transitively referenced namespace bindings.
 closureNsDeps :: [Binding] -> Set.Set Text -> Set.Set Text -> Set.Set Text
-closureNsDeps bs pending nsNames = go pending Set.empty
+closureNsDeps = closureNsDepsBy exprFreeVars
+
+-- | closureNsDeps, with what a binding refers to given
+closureNsDepsBy :: (Expr -> Set.Set Text) -> [Binding] -> Set.Set Text -> Set.Set Text -> Set.Set Text
+closureNsDepsBy refs bs pending nsNames = go pending Set.empty
   where
     bMap = Map.fromList [(bindName b, b) | b <- bs]
     go todo visited
@@ -1782,7 +1807,7 @@ closureNsDeps bs pending nsNames = go pending Set.empty
       | otherwise =
           let new = Set.difference todo visited
               visited' = Set.union visited new
-              newFvs = Set.unions [ exprFreeVars (wrapLambda (bindParams b) (bindBody b))
+              newFvs = Set.unions [ refs (wrapLambda (bindParams b) (bindBody b))
                                   | n <- Set.toList new
                                   , Just b <- [Map.lookup n bMap] ]
               todo' = Set.intersection newFvs nsNames
@@ -4504,3 +4529,16 @@ pruneUnreached bs
 -- reduced when it was loaded
 isReducedMarker' :: Binding -> Bool
 isReducedMarker' b = bindDomain b == Doc && bindBody b == StringLit reducedMarkerName
+
+-- | A binding whose value is a block that binds the binding's own name
+-- again (an open operator's { (+) = ...; ... }): that inner name renamed.
+unshadowSelf :: Binding -> Binding
+unshadowSelf b = case bindBody b of
+  With body inner | any ((== n) . bindName) inner ->
+    let fresh = freshName n (exprAllVars (bindBody b))
+        ren = substExpr n (Name fresh)
+    in b { bindBody = With (ren body)
+             [ ib { bindName = if bindName ib == n then fresh else bindName ib
+                  , bindBody = ren (bindBody ib) } | ib <- inner ] }
+  _ -> b
+  where n = bindName b
