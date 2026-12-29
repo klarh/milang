@@ -13,7 +13,7 @@
 -- running every test under both backends keep the two in step.
 module Core.Prim
   ( Prim(..)
-  , prims, lookupPrim
+  , prims, lookupPrim, lastErrorCall
   , binop, binopNames
   , truthy, valsEqual, typeName
   , formatValue, formatBytes
@@ -39,7 +39,8 @@ import Foreign.Marshal.Alloc (allocaBytes, alloca)
 import Foreign.Ptr (Ptr)
 import Foreign.Storable (peek)
 import GHC.Float (float2Double, double2Float, castFloatToWord32, castWord32ToFloat, castDoubleToWord64, castWord64ToDouble)
-import System.IO.Unsafe (unsafeDupablePerformIO)
+import System.IO.Unsafe (unsafeDupablePerformIO, unsafePerformIO)
+import Data.IORef (IORef, newIORef, writeIORef)
 
 import Core.Value
 
@@ -639,7 +640,9 @@ prims =
       msg <- case m of
         VStr s -> pure s
         _ -> formatValue m
-      failV (decodeLenient msg)
+      -- (noted for the compile-time evaluator, whatever runs this)
+      let m' = decodeLenient msg
+      unsafePerformIO (writeIORef lastErrorCall (Just m')) `seq` failV m'
   , Prim "byteAt" 2 $ \[s0, i0] -> do
       s <- expectString "byteAt" s0
       i <- expectIndex "byteAt" i0
@@ -823,3 +826,10 @@ parseIntStrict s = case BC.uncons s of
     digits r | not (BS.null r) && BC.all isDigit r = Just (BS.foldl' (\acc c -> acc * 10 + fromIntegral (c - 48)) 0 r)
              | otherwise = Nothing
 
+
+
+-- | The message of the last error call: the compile-time evaluator tells
+-- the program's own error (error "...") from what it could not evaluate
+{-# NOINLINE lastErrorCall #-}
+lastErrorCall :: IORef (Maybe Text)
+lastErrorCall = unsafePerformIO (newIORef Nothing)

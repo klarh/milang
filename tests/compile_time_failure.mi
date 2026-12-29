@@ -1,0 +1,8 @@
+-- A call whose arguments are all known is run at compile time; when it
+-- fails with the program's error it is reported then, as a warning (the
+-- call is not always run: here it is in a branch the program does not take)
+total xs = xs ->
+  [] = 0
+  [x, ...rest] = if (x < 0) (error "total: a negative number") (x + total rest)
+main world =
+  world.io.println (if (len world.argv > 99) (toString (total [1, 0 - 2])) "ok")

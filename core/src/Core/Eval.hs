@@ -1187,7 +1187,9 @@ reportError ex
 -- is the same on every run, so compilation stays deterministic. Also
 -- returns the bytes allocated, and whether it stopped for lack of budget
 -- (or stack) rather than an error in the program.
-evalClosed :: Int64 -> (Value -> IO (Maybe Value)) -> Expr -> IO (Maybe Value, Int64, Bool)
+-- (the result; the allocation used; whether the budget ran out; and the
+-- program's error, an error call's message, when it failed with one)
+evalClosed :: Int64 -> (Value -> IO (Maybe Value)) -> Expr -> IO (Maybe Value, Int64, Bool, Maybe Text)
 evalClosed budget reflectV e = do
   cache <- newIORef Map.empty
   let prims' = Map.fromList [(primName p, primValue p) | p <- prims]
@@ -1196,6 +1198,7 @@ evalClosed budget reflectV e = do
       -- made from)
       reflectB = VBuiltin "reflect" (\f -> forceV f >>= reflectV >>= maybe (failV "reflect needs a function known at compile time (a function defined by name, as at the top level, not a value computed at run time)") pure)
       cx = Ctx "<compile time>" (Map.insert "reflect" reflectB (Map.insert "gc_manage" noGc prims')) noFFI cache
+  writeIORef lastErrorCall Nothing
   r <- try (do
          setAllocationCounter budget
          enableAllocationLimit
@@ -1204,11 +1207,19 @@ evalClosed budget reflectV e = do
          pure v)
   disableAllocationLimit
   left <- getAllocationCounter
+  called <- readIORef lastErrorCall
   let used = max 0 (min budget (budget - left))
   pure (case r of
-    Right v -> (Just v, used, False)
-    Left (ex :: SomeException) -> (Nothing, used, exhausted ex))
+    Right v -> (Just v, used, False, Nothing)
+    Left (ex :: SomeException) -> (Nothing, used, exhausted ex, programError called ex))
   where
+    -- (only an error call's: not what the evaluator could not do, a name
+    -- it was not given)
+    programError called ex
+      | Just (ErrorIn msg lbl) <- fromException ex, called == Just msg =
+          Just (if lbl `elem` ["<top level>", "<compile time>"] then msg else msg <> " (in " <> lbl <> ")")
+      | Just (MiError msg) <- fromException ex, called == Just msg = Just msg
+      | otherwise = Nothing
     exhausted ex = case fromException ex of
       Just AllocationLimitExceeded -> True
       Nothing -> case fromException ex of

@@ -28,7 +28,7 @@ import Data.IORef
 import Data.Maybe (isJust)
 import System.IO.Unsafe (unsafePerformIO, unsafeInterleaveIO)
 import Data.List (nub, isPrefixOf, isInfixOf, sort, sortOn, intercalate)
-import Control.Exception (catch, IOException, throwIO)
+import Control.Exception (catch, IOException, throwIO, evaluate)
 import Data.Aeson.Encode.Pretty (encodePretty)
 import Options.Applicative
 
@@ -36,7 +36,7 @@ import Core.Syntax
 import Core.Parser (parseProgram, parseProgramWith, parseExpr)
 import Core.Lexer (Assoc(..), OpTable)
 import Text.Megaparsec (errorBundlePretty)
-import Core.Reduce (primOperatorsToBinOps, reduce, reduceProgram, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, patVars, substExpr, isPrivateName, chainOpen, worldCapabilities, Target(..), Threads(..), targetWorld, builtinEnvFor, markReduced)
+import Core.Reduce (takeEvalFailures, exprSize, primOperatorsToBinOps, reduce, reduceProgram, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, patVars, substExpr, isPrivateName, chainOpen, worldCapabilities, Target(..), Threads(..), targetWorld, builtinEnvFor, markReduced)
 import Core.Eval (runInterpreted)
 import Core.FFIBridge (ffiHooks)
 import Core.Optimize (optimize)
@@ -644,6 +644,22 @@ loadAndReduce cc noCache file = do
   mapM_ (\(pos, msg) -> hPutStrLn stderr $ "error: " ++ fmtLoc file pos ++ ": " ++ msg) msgs
   unless (null warns) noteWarned
   mapM_ (\(pos, msg) -> hPutStrLn stderr $ "warning: " ++ fmtLoc file pos ++ ": " ++ msg) warns
+  -- (calls run at compile time that failed with the program's error, as a
+  -- shader compiler refusing its function: they fail so when it runs)
+  _ <- evaluate (exprSize reduced)
+  failed <- takeEvalFailures
+  unless (null failed) noteWarned
+  -- (one for each error: the calls a failing one makes fail with it too)
+  -- (named by a public function, scene.kernel, rather than a helper of
+  -- it, when one failed with the error too)
+  -- (the same error, with or without where in a library it was raised,
+  -- is one)
+  let public (fn, _) = not ("_" `T.isPrefixOf` sourceName fn)
+      errorOf = fst . T.breakOn " (in " . snd
+      firstOf = [ head ([ f | f <- failed, errorOf f == m, public f ] ++ [ f | f <- failed, errorOf f == m ])
+                | m <- nub (map errorOf failed) ]
+  mapM_ (\(fn, msg) -> hPutStrLn stderr $ "warning: " ++ file ++ ": " ++ T.unpack (sourceName fn)
+          ++ ", given arguments known at compile time, fails: " ++ T.unpack msg) firstOf
   if not (null msgs)
     then do
       hPutStrLn stderr $ show (length msgs) ++ " error(s)"
