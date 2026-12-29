@@ -8,6 +8,7 @@ module Core.Reduce
   , nativeBuiltinNames
   , builtinNames
   , worldCapabilities, Target(..), Threads(..), targetWorld, builtinEnvFor
+  , markReduced
   ) where
 
 import Core.Capabilities (CapContext(..), CapIssue(..), capabilityIssues)
@@ -778,15 +779,32 @@ reduceD d env (FieldAccess e field) =
        With _ _ -> reduceD d env result
        _        -> result
 
+-- A module reduced when it was loaded (markReduced) is not reduced again
+-- in each module importing it: a module refers only to its own bindings
+-- (and the prelude's it keeps), so the importer's scope changes nothing
+-- in it. (Reduced again, the work grew with the depth of the imports.)
+-- (Its unions' constructors, which loading leaves out of the module's
+-- bindings, are added as reducing it adds them; a module spreading
+-- another, ... = import, is reduced again: its spread is made again.)
+reduceD d env e@(Namespace bindings)
+  | any isReducedMarker bindings, all ((/= "...") . bindName) bindings =
+      let present = Set.fromList (map bindName bindings)
+          withCtors b = b : [ reduceBind d env c | c <- drop 1 (expandUnion b)
+                                                 , not (bindName c `Set.member` present) ]
+          bindings' = concatMap withCtors bindings
+      in if length bindings' == length bindings then e else Namespace bindings'
+
 reduceD d env (Namespace bindings) =
   let allBs = expandSpreads bindings
       expanded = concatMap expandUnion allBs
       (valueBs, annotBs) = partitionBindings expanded
       mergedValues = mergeOpenDefs valueBs
       letNames = Set.fromList [bindName b | b <- expanded]
-      envWithLet = env { envLetBound = Set.union letNames (envLetBound env) }
+      envWithLet = env { envLetBound = Set.union letNames (envLetBound env), envDone = Map.empty }
       env' = evalBindings d envWithLet expanded
-      valBs' = map (reduceBind d env') mergedValues
+      -- (as evalBindings reduced them, as a block's are: reducing each
+      -- again doubled the work at every level of modules importing modules)
+      valBs' = keptBindings d env' mergedValues
       annBs' = map (reduceBind d env') annotBs
       allOut = valBs' ++ annBs'
   in Namespace allOut
@@ -2412,7 +2430,10 @@ hoistModules bs0 = go Set.empty bs0
                   d { bindBody = renameFree (Name . ren) (Set.difference moved (Set.fromList (bindParams d))) (bindBody d) }
               | otherwise = d
         in if Set.null moved then ([], m)
-           else (ctorBs ++ hoistedBs ++ annotBs, m { bindBody = Namespace (map inner ns) })
+           -- (what is left of the module is no longer as its loading
+           -- reduced it: its functions are reached by their new names, and
+           -- it is reduced again with them)
+           else (ctorBs ++ hoistedBs ++ annotBs, m { bindBody = Namespace (map inner (filter (not . isReducedMarker) ns)) })
       _ -> ([], m)
 
     -- by content, not name: a module imported in several places (std/string
@@ -4335,3 +4356,17 @@ ctorFields env tag
   | otherwise = Nothing
   where unwrapWith (With e _) = unwrapWith e
         unwrapWith e = e
+
+-- | A module's bindings as its loading reduced them, marked so (a private
+-- doc binding, which reduction and code generation pass over)
+markReduced :: Expr -> Expr
+markReduced (Namespace bs)
+  | not (any isReducedMarker bs) = Namespace (bs ++ [Binding Doc reducedMarkerName [] (StringLit "") Nothing])
+markReduced e = e
+
+reducedMarkerName :: Text
+reducedMarkerName = "__reduced__"
+
+isReducedMarker :: Binding -> Bool
+isReducedMarker b = bindDomain b == Doc && bindName b == reducedMarkerName
+
