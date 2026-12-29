@@ -1,7 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 module Core.Reduce
   ( reduce, reduceProgram, reduceWithEnv, Env, emptyEnv, builtinEnv
-  , Warning(..), warnings
+  , Warning(..), warnings, takeEvalFailures
   , exprFreeVars, patVars, exprSize, isIfCase, isPrivateName, chainOpen, primOperatorsToBinOps
   , envInsert, envMap, envLookup
   , substExpr
@@ -64,6 +64,9 @@ data Env = Env
                                         -- bound): for compiles
   , envWorld :: [[Text]]                -- the world's capabilities on the
                                         -- target compiled for (compiles)
+  , envTried :: !Bool                   -- reducing what world.task.try runs:
+                                        -- its errors are caught, so one met
+                                        -- at compile time is not warned of
   , envReflect :: !Bool                 -- reducing a function for reflect:
                                         -- every helper it calls is inlined,
                                         -- whatever its size
@@ -89,7 +92,7 @@ data Warning
 
 emptyEnv :: Env
 emptyEnv = Env Map.empty Set.empty Set.empty Set.empty Map.empty Map.empty [] Map.empty False Nothing Set.empty Set.empty
-               (map fst worldCapabilities) False Set.empty Map.empty
+               (map fst worldCapabilities) False False Set.empty Map.empty
 
 -- | Initial env with Builtin entries for all builtin names.
 -- When the prelude is evaluated, its definitions override these entries.
@@ -568,7 +571,9 @@ reduceD d env (App f x) =
   -- The reduced argument is shared with the paths below, so a builtin that
   -- can't fold doesn't cost a second reduction of its argument (which made
   -- nested builtin calls exponential).
-  let xr = reduceArg d env x in
+  let xr = reduceArg d (case f of
+                         FieldAccess _ "try" -> env { envTried = True }
+                         _ -> env) x in
   -- (not when the argument has an effect: len [c.f 1, c.f 2] must still
   -- make both calls)
   let pureArg = not (hasEffect env xr) in
@@ -4445,7 +4450,7 @@ evalConstCallAs recursive key callSize d env call = do
           r@(Record "Reflected" _) -> exprToValue r
           _ -> Nothing
   deps <- closedDeps env call
-  v <- evalBudgeted recursive reflectHook key call deps
+  v <- evalBudgeted recursive (not (envTried env)) reflectHook key call deps
   e <- valueToCode v
   -- (a large result is kept when the call was given as much: a part of
   -- its arguments, no new constant)
@@ -4638,11 +4643,11 @@ evalMemo :: IORef (Map.Map String [([(Text, Expr)], Maybe Value)])
 evalMemo = unsafePerformIO (newIORef Map.empty)
 
 {-# NOINLINE evalBudgeted #-}
-evalBudgeted :: Bool -> (Value -> IO (Maybe Value)) -> Text -> Expr -> [Binding] -> Maybe Value
-evalBudgeted recursive hook key call deps
+evalBudgeted :: Bool -> Bool -> (Value -> IO (Maybe Value)) -> Text -> Expr -> [Binding] -> Maybe Value
+evalBudgeted recursive note hook key call deps
   -- (printing a large expression can cost far more than evaluating it:
   -- reduced expressions share subtrees, which show expands)
-  | sizeExceeds 2000 call = unsafePerformIO (evalFresh recursive hook key whole)
+  | sizeExceeds 2000 call = unsafePerformIO (evalFresh recursive note hook key whole)
   | otherwise = unsafePerformIO $ do
   let k = show call
       ds = [(bindName b, bindBody b) | b <- deps]
@@ -4650,7 +4655,7 @@ evalBudgeted recursive hook key call deps
   case [r | (ds', r) <- Map.findWithDefault [] k memo, sameDeps ds ds'] of
     r : _ -> pure r
     [] -> do
-      r <- evalFresh recursive hook key whole
+      r <- evalFresh recursive note hook key whole
       atomicModifyIORef' evalMemo (\m -> (Map.insertWith (++) k [(ds, r)] m, ()))
       pure r
   where
@@ -4664,13 +4669,13 @@ evalBudgeted recursive hook key call deps
 -- (recursive: whether the call is a recursive function's, which the
 -- reducer's unrolling meets again with nearly the same arguments: one that
 -- ran out of budget is not tried again)
-evalFresh :: Bool -> (Value -> IO (Maybe Value)) -> Text -> Expr -> IO (Maybe Value)
-evalFresh recursive hook key e = do
+evalFresh :: Bool -> Bool -> (Value -> IO (Maybe Value)) -> Text -> Expr -> IO (Maybe Value)
+evalFresh recursive note hook key e = do
   left <- readIORef evalBudgetLeft
   tooBig <- readIORef evalTooBig
   if left <= 0 || (recursive && key `Set.member` tooBig) then pure Nothing else do
     let budget = min left (if recursive then evalCallBudget else evalLargeCallBudget)
-    (r, used, exhausted) <- evalClosed budget hook e
+    (r, used, exhausted, failure) <- evalClosed budget hook e
     atomicModifyIORef' evalBudgetLeft (\x -> (x - used, ()))
     dbg <- lookupEnv "MILANG_DEBUG_CONST_EVAL"
     case dbg of
@@ -4682,7 +4687,24 @@ evalFresh recursive hook key e = do
       Nothing | exhausted, recursive, key /= "" ->
         atomicModifyIORef' evalTooBig (\x -> (Set.insert key x, ()))
       _ -> pure ()
+    -- (a function given known arguments that fails with the program's
+    -- error, a shader compiler refusing its function, fails so when the
+    -- program runs that call: noted, to warn of it)
+    case failure of
+      Just msg | note, key /= "" ->
+        atomicModifyIORef' evalFailures (\x -> ((key, msg) : x, ()))
+      _ -> pure ()
     pure r
+
+-- | Calls run at compile time that failed with the program's error: the
+-- function called and the error (see evalFresh)
+{-# NOINLINE evalFailures #-}
+evalFailures :: IORef [(Text, Text)]
+evalFailures = unsafePerformIO (newIORef [])
+
+-- | The failures noted since the last call, each once, oldest first
+takeEvalFailures :: IO [(Text, Text)]
+takeEvalFailures = nub . reverse <$> atomicModifyIORef' evalFailures (\x -> ([], x))
 
 recordLike :: Expr -> Bool
 recordLike (Record _ _) = True
