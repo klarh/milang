@@ -1,0 +1,12 @@
+-- A module whose helpers come before the operator they use, (+) from a
+-- record bound below them; its main is called from another program
+_l = import "std/list"
+_at vs k = default (x = 0) (_l.at vs (k % len vs))
+edges vs = map (\k -> (a = _at vs k; b = _at vs (k + 1))) (range 0 (len vs))
+moved v k = v + k
+ops = import "later_ops.mi"
+{(+)} = ops
+main world =
+  n = len world.argv
+  vs = map (\i -> moved (x = i) n) [1, 2, 3]
+  world.io.println (toString (map (\e -> e.a.x + e.b.x) (edges vs)))

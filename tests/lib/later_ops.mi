@@ -1,0 +1,5 @@
+-- A vector (+) for later_ops_main.mi
+(+) a b = (l = _kind a; r = _kind b) ->
+  {l = "v"; r = "v"} = (x = a.x + b.x)
+  {l = "v"; r = "s"} = (x = a.x + b)
+_kind x = if (typeOf x == "Record") "v" "s"

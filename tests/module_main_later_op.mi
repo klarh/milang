@@ -1,0 +1,4 @@
+-- Another module's main, run here: its helpers, before the (+) they use
+-- (bound below them), are given it once it is bound, not before
+mod = import "lib/later_ops_main.mi"
+main world = mod.main world
