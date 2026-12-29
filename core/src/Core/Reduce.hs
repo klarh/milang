@@ -791,8 +791,12 @@ reduceD d env e@(Namespace bindings)
       let present = Set.fromList (map bindName bindings)
           withCtors b = b : [ reduceBind d env c | c <- drop 1 (expandUnion b)
                                                  , not (bindName c `Set.member` present) ]
-          bindings' = concatMap withCtors bindings
-      in if length bindings' == length bindings then e else Namespace bindings'
+          -- (a function hoistModules moved out of it is left here as its
+          -- new name: the function that name is, as reducing it gives)
+          alias b = case bindBody b of
+            Name _ | null (bindParams b), bindDomain b `elem` [Value, Lazy] -> b { bindBody = reduceD d env (bindBody b) }
+            _ -> b
+      in Namespace (map alias (concatMap withCtors bindings))
 
 reduceD d env (Namespace bindings) =
   let allBs = expandSpreads bindings
@@ -943,7 +947,10 @@ evalBindings d env bindings =
         in Set.toList (Set.union selfRef crossRefs)
       nodes = [ (b, bindName b, depsOf b) | b <- merged ]
       sccs = stronglyConnComp nodes
-      env2 = foldl (evalSCC d) env1 sccs
+      -- (functions hoisted out of a module reduced when it was loaded:
+      -- see hoistModules)
+      reducedNames = Set.fromList [ bindName b | b <- bindings, isReducedMarker' b ]
+      env2 = foldl (evalSCC d reducedNames) env1 sccs
       -- Type and trait checking integrated into the unified reducer
       -- Use original bindings (not expanded) for type checking to avoid
       -- expandUnion constructor bindings overriding detectUnion arity-0 types
@@ -1082,8 +1089,8 @@ isNamespaceVal :: Expr -> Bool
 isNamespaceVal (Namespace _) = True
 isNamespaceVal _ = False
 
-evalSCC :: Int -> Env -> SCC Binding -> Env
-evalSCC d env (AcyclicSCC b) =
+evalSCC :: Int -> Set.Set Text -> Env -> SCC Binding -> Env
+evalSCC d reducedNames env (AcyclicSCC b) =
   let name = bindName b
       b' = case Map.lookup name (envMap env) of
              Just oldExpr ->
@@ -1104,7 +1111,14 @@ evalSCC d env (AcyclicSCC b) =
                   | otherwise = e
       val = if bindDomain b' == Lazy
             then bindBody b'
-            else reduceD d env body
+            -- (a function hoisted out of a module reduced when it was
+            -- loaded is that reduction: reducing it again, once more for
+            -- the program, cost more than the module's own reduction)
+            -- (a module moved out of one is reduced as one: see Namespace)
+            else if name `Set.member` reducedNames && b' == b && not (name `elem` openOperators)
+                    && not (isNamespaceVal body)
+              then body
+              else reduceD d env body
       -- (what the block keeps of it: the same reduction, when the body is
       -- the binding's own, not merged with an open definition; and when
       -- it was reduced, so the block knows what came before it)
@@ -1147,7 +1161,7 @@ evalSCC d env (AcyclicSCC b) =
        Error _ -> done env4  -- don't insert error nodes (type mismatches, etc.)
        _       -> envInsert name val (done env4)
 
-evalSCC _ env (CyclicSCC bs) =
+evalSCC _ _ env (CyclicSCC bs) =
   let recNames = Set.fromList (map bindName bs)
       env1 = env { envRec = Set.union recNames (envRec env) }
       env2 = foldl (\e b ->
@@ -2420,6 +2434,10 @@ hoistModules bs0 = go Set.empty bs0
             ownAnnot d = case (bindPos d, Map.lookup (bindName d) srcOf) of
               (Just p, Just (Just f)) -> srcFile p == f
               _ -> True
+            -- (moved out of a module reduced when it was loaded, a
+            -- function is still reduced: only its names change)
+            reducedBs = [ Binding Doc (ren (bindName d)) [] (StringLit reducedMarkerName) Nothing
+                        | any isReducedMarker ns, d <- ns, bindDomain d `elem` [Value, Lazy], bindName d `Set.member` moved ]
             annotBs = [ d { bindName = ren (bindName d) }
                       | d <- ns, bindDomain d `notElem` [Value, Lazy], bindName d `Set.member` moved, ownAnnot d
                       , bindDomain d /= Type || Set.null (Set.intersection ctorNames (exprAllVars (bindBody d))) ]
@@ -2433,7 +2451,7 @@ hoistModules bs0 = go Set.empty bs0
            -- (what is left of the module is no longer as its loading
            -- reduced it: its functions are reached by their new names, and
            -- it is reduced again with them)
-           else (ctorBs ++ hoistedBs ++ annotBs, m { bindBody = Namespace (map inner (filter (not . isReducedMarker) ns)) })
+           else (ctorBs ++ hoistedBs ++ annotBs ++ reducedBs, m { bindBody = Namespace (map inner ns) })
       _ -> ([], m)
 
     -- by content, not name: a module imported in several places (std/string
@@ -4481,3 +4499,8 @@ pruneUnreached bs
       Record "Var" _ -> True
       _ -> any codeAsData (exprChildren e)
     universeE e = e : concatMap universeE (exprChildren e)
+
+-- | The mark hoistModules leaves on a function it moved out of a module
+-- reduced when it was loaded
+isReducedMarker' :: Binding -> Bool
+isReducedMarker' b = bindDomain b == Doc && bindBody b == StringLit reducedMarkerName
