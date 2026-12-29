@@ -977,13 +977,12 @@ evalBindings d env bindings =
       -- Merge open definitions for value bindings
       merged = mergeOpenDefs valueBs
       bindNames = Set.fromList [bindName b | b <- merged]
-      parentNames = Map.keysSet (envMap env)
-      -- SCC analysis for value bindings
-      -- Local bindings that shadow builtins must still participate in
-      -- cross-dependency tracking, otherwise SCC ordering may process
-      -- dependents before the shadowing binding's CyclicSCC is installed.
-      outerNames = Set.difference (Set.union parentNames builtinNames) bindNames
-      newOnlyNames = Set.difference bindNames outerNames
+      -- SCC analysis for value bindings, over all of the block's names:
+      -- local bindings that shadow builtins or outer names must still
+      -- participate in cross-dependency tracking, otherwise SCC ordering
+      -- may process dependents before the shadowing binding's CyclicSCC is
+      -- installed.
+      newOnlyNames = bindNames
       depsOf b =
         let name = bindName b
             -- (operators used infix count: x = f 1 with f using && must
@@ -1064,7 +1063,9 @@ parPurityWarnings env bindings =
 -- main or a :~ declaration, from main, following capabilities as values
 capabilityWarnings :: Env -> [Binding] -> [Warning]
 capabilityWarnings env bindings
-  | not (any ((== Trait) . bindDomain) bindings)
+  -- (the prelude's declarations, injected into every module, are the same
+  -- each time: a block is checked for its own, or for main)
+  | not (any (\b -> bindDomain b == Trait && not (isPreludePos (bindPos b))) bindings)
   , not (any (\b -> bindName b `elem` ["main", "_main"] && bindDomain b == Value) bindings) = []
   | otherwise =
       let tenv = collectTraitEnv env bindings
@@ -1964,7 +1965,7 @@ knownCase d env scrut alts = case scrut of
   With inner@(Record _ _) lets
     | all (\b -> bindDomain b == Value && not (hasEffect env (bindBody b))) lets
     , let names = Set.fromList (map bindName lets)
-    , Set.null (Set.intersection names (Set.union (altsFreeVars alts) (envFVCache env)))
+    , Set.disjoint names (envFVCache env), Set.disjoint names altsFVs
     , not (any (\n -> Map.member n (envMap env)) (Set.toList names))
     -> let env' = foldl (\e b -> (envInsert (bindName b) (Name (bindName b)) e)
                                    { envLetBound = Set.insert (bindName b) (envLetBound e) }) env lets
@@ -1973,7 +1974,7 @@ knownCase d env scrut alts = case scrut of
     | length innerAlts <= 8
     , all (\(Alt _ _ b) -> isKnownShape b) innerAlts
     , let pvs = Set.unions [ patVars p | Alt p _ _ <- innerAlts ]
-    , Set.null (Set.intersection pvs (Set.union (altsFreeVars alts) (envFVCache env)))
+    , Set.disjoint pvs (envFVCache env), Set.disjoint pvs altsFVs
     -> do
       alts' <- mapM (\(Alt p g b) ->
                  let envP = Set.foldl' (flip envDelete) env (patVars p)
@@ -1981,6 +1982,7 @@ knownCase d env scrut alts = case scrut of
       pure (Case inner alts')
   _ -> Nothing
   where
+    altsFVs = altsFreeVars alts
     pick [] = Nothing
     pick (Alt p g body : rest) = case matchKnown p scrut of
       KNo -> pick rest
@@ -1990,11 +1992,14 @@ knownCase d env scrut alts = case scrut of
     -- any other is let-bound (a name the reducer leaves in place must be
     -- bound at run time).
     bindFields binds body =
-      let taken0 = Set.unions [ Map.keysSet (envMap env), envFVCache env, exprAllVars body
-                              , Set.unions (map (exprAllVars . snd) binds) ]
-          (named, _) = foldl (\(acc, taken) (n, v) ->
-                          let f = freshName n taken
-                          in (acc ++ [(n, f, v)], Set.insert f taken)) ([], taken0) binds
+      let -- (taken: a name of env's, or in the code, or given already;
+          -- env's names are looked up, not copied)
+          local0 = Set.unions (exprAllVars body : map (exprAllVars . snd) binds)
+          taken local n = Map.member n (envMap env) || Set.member n (envFVCache env)
+                          || Set.member n local
+          (named, _) = foldl (\(acc, local) (n, v) ->
+                          let f = freshNameAvoiding n (taken local)
+                          in (acc ++ [(n, f, v)], Set.insert f local)) ([], local0) binds
           body' = foldl (\e (n, f, _) -> substExpr n (Name f) e) body named
           env' = foldl (\e (_, f, v) ->
                    if substitutable v
@@ -2792,30 +2797,68 @@ chainBodies new old = case (new, old) of
 
 -- ── Free variables ────────────────────────────────────────────────
 
+-- | An expression's free variables. A function's or block's are
+-- remembered (by the expression in memory): the reducer asks again for the
+-- same values, as it puts them in scope, orders a block's bindings and
+-- checks them.
 exprFreeVars :: Expr -> Set.Set Text
-exprFreeVars (IntLit _)      = Set.empty
-exprFreeVars (FloatLit _)    = Set.empty
-exprFreeVars (SizedInt {})   = Set.empty
-exprFreeVars (SizedFloat {}) = Set.empty
-exprFreeVars (StringLit _)   = Set.empty
-exprFreeVars (Name n)        = Set.singleton n
-exprFreeVars (BinOp _ l r)   = Set.union (exprFreeVars l) (exprFreeVars r)
-exprFreeVars (App f x)       = Set.union (exprFreeVars f) (exprFreeVars x)
-exprFreeVars (Lam p b)       = Set.delete (lamParamName p) (Set.delete p (exprFreeVars b))
-exprFreeVars (Record _ bs)   = Set.unions (map bindingFreeVars bs)
-exprFreeVars (FieldAccess e _) = exprFreeVars e
-exprFreeVars (Namespace bs)  = Set.difference (bindingsFreeVars bs) (Set.fromList (map bindName bs))
-exprFreeVars (Case s alts)   = Set.union (exprFreeVars s) (Set.unions (map altFreeVars alts))
-exprFreeVars (Thunk e)       = exprFreeVars e
-exprFreeVars (ListLit es)    = Set.unions (map exprFreeVars es)
-exprFreeVars (With e bs)     = let defined = Set.fromList (map bindName bs)
-                               in Set.union (bindingsFreeVars bs) (Set.difference (exprFreeVars e) defined)
-exprFreeVars (Import _)      = Set.empty
-exprFreeVars (Quote e)       = exprFreeVars e
-exprFreeVars (Splice e)      = exprFreeVars e
-exprFreeVars (CFunction {})  = Set.empty
-exprFreeVars (Builtin _)     = Set.empty
-exprFreeVars (Error _)       = Set.empty
+exprFreeVars e = case e of
+  Lam _ _ -> memoFreeVars e
+  With _ _ -> memoFreeVars e
+  Namespace _ -> memoFreeVars e
+  _ -> freeVars e
+
+memoFreeVars :: Expr -> Set.Set Text
+memoFreeVars = memoOn freeVarsMemo 2000 freeVars
+
+{-# NOINLINE freeVarsMemo #-}
+freeVarsMemo :: IORef (Memo (Set.Set Text))
+freeVarsMemo = unsafePerformIO (newIORef (0, IntMap.empty))
+
+-- | What a function of expressions gave, by the expression in memory: up
+-- to so many, then forgotten (the RTS's table of stable names, which every
+-- collection scans, holds one for each)
+type Memo a = (Int, IntMap.IntMap [(StableName Expr, a)])
+
+{-# NOINLINE memoOn #-}
+memoOn :: IORef (Memo a) -> Int -> (Expr -> a) -> Expr -> a
+memoOn ref limit f e = unsafePerformIO $ do
+  sn <- makeStableName e
+  let h = hashStableName sn
+  (_, memo) <- readIORef ref
+  case [ r | (sn', r) <- IntMap.findWithDefault [] h memo, eqStableName sn sn' ] of
+    r : _ -> pure r
+    [] -> do
+      let r = f e
+      r `seq` atomicModifyIORef' ref (\(n, m) ->
+        if n >= limit then ((1, IntMap.singleton h [(sn, r)]), ())
+        else ((n + 1, IntMap.insertWith (++) h [(sn, r)] m), ()))
+      pure r
+
+freeVars :: Expr -> Set.Set Text
+freeVars (IntLit _)      = Set.empty
+freeVars (FloatLit _)    = Set.empty
+freeVars (SizedInt {})   = Set.empty
+freeVars (SizedFloat {}) = Set.empty
+freeVars (StringLit _)   = Set.empty
+freeVars (Name n)        = Set.singleton n
+freeVars (BinOp _ l r)   = Set.union (freeVars l) (freeVars r)
+freeVars (App f x)       = Set.union (freeVars f) (freeVars x)
+freeVars (Lam p b)       = Set.delete (lamParamName p) (Set.delete p (freeVars b))
+freeVars (Record _ bs)   = Set.unions (map bindingFreeVars bs)
+freeVars (FieldAccess e _) = freeVars e
+freeVars (Namespace bs)  = Set.difference (bindingsFreeVars bs) (Set.fromList (map bindName bs))
+freeVars (Case s alts)   = Set.union (freeVars s) (Set.unions (map altFreeVars alts))
+freeVars (Thunk e)       = freeVars e
+freeVars (ListLit es)    = Set.unions (map freeVars es)
+freeVars (With e bs)     = let defined = Set.fromList (map bindName bs)
+                               in Set.union (bindingsFreeVars bs) (Set.difference (freeVars e) defined)
+freeVars (Import _)      = Set.empty
+freeVars (Quote e)       = freeVars e
+freeVars (Splice e)      = freeVars e
+freeVars (CFunction {})  = Set.empty
+freeVars (Builtin _)     = Set.empty
+freeVars (Error _)       = Set.empty
 
 -- | All variable names in an expression, both free and bound (lambda params,
 -- With binding names, case pattern vars).  Used to compute a safe 'allNames'
@@ -2966,9 +3009,13 @@ substExpr var replacement = go
 
 -- | Generate a fresh name not in the given set
 freshName :: Text -> Set.Set Text -> Text
-freshName base used = head [n | i <- [0::Int ..],
-                            let n = base <> T.pack (show i),
-                            not (Set.member n used)]
+freshName base used = freshNameAvoiding base (`Set.member` used)
+
+-- | freshName, for names taken by a test
+freshNameAvoiding :: Text -> (Text -> Bool) -> Text
+freshNameAvoiding base taken = head [n | i <- [0::Int ..],
+                                     let n = base <> T.pack (show i),
+                                     not (taken n)]
 
 -- ── Quote / Splice ──────────────────────────────────────────────
 
