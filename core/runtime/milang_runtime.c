@@ -50,12 +50,12 @@ static void *mi_safe_realloc(void *ptr, size_t size) {
 // is the program's main heap, the only one whose collections move the
 // top-level values.
 // Set by an unboxed integer worker that cannot finish (see NativeCodegen)
-static MI_TLS int mi_int_fail = 0;
-static MI_TLS int mi_heap_id = 1;
-static MI_TLS int mi_heap_is_main = 1;
-static int mi_heap_next_id = 1;
+MI_SHARED MI_TLS int mi_int_fail MI_INIT(0);
+MI_SHARED MI_TLS int mi_heap_id MI_INIT(1);
+MI_SHARED MI_TLS int mi_heap_is_main MI_INIT(1);
+MI_SHARED int mi_heap_next_id MI_INIT(1);
 // Inside a `par` half: the world's effects are refused there.
-static MI_TLS int mi_par_depth = 0;
+MI_SHARED MI_TLS int mi_par_depth MI_INIT(0);
 #define MI_NO_PAR(what) do { if (mi_par_depth) mi_errorf(NULL, \
   "%s: effects are not allowed inside par (both halves must be pure)", what); } while (0)
 
@@ -74,15 +74,15 @@ static MI_TLS int mi_par_depth = 0;
 #endif
 typedef struct MiArenaBlock { char *data; size_t used; size_t cap; struct MiArenaBlock *next; } MiArenaBlock;
 typedef struct { MiArenaBlock *head; } MiArena;
-static MI_TLS MiArena mi_arena = {0};
-static MI_TLS size_t mi_arena_total = 0;
-static MI_TLS size_t mi_arena_gc_next = MI_ARENA_GC_THRESHOLD;
-static MI_TLS int mi_arena_gc_running = 0;
+MI_SHARED MI_TLS MiArena mi_arena MI_INIT({0});
+MI_SHARED MI_TLS size_t mi_arena_total MI_INIT(0);
+MI_SHARED MI_TLS size_t mi_arena_gc_next MI_INIT(MI_ARENA_GC_THRESHOLD);
+MI_SHARED MI_TLS int mi_arena_gc_running MI_INIT(0);
 // MILANG_GC_STRESS=n: collect after every n bytes allocated (for testing
 // that every live value is reachable from a root)
-static size_t mi_gc_stress = 0;
+MI_SHARED size_t mi_gc_stress MI_INIT(0);
 // MILANG_GC_STATS: report each collection on stderr
-static int mi_gc_stats = 0;
+MI_SHARED int mi_gc_stats MI_INIT(0);
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((constructor)) static void mi_gc_stress_init(void) {
   mi_gc_stats = getenv("MILANG_GC_STATS") != NULL;
@@ -108,8 +108,9 @@ static void *mi_alloc(size_t size) {
 // freed some), which is slow to fill
 #define MI_BLOCK_POOL_MAX 64
 #if defined(__GNUC__) || defined(__clang__)
-static MiArenaBlock *mi_block_pool = NULL;
-static int mi_block_pool_n = 0, mi_block_pool_lock = 0;
+MI_SHARED MiArenaBlock *mi_block_pool MI_INIT(NULL);
+MI_SHARED int mi_block_pool_n MI_INIT(0);
+MI_SHARED int mi_block_pool_lock MI_INIT(0);
 static void mi_block_pool_acquire(void) {
   while (__atomic_exchange_n(&mi_block_pool_lock, 1, __ATOMIC_ACQUIRE)) {}
 }
@@ -142,7 +143,7 @@ static void mi_block_free(MiArenaBlock *b) { free(b); }
 
 // Set while a message is copied (see mi_chan_send): its heap starts with a
 // small block, doubling as it fills, since most messages are small
-static MI_TLS int mi_arena_small = 0;
+MI_SHARED MI_TLS int mi_arena_small MI_INIT(0);
 
 static void *mi_alloc_raw(size_t size) {
   size = (size + 7) & ~7;
@@ -168,7 +169,7 @@ static void *mi_alloc_raw(size_t size) {
 // blocks do not change until it is done, so its collections leave data in
 // them where it is (see mi_val_to_arena)
 typedef struct MiFrozen { MiArenaBlock *blocks; struct MiFrozen *up; } MiFrozen;
-static MI_TLS MiFrozen *mi_frozen = NULL;
+MI_SHARED MI_TLS MiFrozen *mi_frozen MI_INIT(NULL);
 
 // ── Arena mark/reset for TCO loops ──
 typedef struct { MiArenaBlock *block; size_t used; } MiArenaMark;
@@ -227,7 +228,7 @@ typedef struct MiGcManaged {
   const char *ctype;  // the pointer's C type, as for MI_POINTER
   struct MiGcManaged *gc_next;
 } MiGcManaged;
-static MI_TLS MiGcManaged *mi_gc_managed_list = NULL;
+MI_SHARED MI_TLS MiGcManaged *mi_gc_managed_list MI_INIT(NULL);
 
 // ── MiBignum: arbitrary-precision integer ──
 typedef struct MiBignum {
@@ -634,11 +635,11 @@ static MiVal mi_native_env(MiVal (*fn)(MiVal, void*), void *env) {
 // Native env layout: [gc_epoch (int)] [owner heap (int)] [MiVal fields...]
 #define MI_NENV_HDR 8
 typedef struct MiNenvNode { void *raw; int nfields; struct MiNenvNode *next; } MiNenvNode;
-static MI_TLS MiNenvNode *mi_nenv_list = NULL;
+MI_SHARED MI_TLS MiNenvNode *mi_nenv_list MI_INIT(NULL);
 // The epoch of the heap's latest collection. Epochs are numbered across all
 // threads, so one heap's marks never look current to another's collection.
-static MI_TLS int mi_gc_epoch = 0;
-static int mi_gc_epoch_counter = 0;
+MI_SHARED MI_TLS int mi_gc_epoch MI_INIT(0);
+MI_SHARED int mi_gc_epoch_counter MI_INIT(0);
 static void *mi_nenv_alloc(size_t size) {
   void *raw = mi_safe_calloc(1, MI_NENV_HDR + size);
   ((int*)raw)[1] = mi_heap_id;
@@ -674,7 +675,7 @@ typedef struct MiTry {
   MiVal fn, world; int done, failed; void *handoff;
 #endif
 } MiTry;
-static MI_TLS MiTry *mi_try_top = NULL;
+MI_SHARED MI_TLS MiTry *mi_try_top MI_INIT(NULL);
 #ifdef MI_ASYNC
 static MI_NORETURN void mi_async_try_fail(void);
 #endif
@@ -872,8 +873,9 @@ static void mi_val_free_deep(MiVal v) {
 // anywhere else (static data, a waiting heap's arena) are copied without
 // being written to.
 typedef struct { char *lo, *hi; int own; } MiGcRange;
-static MI_TLS MiGcRange *mi_gc_old = NULL;
-static MI_TLS int mi_gc_old_count = 0, mi_gc_old_cap = 0;
+MI_SHARED MI_TLS MiGcRange *mi_gc_old MI_INIT(NULL);
+MI_SHARED MI_TLS int mi_gc_old_count MI_INIT(0);
+MI_SHARED MI_TLS int mi_gc_old_cap MI_INIT(0);
 // 1: in the blocks being collected; 2: in a waiting heap's (left alone);
 // 0: anywhere else
 static int mi_gc_where(const void *p) {
@@ -992,11 +994,11 @@ static MiVal mi_val_to_arena(MiVal v) {
 // ── GC roots ──
 // Shadow stack: GC roots for MiVal locals on the C stack (dynamic)
 #define MI_ROOT_INIT_CAP 4096
-static MI_TLS MiVal **mi_gc_roots = NULL;
-static MI_TLS int mi_gc_root_count = 0;
-static MI_TLS int mi_gc_root_cap = 0;
+MI_SHARED MI_TLS MiVal **mi_gc_roots MI_INIT(NULL);
+MI_SHARED MI_TLS int mi_gc_root_count MI_INIT(0);
+MI_SHARED MI_TLS int mi_gc_root_cap MI_INIT(0);
 // the first root of the current heap (the ones below are a waiting heap's)
-static MI_TLS int mi_gc_root_base = 0;
+MI_SHARED MI_TLS int mi_gc_root_base MI_INIT(0);
 static void mi_gc_root_push(MiVal *v) {
   if (__builtin_expect(mi_gc_root_count >= mi_gc_root_cap, 0)) {
     mi_gc_root_cap = mi_gc_root_cap ? mi_gc_root_cap * 2 : MI_ROOT_INIT_CAP;
@@ -1023,9 +1025,9 @@ static MiVal mi_list_of_strs(const char *const *xs, const int *lens, int n, MiVa
 }
 
 // Pin list: closures pinned for async callbacks
-static MiVal **mi_gc_pinned = NULL;
-static int mi_gc_pin_count = 0;
-static int mi_gc_pin_cap = 0;
+MI_SHARED MiVal **mi_gc_pinned MI_INIT(NULL);
+MI_SHARED int mi_gc_pin_count MI_INIT(0);
+MI_SHARED int mi_gc_pin_cap MI_INIT(0);
 static void mi_gc_pin(MiVal *v) {
   if (mi_gc_pin_count >= mi_gc_pin_cap) {
     mi_gc_pin_cap = mi_gc_pin_cap ? mi_gc_pin_cap * 2 : 16;
@@ -1036,9 +1038,9 @@ static void mi_gc_pin(MiVal *v) {
 
 // ── Arena value GC (copying collector) ──
 // Global root table: pointers to static MiVal globals
-static MiVal **mi_gc_val_globals = NULL;
-static int mi_gc_val_global_count = 0;
-static int mi_gc_val_global_cap = 0;
+MI_SHARED MiVal **mi_gc_val_globals MI_INIT(NULL);
+MI_SHARED int mi_gc_val_global_count MI_INIT(0);
+MI_SHARED int mi_gc_val_global_cap MI_INIT(0);
 static void mi_gc_register_global(MiVal *v) {
   if (mi_gc_val_global_count >= mi_gc_val_global_cap) {
     mi_gc_val_global_cap = mi_gc_val_global_cap ? mi_gc_val_global_cap * 2 : 64;
@@ -1048,11 +1050,12 @@ static void mi_gc_register_global(MiVal *v) {
 }
 
 // A pending tail call (see mi_tailcall), scanned by the collector
-static MI_TLS MiVal mi_tc_fn, mi_tc_arg;
+MI_SHARED MI_TLS MiVal mi_tc_fn;
+MI_SHARED MI_TLS MiVal mi_tc_arg;
 
 // Managed pointers found unreachable, waiting for their finalizers to run
-static MI_TLS MiGcManaged *mi_gc_pending_final = NULL;
-static MI_TLS int mi_gc_finalizing = 0;
+MI_SHARED MI_TLS MiGcManaged *mi_gc_pending_final MI_INIT(NULL);
+MI_SHARED MI_TLS int mi_gc_finalizing MI_INIT(0);
 static MiVal mi_apply(MiVal f, MiVal arg);
 static void mi_managed_finalize(MiGcManaged *m) {
   if (m->finalized) return;
@@ -1665,7 +1668,7 @@ typedef struct {
   pthread_t th; pthread_mutex_t mu; pthread_cond_t cv;
   MiParTask *task; int busy;
 } MiWorker;
-static MiWorker *mi_workers = NULL;
+MI_SHARED MiWorker *mi_workers MI_INIT(NULL);
 // threads get a stack as large as the main thread's
 static size_t mi_thread_stack_size(void) {
   size_t stack = 8u << 20;
@@ -1688,8 +1691,8 @@ static void mi_thread_signal_stack(void) {
   sigaltstack(&ss, NULL);
 #endif
 }
-static int mi_nworkers = 0;
-static pthread_once_t mi_workers_once = PTHREAD_ONCE_INIT;
+MI_SHARED int mi_nworkers MI_INIT(0);
+MI_SHARED pthread_once_t mi_workers_once MI_INIT(PTHREAD_ONCE_INIT);
 
 static void *mi_worker_main(void *arg) {
   MiWorker *w = (MiWorker*)arg;
@@ -1716,13 +1719,7 @@ static void mi_workers_start(void) {
   long n = 0;
   const char *env = getenv("MILANG_THREADS");
   if (env && *env) n = atol(env);
-  else {
-#ifdef _WIN32
-    SYSTEM_INFO si; GetSystemInfo(&si); n = (long)si.dwNumberOfProcessors;
-#else
-    n = sysconf(_SC_NPROCESSORS_ONLN);
-#endif
-  }
+  else n = milang_sys_cpu_count();
   if (n < 1) n = 1;
   mi_nworkers = (int)n - 1;   // the calling thread works too
   if (mi_nworkers <= 0) { mi_nworkers = 0; return; }
@@ -1805,14 +1802,14 @@ typedef struct MiSeg {
   int heap_id;              // the id the heap had when it was sealed
   struct MiSeg *down;       // this thread's next older segment
 } MiSeg;
-static MI_TLS MiSeg *mi_own_segs = NULL;
-static MI_TLS int64_t mi_task_self = 0;   // 0: main
-static MI_TLS MiVal mi_task_world;        // a task's world (main's is a global)
+MI_SHARED MI_TLS MiSeg *mi_own_segs MI_INIT(NULL);
+MI_SHARED MI_TLS int64_t mi_task_self MI_INIT(0);   // 0: main
+MI_SHARED MI_TLS MiVal mi_task_world;        // a task's world (main's is a global)
 // The running task (NULL: main), and its cancel flag (main's: never set):
 // a task checks it where it waits, and at the head of loops
-static MI_TLS struct MiTask *mi_task_me = NULL;
-static volatile int mi_cancel_never = 0;
-static MI_TLS volatile int *mi_cancel_flag = &mi_cancel_never;
+MI_SHARED MI_TLS struct MiTask *mi_task_me MI_INIT(NULL);
+MI_SHARED volatile int mi_cancel_never MI_INIT(0);
+MI_SHARED MI_TLS volatile int *mi_cancel_flag MI_INIT(&mi_cancel_never);
 // (what a task's body set aside as it began: put back as it ends, normally
 // or cancelled)
 typedef struct {
@@ -1836,10 +1833,11 @@ typedef struct MiTask {
   pthread_mutex_t smu; pthread_cond_t scv;   // (its sleeps)
 #endif
 } MiTask;
-static MiTask **mi_tasks = NULL;
-static int64_t mi_tasks_cap = 0, mi_tasks_next = 1;
+MI_SHARED MiTask **mi_tasks MI_INIT(NULL);
+MI_SHARED int64_t mi_tasks_cap MI_INIT(0);
+MI_SHARED int64_t mi_tasks_next MI_INIT(1);
 #ifdef MI_THREADS
-static pthread_mutex_t mi_tasks_mu = PTHREAD_MUTEX_INITIALIZER;
+MI_SHARED pthread_mutex_t mi_tasks_mu MI_INIT(PTHREAD_MUTEX_INITIALIZER);
 #define MI_TASKS_LOCK() pthread_mutex_lock(&mi_tasks_mu)
 #define MI_TASKS_UNLOCK() pthread_mutex_unlock(&mi_tasks_mu)
 #else
@@ -1986,14 +1984,14 @@ typedef struct MiFiber {
 // the task's calls while it waits. Made when the task first runs.
 #define MI_FIBER_C_STACK (1u << 20)
 #define MI_FIBER_ASYNCIFY_STACK (256u << 10)
-static MiFiber mi_main_fiber;
-static MiFiber *mi_fiber_cur = NULL;
+MI_SHARED MiFiber mi_main_fiber;
+MI_SHARED MiFiber *mi_fiber_cur MI_INIT(NULL);
 // (bumped by whatever may let a waiting task go on: a value sent or taken,
 // a channel closed, a task done, a sleep over)
-static uint64_t mi_async_progress = 0;
-static int mi_async_sleepers = 0;
+MI_SHARED uint64_t mi_async_progress MI_INIT(0);
+MI_SHARED int mi_async_sleepers MI_INIT(0);
 // (the state a new thread starts with: a new fiber's)
-static MiTlsSave mi_tls_fresh;
+MI_SHARED MiTlsSave mi_tls_fresh;
 __attribute__((constructor)) static void mi_async_init(void) { mi_tls_save(&mi_tls_fresh); }
 
 static void mi_fiber_main_init(void) {
@@ -2017,7 +2015,7 @@ static void mi_fiber_alloc(MiFiber *fb) {
 }
 // A finished fiber leaves the ring as it gives way for the last time; the
 // fiber that runs next frees it (none can free the stack it runs on)
-static MiFiber *mi_fiber_dead = NULL;
+MI_SHARED MiFiber *mi_fiber_dead MI_INIT(NULL);
 static void mi_fiber_reap(void) {
   if (!mi_fiber_dead) return;
   free(mi_fiber_dead->cstack); free(mi_fiber_dead->astack); free(mi_fiber_dead);
@@ -2145,8 +2143,8 @@ typedef struct MiTaskThread {
   pthread_mutex_t mu; pthread_cond_t cv; MiTask *task;
   struct MiTaskThread *next_idle;
 } MiTaskThread;
-static MiTaskThread *mi_idle_task_threads = NULL;
-static pthread_mutex_t mi_idle_mu = PTHREAD_MUTEX_INITIALIZER;
+MI_SHARED MiTaskThread *mi_idle_task_threads MI_INIT(NULL);
+MI_SHARED pthread_mutex_t mi_idle_mu MI_INIT(PTHREAD_MUTEX_INITIALIZER);
 static void *mi_task_main(void *arg) {
   MiTaskThread *th = (MiTaskThread*)arg;
   mi_thread_signal_stack();
@@ -2453,8 +2451,9 @@ typedef struct {
   pthread_cond_t space;                    // space: a value was taken (or close)
 #endif
 } MiChan;
-static MiChan **mi_chans = NULL;
-static int64_t mi_chans_cap = 0, mi_chans_next = 1;
+MI_SHARED MiChan **mi_chans MI_INIT(NULL);
+MI_SHARED int64_t mi_chans_cap MI_INIT(0);
+MI_SHARED int64_t mi_chans_next MI_INIT(1);
 static MiVal mi_chan_new(int64_t cap) {
   MiChan *c = mi_safe_calloc(1, sizeof(MiChan));
   c->cap = cap;
@@ -4574,19 +4573,25 @@ static MiVal mi_world_page_recv(MiVal timeout, void *env) {
 // next state, step world state message; it ends as the program does
 // (world.process.exit). Without threads, main returns and the runtime
 // stays, the page calling in for each message.
-static MiVal mi_serve_state, mi_serve_step, mi_serve_world;
-static int mi_serving = 0;
+MI_SHARED MiVal mi_serve_state;
+MI_SHARED MiVal mi_serve_step;
+MI_SHARED MiVal mi_serve_world;
+MI_SHARED int mi_serving MI_INIT(0);
 static void mi_serve_one(MiVal m) {
   mi_gc_root_push(&m);
   MiVal f = mi_apply(mi_apply(mi_serve_step, mi_serve_world), mi_serve_state);
   mi_serve_state = mi_force(mi_apply(f, m), NULL);
   mi_gc_root_count--;
 }
+// (called from JS: one definition, in the file with main)
+void mi_web_serve_wake(void);
+#if !defined(MI_SPLIT) || defined(MI_SPLIT_MAIN)
 EMSCRIPTEN_KEEPALIVE void mi_web_serve_wake(void) {
   if (!mi_serving) return;
   MiVal m;
   while (mi_page_take(&m)) mi_serve_one(m);
 }
+#endif
 static MiVal mi_world_page_serve(MiVal spec, void *env) {
   MI_NO_PAR("page.serve");
   if (mi_serving) mi_errorf(NULL, "page.serve: the program serves the page already");

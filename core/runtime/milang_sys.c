@@ -42,6 +42,34 @@ BOOLEAN NTAPI SystemFunction036(PVOID buffer, ULONG len);
 extern char **environ;
 #endif
 
+#ifndef MI_SHARED
+// State lives once. The C is one file, or the program's functions split
+// into several compiled at once (MI_SPLIT): the runtime's state is then
+// defined in the file with main (MI_SPLIT_MAIN) and declared in the others,
+// which have the runtime's functions too (each compiles those it uses).
+#  if !defined(MI_SPLIT)
+#define MI_SHARED static
+#define MI_INIT(...) = __VA_ARGS__
+#  elif defined(MI_SPLIT_MAIN)
+#define MI_SHARED
+#define MI_INIT(...) = __VA_ARGS__
+#  else
+#define MI_SHARED extern
+#define MI_INIT(...)
+#  endif
+#endif
+
+/* Processors online (at least 1). */
+static int milang_sys_cpu_count(void) {
+  long n;
+#ifdef _WIN32
+  SYSTEM_INFO si; GetSystemInfo(&si); n = (long)si.dwNumberOfProcessors;
+#else
+  n = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+  return n < 1 ? 1 : (int)n;
+}
+
 /* Seconds since the Unix epoch (wall clock). */
 static double milang_sys_time_now(void) {
 #ifdef _WIN32
@@ -703,16 +731,16 @@ typedef struct {
                                           shared), mapped here, or NULL */
 } milang_sys_proc;
 
-static milang_sys_proc **milang_sys_procs = NULL;
-static int milang_sys_nprocs = 0;
+MI_SHARED milang_sys_proc **milang_sys_procs MI_INIT(NULL);
+MI_SHARED int milang_sys_nprocs MI_INIT(0);
 #ifdef _WIN32
-static SRWLOCK milang_sys_procs_mu = SRWLOCK_INIT;
+MI_SHARED SRWLOCK milang_sys_procs_mu MI_INIT(SRWLOCK_INIT);
 #define MILANG_SYS_TABLE_LOCK() AcquireSRWLockExclusive(&milang_sys_procs_mu)
 #define MILANG_SYS_TABLE_UNLOCK() ReleaseSRWLockExclusive(&milang_sys_procs_mu)
 #define MILANG_SYS_PROC_LOCK(p, m) AcquireSRWLockExclusive(&(p)->m)
 #define MILANG_SYS_PROC_UNLOCK(p, m) ReleaseSRWLockExclusive(&(p)->m)
 #else
-static pthread_mutex_t milang_sys_procs_mu = PTHREAD_MUTEX_INITIALIZER;
+MI_SHARED pthread_mutex_t milang_sys_procs_mu MI_INIT(PTHREAD_MUTEX_INITIALIZER);
 #define MILANG_SYS_TABLE_LOCK() pthread_mutex_lock(&milang_sys_procs_mu)
 #define MILANG_SYS_TABLE_UNLOCK() pthread_mutex_unlock(&milang_sys_procs_mu)
 #define MILANG_SYS_PROC_LOCK(p, m) pthread_mutex_lock(&(p)->m)

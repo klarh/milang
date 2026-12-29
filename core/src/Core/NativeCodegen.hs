@@ -1,5 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
-module Core.NativeCodegen (nativeCodegen, ffiLibrarySource) where
+module Core.NativeCodegen (nativeCodegen, nativeCodegenParts, CParts(..), renderSingle, renderSplit, ffiLibrarySource) where
 
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -15,9 +15,9 @@ import Text.Read (readMaybe)
 import Control.Monad (when, unless, forM, foldM, foldM_)
 import Data.Maybe (fromMaybe)
 import Core.Syntax
-import Core.CDedup (dedupeC)
+import Core.CDedup (dedupeC, Item(..), Kind(..), splitItems)
 import Core.Builtins (runtimeBuiltins, runtimeDirect)
-import Core.CFFI (emitPreamble, runtimeSource, CGState(..), cfunctionToC, cRetTypeName, cDoubleLit, cSizedBits)
+import Core.CFFI (runtimeSource, runtimeSplit, CGState(..), cfunctionToC, cRetTypeName, cDoubleLit, cSizedBits)
 import Core.Reduce (exprFreeVars, isIfCase, substExpr)
 import System.IO (Handle, hPutStr, hPutStrLn)
 
@@ -2399,6 +2399,25 @@ nativeBuiltinCExprs = Map.fromList
 -- C function calls and local variables.
 nativeCodegen :: Handle -> Set.Set Text -> Expr -> IO ()
 nativeCodegen h hidden expr = do
+  p <- nativeCodegenParts hidden expr
+  hPutStr h (T.unpack (renderSingle p))
+
+-- | A program's C as one file
+renderSingle :: CParts -> Text
+renderSingle p = T.concat
+  [ T.pack runtimeSource
+  , T.unlines (map T.pack (cpIncludes p))
+  , if null (cpTags p) then ""
+    else T.unlines (["", "// Interned record tag strings"] ++ map T.pack (cpTags p) ++ [""])
+  , cpDefs p, "\n", cpMain p ]
+
+-- | A program's C, in parts: the includes its C functions need, the
+-- record tags, the definitions (functions, environment structs, globals)
+-- and main
+data CParts = CParts { cpIncludes :: [String], cpTags :: [String], cpDefs :: Text, cpMain :: Text }
+
+nativeCodegenParts :: Set.Set Text -> Expr -> IO CParts
+nativeCodegenParts hidden expr = do
   st <- newNCGState
 
   -- Register builtins in scope
@@ -2419,22 +2438,70 @@ nativeCodegen h hidden expr = do
         , "}"
         ]
 
-  -- Emit the C file
-  emitPreamble h
   incs <- readIORef (ncgIncludes st)
-  mapM_ (\inc -> hPutStrLn h inc) (nub (reverse incs))
-  -- Emit interned tag string declarations
   tagDecls <- emitTagDecls st
-  unless (null tagDecls) $ do
-    hPutStrLn h "\n// Interned record tag strings"
-    mapM_ (hPutStrLn h) tagDecls
-    hPutStrLn h ""
   defs <- readIORef (ncgTopDefs st)
   -- (identical functions and structs, copies made by inlining, merged)
   let (defs', mainCode') = dedupeC (T.pack (unlines tagDecls)) (T.concat (reverse defs)) (T.pack mainCode)
-  hPutStr h (T.unpack defs')
-  hPutStrLn h ""
-  hPutStr h (T.unpack mainCode')
+  pure (CParts (nub (reverse incs)) tagDecls defs' mainCode')
+
+-- | A program's C as several files compiled at once (at most n of its
+-- functions' files, each about minSize characters or more): headers (the
+-- runtime's declarations, and the program's), files of the program's
+-- functions, and the file with main, where the runtime's larger functions
+-- and the program's and the runtime's state are defined (see
+-- CFFI.runtimeSplit, and MI_SHARED in the runtime). Gives the headers (by
+-- file name), the functions' files, and main's.
+renderSplit :: Int -> Int -> CParts -> ([(FilePath, Text)], [Text], Text)
+renderSplit n minSize p =
+  let items = splitItems (cpDefs p)
+      -- (static inline functions, small wrappers, stay so, in the header)
+      isInline it = "static inline " `T.isPrefixOf` itText it
+      funs = [ it | it <- items, itKind it == KFun, not (isInline it) ]
+      decls = concatMap declOf items
+      program = T.unlines $
+        map T.pack (cpIncludes p)
+        ++ [ "", "// Interned record tag strings" ] ++ map T.pack (cpTags p)
+        ++ [ "", "// The program's definitions, declared" ] ++ decls
+      (rtDefs, rtDecls) = runtimeSplit
+      part = "#define MI_SPLIT\n#include \"runtime.h\"\n#include \"program.h\"\n"
+      files = [ part <> T.intercalate "\n" (map (unstatic . itText) grp) <> "\n" | grp <- chunk funs ]
+      mainFile = T.concat [ "#define MI_SPLIT\n#define MI_SPLIT_MAIN\n", T.pack rtDefs
+                          , "\n#include \"program.h\"\n", cpMain p ]
+  in ([("runtime.h", T.pack rtDecls), ("program.h", program)], files, mainFile)
+  where
+    -- (an item's part of the header: a struct whole, a function's
+    -- prototype, a global declared (defined in main's file))
+    declOf it = case itKind it of
+      KStruct -> [itText it]
+      KFun | "static inline " `T.isPrefixOf` itText it -> [itText it]
+      KFun -> [unstatic (T.stripEnd (T.dropWhileEnd (== '{') (T.stripEnd (firstLine it))) <> ";")]
+      KOther -> [declLine (itText it)]
+    firstLine it = T.takeWhile (/= '\n') (itText it)
+    declLine l
+      | Just rest <- T.stripPrefix "static const " l = "static const " <> rest
+      | Just rest <- T.stripPrefix "static " l, ";" `T.isSuffixOf` T.stripEnd l =
+          let (before, after) = T.breakOn "=" rest
+          in if T.null after
+               then if T.any (== '(') rest
+                      then rest                                  -- a prototype
+                      else "MI_SHARED " <> rest                  -- a global
+               else if T.any (== '(') before
+                      then rest                                  -- a prototype
+                      else "MI_SHARED " <> T.stripEnd before <> " MI_INIT("
+                             <> T.strip (T.dropWhileEnd (== ';') (T.stripEnd (T.drop 1 after))) <> ");"
+      | otherwise = l
+    unstatic t = fromMaybe t (T.stripPrefix "static " t)
+    -- (the functions, in order, in about equal parts)
+    chunk fs =
+      let total = sum (map (T.length . itText) fs)
+          k = max 1 (min n (total `div` max 1 minSize))
+          per = total `div` k + 1
+          go [] acc _ = [reverse acc | not (null acc)]
+          go (f : rest) acc sz
+            | sz >= per, not (null acc) = reverse acc : go (f : rest) [] 0
+            | otherwise = go rest (f : acc) (sz + T.length (itText f))
+      in go fs [] (0 :: Int)
 
 -- | C source for the interpreter's FFI library: the runtime (without its
 -- crash handler: the library is loaded into the compiler's process), each

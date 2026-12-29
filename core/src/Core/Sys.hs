@@ -3,7 +3,7 @@
 -- the same platform code the C runtime uses (runtime/milang_sys.c, through
 -- cbits/milang_prim.c), so compiled and interpreted programs agree.
 module Core.Sys
-  ( sysTimeNow, sysTimeMonotonic, sysSleep
+  ( sysTimeNow, sysTimeMonotonic, sysSleep, sysCpuCount
   , sysRandomBytes, sysStat, sysStat2, StatInfo(..), sysReason, sysReadLink, sysMkdirs, sysListDir, sysRun
   , SysRead(..), sysSpawn, sysProcShared, sysProcWrite, sysProcRead, sysProcCloseInput, sysProcWait, sysProcKill
   ) where
@@ -19,6 +19,7 @@ import Foreign.Storable (peek)
 import Data.Word (Word8)
 
 foreign import ccall unsafe "milang_time_now" c_time_now :: IO CDouble
+foreign import ccall unsafe "milang_cpu_count" c_cpu_count :: IO CInt
 foreign import ccall unsafe "milang_time_monotonic" c_time_monotonic :: IO CDouble
 foreign import ccall safe "milang_sleep" c_sleep :: CDouble -> IO ()
 foreign import ccall unsafe "milang_random_bytes" c_random_bytes :: Ptr Word8 -> CInt -> IO CInt
@@ -43,6 +44,10 @@ foreign import ccall safe "milang_proc_read" c_proc_read
 foreign import ccall safe "milang_proc_close_input" c_proc_close_input :: CInt -> IO CInt
 foreign import ccall safe "milang_proc_wait" c_proc_wait :: CInt -> CDouble -> Ptr CInt -> IO CInt
 foreign import ccall safe "milang_proc_kill" c_proc_kill :: CInt -> IO CInt
+
+-- | Processors online (at least 1)
+sysCpuCount :: IO Int
+sysCpuCount = fromIntegral <$> c_cpu_count
 
 sysTimeNow :: IO Double
 sysTimeNow = realToFrac <$> c_time_now

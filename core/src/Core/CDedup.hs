@@ -10,7 +10,7 @@
 -- group, and points every use at it. It repeats until nothing more merges,
 -- so a function differing from another only in which copy of a helper it
 -- calls merges once the helpers have.
-module Core.CDedup (dedupeC) where
+module Core.CDedup (dedupeC, Item(..), Kind(..), splitItems) where
 
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set

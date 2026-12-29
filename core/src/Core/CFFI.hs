@@ -2,12 +2,14 @@
 -- | C code shared by everything that generates C: the runtime source, and
 -- the wrappers that make C functions callable as milang functions (used by
 -- the native backend and by the interpreter's FFI library).
-module Core.CFFI (emitPreamble, runtimeSource, CGState(..), cfunctionToC, cRetTypeName, cDoubleLit, cSizedBits) where
+module Core.CFFI (emitPreamble, runtimeSource, runtimeSplit, CGState(..), cfunctionToC, cRetTypeName, cDoubleLit, cSizedBits) where
 
 import qualified Data.Text as T
 import Data.IORef
 import qualified Data.Map.Strict as Map
 import Data.List (intercalate, isInfixOf, isPrefixOf, foldl')
+import Data.Char (isAlphaNum, isSpace)
+import qualified Data.Set as Set
 import Core.Syntax
 import System.IO (Handle, hPutStr)
 import Data.FileEmbed (embedStringFile)
@@ -425,6 +427,124 @@ isOutputParam _         = False
 
 emitPreamble :: Handle -> IO ()
 emitPreamble h = hPutStr h runtimeSource
+
+-- | The runtime for a program whose C is split in several files (see
+-- NativeCodegen.renderSplit): its definitions, for the file with main, and
+-- its declarations, for the others. Its larger functions are defined once
+-- (not static), the other files declaring them; small ones, which calls
+-- inline, keep their bodies (static) in every file. (A function's body is
+-- a top-level { after a ); preprocessor lines, structs and initializers
+-- pass through as they are.)
+runtimeSplit :: (String, String)
+runtimeSplit = (concatMap defOf segs, concatMap declOf segs)
+  where
+    segs = cSegments runtimeSource
+    large = Set.fromList [ n | SFun h b <- segs, length b > maxInlined, Just n <- [staticName h] ]
+    isLarge h = maybe False (`Set.member` large) (staticName h)
+    defOf sg = case sg of
+      SText t -> t
+      SStmt t | maybe False (`Set.member` large) (staticName t) -> unstatic t
+              | otherwise -> t
+      SFun h b | isLarge h -> unstatic h ++ b
+               | otherwise -> h ++ b
+    declOf sg = case sg of
+      SFun h b | isLarge h -> unstatic h ++ ";"
+               | not (isStatic h), not ("static inline " `isPrefixOf` lead h) -> h ++ ";"  -- (defined in main's file)
+               | otherwise -> h ++ b
+      _ -> defOf sg
+    -- (characters of a function's body up to which it is copied)
+    maxInlined = 400
+    -- (a declaration's text after its comments and spaces)
+    lead = go
+      where go str = case dropWhile isSpace str of
+              '/' : '/' : r -> go (dropWhile (/= '\n') r)
+              '/' : '*' : r -> go (dropC r)
+              r -> r
+            dropC ('*' : '/' : r) = r
+            dropC (_ : r) = dropC r
+            dropC [] = []
+    isStatic h = let r = lead h in "static " `isPrefixOf` r && not ("static inline " `isPrefixOf` r)
+    staticName h
+      | isStatic h, '(' `elem` lead h =
+          let before = reverse (dropWhile isSpace (reverse (takeWhile (/= '(') (lead h))))
+              n = reverse (takeWhile (\c -> isAlphaNum c || c == '_') (reverse before))
+          in if null n then Nothing else Just n
+      | otherwise = Nothing
+    unstatic h =
+      let r = lead h
+          pre = take (length h - length r) h
+      in if isStatic h then pre ++ drop 7 r else h
+
+-- | C source in top-level pieces: text passed through (preprocessor lines,
+-- comments), declarations up to their ;, and function definitions (the
+-- head, and the body from its { to its })
+data CSeg = SText String | SStmt String | SFun String String
+
+cSegments :: String -> [CSeg]
+cSegments = top [] ' ' True
+  where
+    -- pending (reversed): the declaration so far; sig: its last character
+    -- outside comments and spaces; bol: only spaces so far on this line
+    top pend _ _ [] = [SText (reverse pend) | not (null pend)]
+    top pend sig bol str@(c : rest)
+      | bol, c == '#' =
+          let (line, rest') = ppLine str
+          in flush pend ++ [SText line] ++ top [] ' ' True rest'
+      | c == '/', ('/' : _) <- rest =
+          let (cm, rest') = break (== '\n') str in top (reverse cm ++ pend) sig False rest'
+      | c == '/', ('*' : _) <- rest =
+          let (cm, rest') = blockComment str in top (reverse cm ++ pend) sig False rest'
+      | c == '"' || c == '\'' =
+          let (lit, rest') = literal c rest in top (reverse lit ++ c : pend) c False rest'
+      | c == '{', sig == ')' =
+          let (body, rest') = braces str in SFun (reverse pend) body : top [] '}' False rest'
+      | c == '{' =
+          let (body, rest') = braces str in top (reverse body ++ pend) '}' False rest'
+      | c == ';' = SStmt (reverse (c : pend)) : top [] ';' False rest
+      | c == '\n' = top (c : pend) sig True rest
+      | isSpace c = top (c : pend) sig bol rest
+      | otherwise = top (c : pend) c False rest
+    flush pend = [SText (reverse pend) | not (null pend)]
+    -- (a preprocessor line, with its continuations and newline)
+    ppLine str = case break (== '\n') str of
+      (l, '\n' : r) | not (null l), last l == '\\' -> let (more, r') = ppLine r in (l ++ "\n" ++ more, r')
+                     | otherwise -> (l ++ "\n", r)
+      (l, r) -> (l, r)
+    -- (a /* comment */, and what follows it)
+    blockComment str = let (c, r) = end (drop 2 str) in (take 2 str ++ c, r)
+      where end ('*' : '/' : r) = ("*/", r)
+            end (x : r) = let (c, r') = end r in (x : c, r')
+            end [] = ([], [])
+    -- (a string or character literal's rest, through its closing quote)
+    literal q = go []
+      where go acc ('\\' : x : r) = go (x : '\\' : acc) r
+            go acc (x : r) | x == q = (reverse (x : acc), r)
+                           | otherwise = go (x : acc) r
+            go acc [] = (reverse acc, [])
+    -- (from a { to its matching }, past literals and comments; braces are
+    -- counted in each #if's first branch only, which the others mirror)
+    braces = go (0 :: Int) [] [] True
+      where
+        -- (conds: for each #if open, whether its branch now counts)
+        go d conds acc bol str = case str of
+          [] -> (reverse acc, [])
+          c : _ | bol, c == '#' ->
+            let (line, r) = ppLine str
+                w = takeWhile isAlphaNum (dropWhile isSpace (drop 1 line))
+                conds' = case w of
+                  _ | w `elem` ["if", "ifdef", "ifndef"] -> True : conds
+                  _ | w `elem` ["else", "elif"] -> case conds of { _ : cs -> False : cs; [] -> [] }
+                  "endif" -> drop 1 conds
+                  _ -> conds
+            in go d conds' (reverse line ++ acc) True r
+          '/' : '/' : _ -> let (cm, r) = break (== '\n') str in go d conds (reverse cm ++ acc) False r
+          '/' : '*' : _ -> let (cm, r) = blockComment str in go d conds (reverse cm ++ acc) False r
+          q : r | q == '"' || q == '\'' -> let (lit, r') = literal q r in go d conds (reverse lit ++ q : acc) False r'
+          '{' : r | and conds -> go (d + 1) conds ('{' : acc) False r
+          '}' : r | and conds, d == 1 -> (reverse ('}' : acc), r)
+                  | and conds -> go (d - 1) conds ('}' : acc) False r
+          '\n' : r -> go d conds ('\n' : acc) True r
+          x : r -> go d conds (x : acc) (bol && isSpace x) r
 
 -- | The C runtime shared by both backends (core/runtime/milang_runtime.c),
 -- embedded into the compiler binary at build time.
