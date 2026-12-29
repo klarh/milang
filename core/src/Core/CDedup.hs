@@ -14,7 +14,8 @@ module Core.CDedup (dedupeC) where
 
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
-import Data.Char (isAlphaNum, isDigit, isAlpha)
+import Data.Bits (xor)
+import Data.Char (isAlphaNum, isDigit, isAlpha, ord)
 import Data.List (foldl')
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -37,7 +38,7 @@ dedupeC globalsText defs mainCode =
         [ identSet globalsText
         , Set.fromList [ itName it | it <- items, itKind it /= KOther ]
         , Set.unions [ declared (itToks it) | it <- items, itKind it == KOther ] ]
-      merged = mergeLoop globals items Map.empty
+      merged = mergeLoop globals items
       find n = case Map.lookup n merged of
         Just r | r /= n -> find r
         _ -> n
@@ -51,40 +52,82 @@ dedupeC globalsText defs mainCode =
   in if Map.null merged then (defs, mainCode)
      else (T.intercalate "\n" kept, render (tokenize mainCode))
 
-mergeLoop :: Set.Set Text -> [Item] -> Map.Map Text Text -> Map.Map Text Text
-mergeLoop globals items merged =
-  let find n = case Map.lookup n merged of
-        Just r | r /= n -> find r
-        _ -> n
-      live = [ it | it <- items, itKind it /= KOther, find (itName it) == itName it ]
-      step (reps, new) it =
-        let k = (itKind it, itemKey globals find it)
-        in case Map.lookup k reps of
-             Just r -> (reps, Map.insert (itName it) r new)
-             Nothing -> (Map.insert k (itName it) reps, new)
-      (_, newMerges) = foldl' step (Map.empty, Map.empty) live
-  in if Map.null newMerges then merged
-     else mergeLoop globals items (Map.union newMerges merged)
+-- | The merges: each function or struct merged away, to the one it was
+-- merged into. An item's key is its text with the names of
+-- functions and structs it uses resolved; that text is made once, those
+-- names kept aside, and after the first round only items using a name
+-- just merged are keyed again. Of items with one key the first is kept.
+mergeLoop :: Set.Set Text -> [Item] -> Map.Map Text Text
+mergeLoop globals items = rounds reps0 keys0 members1 Map.empty new0
+  where
+    ps = [ (ix, it, sk) | (ix, it) <- zip [0 :: Int ..] items, itKind it /= KOther
+                        , let sk = skeleton globals it ]
+    byName = Map.fromList [ (itName it, p) | p@(_, it, _) <- ps ]
+    users = Map.fromListWith (++) [ (r, [itName it]) | (_, it, (_, _, refs)) <- ps
+                                  , r <- Set.toList (Set.fromList refs) ]
+    members0 = Map.fromList [ (itName it, [itName it]) | (_, it, _) <- ps ]
+    keyOf merged (_, it, (sk, h, refs)) = (itKind it, h, map (resolve merged) refs, sk)
+    -- items keyed in order: one whose key an earlier one has is merged into
+    -- that one; one earlier than the item holding its key takes its place
+    place merged (reps, keys, members, new) p@(ix, it, _) =
+      let k = keyOf merged p
+          n = itName it
+      in case Map.lookup k reps of
+           Just r | Just (rix, _, _) <- Map.lookup r byName, rix > ix ->
+             ( Map.insert k n reps, Map.insert n k (Map.delete r keys)
+             , absorb n r members, (r, n, Map.findWithDefault [r] r members) : new )
+           Just r -> (reps, keys, absorb r n members, (n, r, Map.findWithDefault [n] n members) : new)
+           Nothing -> (Map.insert k n reps, Map.insert n k keys, members, new)
+    absorb into from members =
+      Map.insertWith (++) into (Map.findWithDefault [] from members) (Map.delete from members)
+    (reps0, keys0, members1, new0) = foldl' (place Map.empty) (Map.empty, Map.empty, members0, []) ps
+    rounds reps keys members merged new
+      | null new = merged
+      | otherwise =
+          let merged' = foldl' (\m (a, b, _) -> Map.insert a b m) merged (reverse new)
+              -- (what was merged away: every name now resolved differently)
+              moved = concat [ ms | (_, _, ms) <- new ]
+              live n = resolve merged' n == n
+              again = [ p | n <- Set.toList (Set.fromList (concat [ Map.findWithDefault [] m users | m <- moved ]))
+                          , live n, Just p <- [Map.lookup n byName] ]
+              ordered = map snd (Map.toAscList (Map.fromList [ (ix, p) | p@(ix, _, _) <- again ]))
+              reps1 = foldl' (\r (_, it, _) -> case Map.lookup (itName it) keys of
+                                Just k | Map.lookup k r == Just (itName it) -> Map.delete k r
+                                _ -> r) reps ordered
+              keys1 = foldl' (\m (_, it, _) -> Map.delete (itName it) m) keys ordered
+              (reps2, keys2, members2, new2) = foldl' (place merged') (reps1, keys1, members, []) ordered
+          in rounds reps2 keys2 members2 merged' new2
 
--- | What two items must agree on to be merged: the text with the item's own
--- name, the names of merged functions and structs replaced, and (in a
--- function) local names numbered in order of first appearance.
-itemKey :: Set.Set Text -> (Text -> Text) -> Item -> Text
-itemKey globals find it = T.concat (go Map.empty (itToks it))
+resolve :: Map.Map Text Text -> Text -> Text
+resolve merged n = case Map.lookup n merged of
+  Just r | r /= n -> resolve merged r
+  _ -> n
+
+-- | What two items must agree on to be merged, but for the functions and
+-- structs they use: the text with the item's own name replaced and (in a
+-- function) local names numbered in order of first appearance; each name
+-- of a function or struct left out (a \1 in its place) and listed, in
+-- order; and a hash of the text.
+skeleton :: Set.Set Text -> Item -> (Text, Int, [Text])
+skeleton globals it =
+  let (parts, refs) = go Map.empty (itToks it)
+      txt = T.concat parts
+  in (txt, T.foldl' (\h c -> (h * 16777619) `xor` ord c) 2166136261 txt, refs)
   where
     renumber = itKind it == KFun
-    go _ [] = []
+    keep x (xs, rs) = (x : xs, rs)
+    go _ [] = ([], [])
     go locals (t : ts) = case t of
-      TOther o -> o : go locals ts
-      TId i True -> i : go locals ts
+      TOther o -> keep o (go locals ts)
+      TId i True -> keep i (go locals ts)
       TId i False
-        | i == itName it -> "@self" : go locals ts
-        | Set.member i globals -> find i : go locals ts
+        | i == itName it -> keep "@self" (go locals ts)
+        | Set.member i globals -> let (xs, rs) = go locals ts in ("\1" : xs, i : rs)
         | renumber && isLocal i -> case Map.lookup i locals of
-            Just l -> l : go locals ts
+            Just l -> keep l (go locals ts)
             Nothing -> let l = T.pack ("@" ++ show (Map.size locals))
-                       in l : go (Map.insert i l locals) ts
-        | otherwise -> i : go locals ts
+                       in keep l (go (Map.insert i l locals) ts)
+        | otherwise -> keep i (go locals ts)
     isLocal i = "_" `T.isPrefixOf` i && not ("__" `T.isPrefixOf` i) && T.any isDigit i
 
 -- | The names a line outside functions declares: a prototype's function
