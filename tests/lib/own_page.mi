@@ -1,0 +1,2 @@
+-- (a page of its own, for a native program: what it is sent, printed)
+withPage world = world <- (page = (send = \m -> world.io.println ("lib sent " + m)))
