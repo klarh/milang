@@ -233,7 +233,7 @@ typeName v = case v of
   VFloat _ -> "Float"; VFloat32 _ -> "Float"
   VStr _ -> "String"
   VRec tag _ -> if T.null tag then "record" else tag
-  VFun _ _ -> "function"; VQFun _ _ -> "function"; VBuiltin _ _ -> "function"; VCFun _ _ -> "function"; VThunk _ -> "function"
+  VFun {} -> "function"; VQFun _ _ -> "function"; VBuiltin _ _ -> "function"; VCFun _ _ -> "function"; VThunk _ -> "function"
   VPtr _ -> "pointer"; VExt {} -> "pointer"
 
 -- ── Operators ───────────────────────────────────────────────────────
@@ -381,7 +381,7 @@ formatB v0 = do
               let open = if T.null tag then "(" else B.byteString (TE.encodeUtf8 tag) <> " ("
                   close = if tuple && length fs == 1 then ",)" else ")"
               pure (open <> mconcat (sepBy (if tuple then ", " else "; ") parts) <> close)
-    VFun _ _ -> pure "<closure>"
+    VFun {} -> pure "<closure>"
     VQFun _ _ -> pure "<closure>"
     VBuiltin _ _ -> pure "<closure>"
     VCFun _ _ -> pure "<closure>"

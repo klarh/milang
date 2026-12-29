@@ -6,6 +6,7 @@
 -- "Core.Prim".
 module Core.Value
   ( Value(..)
+  , FunSrc(..)
   , Thunk(..)
   , MiError(..)
   , PrimM(..)
@@ -28,6 +29,7 @@ import qualified Data.ByteString as BS
 import Data.IORef
 import Data.Text (Text)
 import Foreign.Ptr (Ptr)
+import Core.Syntax (Expr)
 
 -- | A runtime value.
 --
@@ -41,7 +43,9 @@ data Value
   | VFloat32 !Float
   | VStr !BS.ByteString               -- ^ bytes (UTF-8 for text)
   | VRec !Text ![(Text, Value)]       -- ^ tag ("" for anonymous); fields may be thunks
-  | VFun !Text (Value -> IO Value)    -- ^ a function (label for debugging)
+  | VFun !Text (Value -> IO Value) !(Maybe FunSrc)
+                                      -- ^ a function (label for debugging),
+                                      --   and the code it was made from
   | VQFun !Text (Value -> IO Value)   -- ^ a function whose parameter is
                                       --   quoted (#x): it receives its
                                       --   argument unevaluated, as a thunk
@@ -52,6 +56,14 @@ data Value
   | VPtr !(Ptr ())                    -- ^ a raw C pointer (FFI)
   | VExt !Text !(Ptr ()) !(Ptr ())    -- ^ an opaque C runtime value (FFI):
                                       --   kind ("managed"), handle, raw pointer
+
+-- | The code a function value was made from: its lambda, and where each
+-- name the lambda uses lives: Nothing, outside the evaluated expression (a
+-- definition or builtin the caller has too); Just Nothing, in its outermost
+-- block (the definitions it was given); Just (Just v), a value it captured.
+-- The reducer turns a function the interpreter computed back into code
+-- with this.
+data FunSrc = FunSrc Expr (Text -> IO (Maybe (Maybe Value)))
 
 -- (Forcing: by which thread; another thread meeting it waits for the value)
 data Thunk = Pending (IO Value) | Forcing !ThreadId | Forced Value
