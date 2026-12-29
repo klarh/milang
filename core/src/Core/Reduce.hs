@@ -4486,7 +4486,9 @@ pruneUnreached bs
         | bindName d `Set.member` Map.findWithDefault Set.empty m mems -> reach rest st
         | otherwise -> do
             more <- refsIn (Just m) d
-            reach (more ++ rest) (tops, Map.insertWith Set.union m (Set.singleton (bindName d)) mems, wholes)
+            -- (the module is reached too: one moved out of another module
+            -- is a top-level binding of its own, kept only if reached)
+            reach (more ++ rest) (Set.insert m tops, Map.insertWith Set.union m (Set.singleton (bindName d)) mems, wholes)
     wholeOf m = [ Right (m, d) | d <- Map.findWithDefault [] m modules, isVal d ]
     membersNamed m n = [ Right (m, d) | d <- Map.findWithDefault [] m modules, isVal d, bindName d == n ]
     -- what a binding's code names: Nothing when it names things in ways

@@ -1,0 +1,2 @@
+board = import "nested_inner.mi"
+click g = board.cell g 1 1
