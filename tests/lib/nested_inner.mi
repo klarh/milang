@@ -1,0 +1,5 @@
+-- (a module that takes a name from a library module: imported by
+-- nested_outer.mi, so moved out of it into the program as its own binding)
+{at} = import "std/list"
+-- (x unused: the call stays a call)
+cell grid x y = default "" (at grid y)

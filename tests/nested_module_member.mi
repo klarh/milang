@@ -1,0 +1,8 @@
+-- A module imported by a module, reached only through one of its members
+-- (game.click uses board.cell): it is kept in the program
+game = import "lib/nested_outer.mi"
+
+main world =
+  r = game.click ["abc", "def"]
+  world.io.println r
+  if (r == "def") 0 1
