@@ -1541,43 +1541,50 @@ loadModuleSource ctx relPath src = do
       unless (null (sourceWarnings resolved)) noteWarned
       mapM_ (\(pos, msg) -> hPutStrLn stderr $ "warning: " ++ fmtLoc relPath pos ++ ": " ++ msg)
             (sourceWarnings resolved)
-      -- Pre-reduce module with its own prelude, then strip
-      -- prelude bindings. This gives modules automatic access
-      -- to prelude functions without leaking them into exports.
-      -- Keep prelude bindings that are still referenced by module
-      -- bodies (residual references), otherwise they'd resolve
-      -- to the importer's scope and could be shadowed.
-      let moduleNames = case resolved of
-            Namespace bs -> Set.fromList [bindName b | b <- bs]
-            _ -> Set.empty
-          withPrelude = injectPrelude True resolved
-          (reduced, _) = reduce targetEnv withPrelude
-          stripped = case reduced of
-            Namespace bs ->
-              let modBs = [b | b <- bs, bindName b `Set.member` moduleNames]
-                  modFVs = Set.unions [exprFreeVars (bindBody b) | b <- modBs]
-                  allNames = Set.fromList [bindName b | b <- bs]
-                  neededPrelude = Set.intersection modFVs
-                    (Set.difference allNames moduleNames)
-                  -- References to prelude aliases of runtime
-                  -- builtins are replaced by the builtin itself
-                  -- rather than exported as module fields.
-                  builtinAliases = [ (bindName b, bindBody b) | b <- bs
-                                   , bindName b `Set.member` neededPrelude
-                                   , isBuiltinNode (bindBody b) ]
-                  aliasNames = Set.fromList (map fst builtinAliases)
-                  inlineAliases e = foldr (\(n, v) acc -> substExpr n v acc) e builtinAliases
-                  modBs' = [b { bindBody = inlineAliases (bindBody b) } | b <- modBs]
-                  preBs = [b | b <- bs
-                          , bindName b `Set.member` neededPrelude
-                          , not (bindName b `Set.member` aliasNames)]
-                  isBuiltinNode (Builtin _) = True
-                  isBuiltinNode _ = False
-              in Namespace (preBs ++ modBs')
-            _ -> reduced
+      let stripped = preReduceModule resolved
       modifyIORef (rcCache ctx) (Map.insert relPath stripped)
       modifyIORef (rcInProgress ctx) (Set.delete relPath)
       pure stripped
+
+-- | A module's code reduced with its own prelude, the prelude's bindings
+-- then left out (as loadModuleSource and URL imports load a module).
+preReduceModule :: Expr -> Expr
+preReduceModule resolved =
+    -- Pre-reduce module with its own prelude, then strip
+    -- prelude bindings. This gives modules automatic access
+    -- to prelude functions without leaking them into exports.
+    -- Keep prelude bindings that are still referenced by module
+    -- bodies (residual references), otherwise they'd resolve
+    -- to the importer's scope and could be shadowed.
+    let moduleNames = case resolved of
+          Namespace bs -> Set.fromList [bindName b | b <- bs]
+          _ -> Set.empty
+        withPrelude = injectPrelude True resolved
+        (reduced, _) = reduce targetEnv withPrelude
+        stripped = case reduced of
+          Namespace bs ->
+            let modBs = [b | b <- bs, bindName b `Set.member` moduleNames]
+                modFVs = Set.unions [exprFreeVars (bindBody b) | b <- modBs]
+                allNames = Set.fromList [bindName b | b <- bs]
+                neededPrelude = Set.intersection modFVs
+                  (Set.difference allNames moduleNames)
+                -- References to prelude aliases of runtime
+                -- builtins are replaced by the builtin itself
+                -- rather than exported as module fields.
+                builtinAliases = [ (bindName b, bindBody b) | b <- bs
+                                 , bindName b `Set.member` neededPrelude
+                                 , isBuiltinNode (bindBody b) ]
+                aliasNames = Set.fromList (map fst builtinAliases)
+                inlineAliases e = foldr (\(n, v) acc -> substExpr n v acc) e builtinAliases
+                modBs' = [b { bindBody = inlineAliases (bindBody b) } | b <- modBs]
+                preBs = [b | b <- bs
+                        , bindName b `Set.member` neededPrelude
+                        , not (bindName b `Set.member` aliasNames)]
+                isBuiltinNode (Builtin _) = True
+                isBuiltinNode _ = False
+            in Namespace (preBs ++ modBs')
+          _ -> reduced
+    in stripped
 
 -- | Import options that are passed to the C compiler.
 buildOptionNames :: [T.Text]
@@ -1627,7 +1634,9 @@ resolveURLImport ctx coveredByParent url expectedHash _standardImport = do
             Left err -> do
               modifyIORef (rcChildren ctx) (drop 1)
               pure $ Left $ Error (T.pack err)
-            Right resolved -> do
+            Right resolved0 -> do
+              -- (prepared as a local module is: reduced with its prelude)
+              let resolved = preReduceModule resolved0
               frames <- readIORef (rcChildren ctx)
               let (subURLs, rest) = case frames of
                     (f:fs) -> (f, fs)
