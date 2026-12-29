@@ -2481,6 +2481,12 @@ hoistModules bs0 = go Set.empty bs0
 
     -- by content, not name: a module imported in several places (std/string
     -- by many modules) is the same code, hoisted once
+    -- (a module loaded from a file or URL is named for it: one loaded
+    -- once, its code is that; the code shown in full costs seconds for
+    -- a large one)
+    modHash _ ns
+      | (from:_) <- [ f | d <- ns, isReducedMarker d, StringLit f <- [bindBody d], not (T.null f) ] =
+          abs (textHash ("module " <> from))
     modHash _ ns = abs (textHash (T.pack (show [ (bindDomain d, bindName d, bindParams d, bindBody d) | d <- map stripPos ns ])))
     stripPos d = d { bindPos = Nothing }
     textHash t = T.foldl' (\h c -> h * 31 + ord c) (7 :: Int) t
@@ -4402,10 +4408,13 @@ ctorFields env tag
 
 -- | A module's bindings as its loading reduced them, marked so (a private
 -- doc binding, which reduction and code generation pass over)
-markReduced :: Expr -> Expr
-markReduced (Namespace bs)
-  | not (any isReducedMarker bs) = Namespace (bs ++ [Binding Doc reducedMarkerName [] (StringLit "") Nothing])
-markReduced e = e
+-- | A module marked reduced when it was loaded, the mark naming where it
+-- was loaded from (what the module's functions are named for, moved out
+-- of it: see hoistModules)
+markReduced :: Text -> Expr -> Expr
+markReduced from (Namespace bs)
+  | not (any isReducedMarker bs) = Namespace (bs ++ [Binding Doc reducedMarkerName [] (StringLit from) Nothing])
+markReduced _ e = e
 
 reducedMarkerName :: Text
 reducedMarkerName = "__reduced__"
