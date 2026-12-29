@@ -372,7 +372,7 @@ reduce = reduceWith id
 -- functions hoisted to the top level (hoistModules). Not for a module
 -- being loaded, whose exports are taken from its own bindings.
 reduceProgram :: Env -> Expr -> (Expr, [Warning])
-reduceProgram = reduceWith hoistModules
+reduceProgram = reduceWith (pruneUnreached . hoistModules)
 
 reduceWith :: ([Binding] -> [Binding]) -> Env -> Expr -> (Expr, [Warning])
 reduceWith prep env e = case e of
@@ -4370,3 +4370,114 @@ reducedMarkerName = "__reduced__"
 isReducedMarker :: Binding -> Bool
 isReducedMarker b = bindDomain b == Doc && bindName b == reducedMarkerName
 
+-- | A program's library code that main cannot reach, left out before the
+-- program is reduced: the functions hoisted out of its modules, and the
+-- members of its modules, that nothing reached from the program's own
+-- bindings (and the prelude's) names. Everything ends up in the one
+-- program, so code nothing calls has no reason to be reduced. (Only for a
+-- program whose main is a function: another prints its bindings, modules
+-- and all. A module used other than as m.field, or code building names
+-- from data, quoted code and splices, keeps all of its scope.)
+pruneUnreached :: [Binding] -> [Binding]
+pruneUnreached bs
+  | not (any isMainFn bs) = bs
+  | otherwise = case reach roots (Set.empty, Map.empty, Set.empty) of
+      Nothing -> bs
+      Just (tops, mems, wholes) ->
+        let keepTop b
+              | isLibName (bindName b) = bindName b `Set.member` tops
+              | otherwise = True
+            keepMem m d = isReducedMarker d || ctorLike (bindName d) || m `Set.member` wholes
+              || bindName d `Set.member` Map.findWithDefault Set.empty m mems
+              || (not (isVal d) && not (bindName d `Set.member` memberValueNames m))
+            pruneMod b = case bindBody b of
+              Namespace ns | isVal b, Map.member (bindName b) modules ->
+                b { bindBody = Namespace (filter (keepMem (bindName b)) ns) }
+              _ -> b
+        in map pruneMod (filter keepTop bs)
+  where
+    isVal b = bindDomain b `elem` [Value, Lazy]
+    isMainFn b = bindName b == "main" && bindDomain b == Value
+      && (not (null (bindParams b)) || case bindBody b of { Lam _ _ -> True; _ -> False })
+    -- (the functions hoistModules moved out of modules, and modules moved
+    -- out of modules)
+    isLibName n = "_M_" `T.isInfixOf` n && "_S" `T.isPrefixOf` n
+    ctorLike n = maybe False (isUpper . fst) (T.uncons n)
+    isUnion ns = not (null ns) && all (ctorLike . bindName) ns
+    modules = Map.fromList [ (bindName b, ns) | b <- bs, isVal b, null (bindParams b)
+                           , Namespace ns <- [bindBody b], not (isUnion ns) ]
+    memberValueNames m = Set.fromList [ bindName d | d <- Map.findWithDefault [] m modules, isVal d ]
+    topValues = Map.fromListWith (flip (++)) [ (bindName b, [b]) | b <- bs, isVal b ]
+    -- (the prelude's bindings are all kept, and followed only where
+    -- something reached uses them)
+    -- (and a module's statements, _ = require ..., which nothing names
+    -- but which must still run, or fail the build)
+    roots = [ Left (bindName b) | b <- bs, isVal b
+            , not (isLibName (bindName b)) || isStmt (libBase (bindName b))
+            , not (Map.member (bindName b) modules), not (isPreludePos (bindPos b)) ]
+         ++ [ Right (m, d) | (m, ns) <- Map.toList modules, d <- ns, isVal d
+                           , ctorLike (bindName d) || isStmt (bindName d) ]
+    isStmt n = n == "_" || "_stmt" `T.isPrefixOf` n
+    libBase n = snd (T.breakOnEnd "_M_" n)
+    -- Left n: a top-level name; Right (m, d): module m's binding d
+    reach [] st = Just st
+    reach (item : rest) st@(tops, mems, wholes) = case item of
+      Left n
+        | n `Set.member` tops -> reach rest st
+        | Map.member n modules -> reach (wholeOf n ++ rest) (Set.insert n tops, mems, Set.insert n wholes)
+        | otherwise -> case Map.lookup n topValues of
+            Nothing -> reach rest (Set.insert n tops, mems, wholes)
+            Just defs -> do
+              more <- concat <$> mapM (refsIn Nothing) defs
+              reach (more ++ rest) (Set.insert n tops, mems, wholes)
+      Right (m, d)
+        | bindName d `Set.member` Map.findWithDefault Set.empty m mems -> reach rest st
+        | otherwise -> do
+            more <- refsIn (Just m) d
+            reach (more ++ rest) (tops, Map.insertWith Set.union m (Set.singleton (bindName d)) mems, wholes)
+    wholeOf m = [ Right (m, d) | d <- Map.findWithDefault [] m modules, isVal d ]
+    membersNamed m n = [ Right (m, d) | d <- Map.findWithDefault [] m modules, isVal d, bindName d == n ]
+    -- what a binding's code names: Nothing when it names things in ways
+    -- not followed here (code as data)
+    refsIn scope d =
+      let e = wrapLambda (bindParams d) (bindBody d)
+          names = Set.unions [exprFreeVars e, allOpNames e, exprRecordTags e, patTags e]
+          inScope n = case scope of
+            Just m -> n `Set.member` memberValueNames m
+            Nothing -> False
+          ref n
+            | inScope n, Just m <- scope = membersNamed m n
+            | Map.member n modules, not (n `Set.member` bareNames e) = []
+            | otherwise = [Left n]
+          -- (a field the module has not: all of it, for the error's
+          -- suggestions)
+          fieldRefs = [ item | (x, f) <- Set.toList (fieldUses e), not (inScope x), Map.member x modules
+                             , item <- case membersNamed x f of
+                                         [] -> wholeOf x
+                                         ms -> ms ]
+      in if codeAsData e
+           then case scope of
+                  Just m -> Just (wholeOf m ++ concatMap ref (Set.toList names))
+                  Nothing -> Nothing
+           else Just (concatMap ref (Set.toList names) ++ fieldRefs)
+    patTags e = Set.fromList [ t | Case _ alts <- universeE e, Alt p _ _ <- alts, t <- tagsOf p ]
+    tagsOf p = case p of
+      PRec t fs -> t : concatMap (tagsOf . snd) fs
+      PList ps _ -> concatMap tagsOf ps
+      _ -> []
+    -- (names used other than as name.field)
+    bareNames e = case e of
+      FieldAccess (Name _) _ -> Set.empty
+      Name n -> Set.singleton n
+      _ -> Set.unions (map bareNames (exprChildren e))
+    fieldUses e = case e of
+      FieldAccess (Name x) f -> Set.singleton (x, f)
+      _ -> Set.unions (map fieldUses (exprChildren e))
+    -- (a quoted parameter spliced, $t in if, is the argument as written;
+    -- quoted code's names are among its free names)
+    codeAsData e = case e of
+      Splice (Name _) -> False
+      Splice _ -> True
+      Record "Var" _ -> True
+      _ -> any codeAsData (exprChildren e)
+    universeE e = e : concatMap universeE (exprChildren e)
