@@ -1550,15 +1550,15 @@ loadModuleSource ctx relPath src = do
       unless (null (sourceWarnings resolved)) noteWarned
       mapM_ (\(pos, msg) -> hPutStrLn stderr $ "warning: " ++ fmtLoc relPath pos ++ ": " ++ msg)
             (sourceWarnings resolved)
-      let stripped = preReduceModule resolved
+      let stripped = preReduceModule (T.pack relPath) resolved
       modifyIORef (rcCache ctx) (Map.insert relPath stripped)
       modifyIORef (rcInProgress ctx) (Set.delete relPath)
       pure stripped
 
 -- | A module's code reduced with its own prelude, the prelude's bindings
 -- then left out (as loadModuleSource and URL imports load a module).
-preReduceModule :: Expr -> Expr
-preReduceModule resolved =
+preReduceModule :: T.Text -> Expr -> Expr
+preReduceModule from resolved =
     -- Pre-reduce module with its own prelude, then strip
     -- prelude bindings. This gives modules automatic access
     -- to prelude functions without leaking them into exports.
@@ -1594,7 +1594,7 @@ preReduceModule resolved =
                 -- (not a module of a circular import, which names the
                 -- other by a __mod_ name its importer binds)
                 closed = not (any ("__mod_" `T.isPrefixOf`) (Set.toList modFVs))
-            in (if closed then markReduced else id) (Namespace (preBs ++ modBs'))
+            in (if closed then markReduced from else id) (Namespace (preBs ++ modBs'))
           _ -> reduced
     in stripped
 
@@ -1648,7 +1648,7 @@ resolveURLImport ctx coveredByParent url expectedHash _standardImport = do
               pure $ Left $ Error (T.pack err)
             Right resolved0 -> do
               -- (prepared as a local module is: reduced with its prelude)
-              let resolved = preReduceModule resolved0
+              let resolved = preReduceModule (T.pack url) resolved0
               frames <- readIORef (rcChildren ctx)
               let (subURLs, rest) = case frames of
                     (f:fs) -> (f, fs)
