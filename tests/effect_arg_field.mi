@@ -1,0 +1,14 @@
+-- A field of a call's result, given to a function that uses it twice, is
+-- computed once: the call (reading a line) happens once.
+check label got = if (toString got == "b") ("PASS " + label) ("FAIL " + label + ": " + toString got)
+
+next pr p = (pr.readLine (process = p; timeout = 2.0)) ->
+  Just {val} = (line = val; at = 1)
+  _ = (line = "none"; at = 0)
+
+main world = (world.process.spawn (cmd = "cat"; args = [])) ->
+  Ok {value} =
+    pr = world.process
+    _ = pr.write value "b\n"
+    world.io.println (check "a field" (next pr value).line)
+  Err {msg} = world.io.println msg

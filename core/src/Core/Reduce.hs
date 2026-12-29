@@ -3992,6 +3992,8 @@ reduceLamArg d env p body arg ar0 _
       -- (a module's function read from outside: a function, as a lambda
       -- is, with nothing to compute once)
       With _ _      -> not (withFn e)
+      -- (a field of one: (f x).a computes f x as much as f x does)
+      FieldAccess i _ -> isSharedComputation i
       _             -> False
 -- A parameter used more than once whose argument is not shared above (a
 -- constructor application, a record, ...): reduce the argument once rather
