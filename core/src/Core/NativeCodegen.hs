@@ -340,7 +340,7 @@ nExprToC0 st (Name n) =
         pure $ "mi_auto_ctor(" ++ cStringLit (T.unpack n) ++ ")"
       -- (reflect left to run time: in a function that was not inlined)
       | n == "reflect" ->
-        pure "(mi_error(NULL, \"reflect needs a function known at compile time\"), mi_int(0))"
+        pure "(mi_error(NULL, \"reflect needs a function known at compile time (a function defined by name, as at the top level, not a value computed at run time)\"), mi_int(0))"
       | otherwise ->
         -- Variable not in scope — should have been captured.
         -- Emit a runtime error for debugging.

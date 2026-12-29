@@ -1,0 +1,15 @@
+-- reflect of a function calling another module's function that uses that
+-- module's operators: the operators stay operators in the code, their
+-- definitions in defs (as when the module reflects its own functions),
+-- also where this file has the operators too (the module's copy renamed
+-- apart)
+k = import "lib/reflect_kernels.mi"
+o = import "lib/reflect_ops.mi"
+{(+)} = o
+outer x = k.step x
+both x = k.step x + x
+main world =
+  _ = world.io.println (toString (reflect outer).code)
+  _ = world.io.println (toString (reflect both).code)
+  _ = world.io.println (fieldNames (reflect both).defs)
+  world.io.println (both 3)

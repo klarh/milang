@@ -18,8 +18,9 @@ import qualified Data.Text as T
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Graph (stronglyConnComp, SCC(..))
-import Data.List (isPrefixOf, foldl', nub, partition)
+import Data.List (isPrefixOf, foldl', nub, nubBy, partition)
 import Text.Read (readMaybe)
+import Data.Maybe (isJust, fromMaybe)
 import Data.Char (isAlpha, isDigit, isUpper, ord)
 import Data.Text.Encoding (encodeUtf8, decodeUtf8')
 import qualified Data.ByteString as BS
@@ -696,6 +697,10 @@ reduceD d env (App f x) =
                 recNames = Set.fromList (concat [map fst cyc | CyclicSCC cyc <- stronglyConnComp
                              [ ((n, ()), n, Set.toList (Set.intersection letNames (exprFreeVars (bindBody b))))
                              | b <- bs, let n = bindName b ]])
+                           -- (and a definition of a builtin operator, as
+                           -- among a module's bindings: its calls stay
+                           -- calls, the operator reflect leaves by name)
+                           <> Set.fromList [ bindName b | b <- bs, isJust (operatorOf (bindName b)) ]
                 env' = foldl (\e b -> envInsert (bindName b) (bindBody b) e) env bs
                 env'' = env' { envLetBound = Set.union letNames (envLetBound env')
                              , envRec = Set.union recNames (envRec env') }
@@ -1219,7 +1224,7 @@ evalSCC d reducedNames env (AcyclicSCC b) =
         _ -> False
       -- (a definition of a builtin operator is recursive: a call of it
       -- whose operands are not known stays a call, and is not inlined)
-      env4 | name `elem` openOperators, isFunctionValue val = env3 { envRec = Set.insert name (envRec env3) }
+      env4 | isJust (operatorOf name), isFunctionValue val = env3 { envRec = Set.insert name (envRec env3) }
            | otherwise = env3
   in case val of
        Error _ -> done env4  -- don't insert error nodes (type mismatches, etc.)
@@ -1459,8 +1464,13 @@ reflectFn d env0 (With body bs) = case reduceD d env0 (With (App (Builtin "refle
     in if null kept then r else With r kept
   r -> r
 reflectFn d env0 v = case known v of
-  Just fn ->
-    let (defs, rt0) = walk Set.empty [] [] (Set.toList (exprFreeVars fn))
+  Just fn0 ->
+    let -- (an operator a module extends, bound around what the function
+        -- called of the module's, stays the operator in the code, its
+        -- definition in defs: as in the module's own functions)
+        (fn, opDefs) = hoistOperators fn0
+        (defs, rt0) = walk (Set.fromList (map fst opDefs)) (reverse opDefs) []
+                        (Set.toList (Set.unions (exprFreeVars fn : map (exprFreeVars . snd) opDefs)))
         -- (and the constructors of the records the code makes, which
         -- partial evaluation made literals: Dot, not a name)
         made = [ t | t <- Set.toList (Set.unions (map recordTags (fn : map snd defs)))
@@ -1473,7 +1483,7 @@ reflectFn d env0 v = case known v of
   -- (a name not known yet, as a parameter is, may be once its function
   -- is inlined: the call stays until then)
   Nothing | Name _ <- v -> App (Builtin "reflect") v
-          | otherwise -> Error "reflect needs a function known at compile time"
+          | otherwise -> Error "reflect needs a function known at compile time (a function defined by name, as at the top level, not a value computed at run time)"
   where
     env = env0 { envReflect = True }
     -- (a name of a known function, as a recursive one stays, is that function)
@@ -1543,6 +1553,44 @@ reflectFn d env0 v = case known v of
     recordTags e = case e of
       Record t bs | not (T.null t) -> Set.insert t (Set.unions (map (recordTags . bindBody) bs))
       _ -> Set.unions (map recordTags (exprChildren e))
+
+-- | The definitions of builtin operators (+, ==, ...) bound in an
+-- expression's blocks, each with the block's bindings it uses, taken out
+-- of the expression: what reflect gives as defs, the operator staying its
+-- name in the code. (The first of a name; quoted code is left as it is.)
+hoistOperators :: Expr -> (Expr, [(Text, Expr)])
+hoistOperators e0 = (strip e0, nubBy (\a b -> fst a == fst b) (collect e0))
+  where
+    isOp b = isJust (operatorOf (bindName b)) && bindDomain b `elem` [Value, Lazy]
+             && isLamValue (bindBody b)
+    base n = fromMaybe n (operatorOf n)
+    collect e = case e of
+      Quote _ -> []
+      With body bs ->
+        let names = Set.fromList (map bindName bs)
+            withDeps x =
+              let need = closureNsDeps bs (Set.intersection names (exprFreeVars x)) names
+                  ks = [ b | b <- bs, bindName b `Set.member` need, not (isOp b) ]
+              in if null ks then x else With x ks
+        in [ (base (bindName b), withDeps (bindBody b)) | b <- bs, isOp b ]
+           ++ concatMap collect (body : map bindBody bs)
+      _ -> concatMap collect (exprChildren e)
+    strip e = case e of
+      Quote _ -> e
+      With body bs | any isOp bs ->
+        let -- (a copy renamed apart is the operator again)
+            unrename x = foldl (\acc b -> if bindName b == base (bindName b) then acc
+                                           else substExpr (bindName b) (Name (base (bindName b))) acc)
+                               x (filter isOp bs)
+            body' = strip (unrename body)
+            rest = [ b { bindBody = strip (unrename (bindBody b)) } | b <- bs, not (isOp b) ]
+            names = Set.fromList (map bindName rest)
+            need = closureNsDeps rest (Set.intersection names (exprFreeVars body')) names
+            -- (a function only the operators used goes with them; other
+            -- bindings, a statement's, stay)
+            kept = [ b | b <- rest, bindName b `Set.member` need || not (isLamValue (bindBody b)) ]
+        in if null kept then body' else With body' kept
+      _ -> mapChildren strip e
 
 -- | Names that are handled as builtins (pattern-matched in tryBuiltin1 or
 -- reduceApp).  Used by evalBindings to exclude false SCC dependency edges
@@ -2672,6 +2720,11 @@ mergeOpenDefs bindings =
 -- extension (a match without a catch-all) falls back to the primitive
 openOperators :: [Text]
 openOperators = ["+", "-", "*", "/", "%", "**", "==", "/=", "<", ">", "<=", ">="]
+
+-- | The builtin operator a name binds: the operator, or a copy of it
+-- renamed apart from another binding of it (+0)
+operatorOf :: Text -> Maybe Text
+operatorOf n = let b = T.dropWhileEnd isDigit n in if b `elem` openOperators then Just b else Nothing
 
 -- | The primitive operator, as a function. Its calls are Builtin
 -- applications, not BinOp: a BinOp is looked up in scope again (it would

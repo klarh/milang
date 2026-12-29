@@ -698,7 +698,7 @@ checkResolved file resolved =
 -- library's own definition does: that is resolved where it is used.)
 reflectErrors :: Expr -> [(Maybe SrcPos, String)]
 reflectErrors (Namespace bs) =
-  [ (bindPos b, T.unpack (sourceName (bindName b)) ++ ": reflect needs a function known at compile time")
+  [ (bindPos b, T.unpack (sourceName (bindName b)) ++ ": reflect needs a function known at compile time (a function defined by name, as at the top level, not a value computed at run time)")
   | b <- bs, bindDomain b `elem` [Value, Lazy]
   , maybe False (not . ("<" `isPrefixOf`) . srcFile) (bindPos b)
   , unresolved Set.empty (foldr Lam (bindBody b) (bindParams b)) ]
