@@ -35,7 +35,7 @@ import Core.Syntax
 import Core.Parser (parseProgram, parseProgramWith, parseExpr)
 import Core.Lexer (Assoc(..), OpTable)
 import Text.Megaparsec (errorBundlePretty)
-import Core.Reduce (primOperatorsToBinOps, reduce, reduceProgram, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, patVars, substExpr, isPrivateName, chainOpen, worldCapabilities, Target(..), Threads(..), targetWorld, builtinEnvFor)
+import Core.Reduce (primOperatorsToBinOps, reduce, reduceProgram, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, patVars, substExpr, isPrivateName, chainOpen, worldCapabilities, Target(..), Threads(..), targetWorld, builtinEnvFor, markReduced)
 import Core.Eval (runInterpreted)
 import Core.FFIBridge (ffiHooks)
 import Core.Optimize (optimize)
@@ -1591,7 +1591,10 @@ preReduceModule resolved =
                         , not (bindName b `Set.member` aliasNames)]
                 isBuiltinNode (Builtin _) = True
                 isBuiltinNode _ = False
-            in Namespace (preBs ++ modBs')
+                -- (not a module of a circular import, which names the
+                -- other by a __mod_ name its importer binds)
+                closed = not (any ("__mod_" `T.isPrefixOf`) (Set.toList modFVs))
+            in (if closed then markReduced else id) (Namespace (preBs ++ modBs'))
           _ -> reduced
     in stripped
 
