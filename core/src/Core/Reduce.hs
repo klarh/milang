@@ -27,7 +27,7 @@ import Data.Bits (xor)
 
 
 import Core.Syntax
-import Core.Value (Value(..), FoldStop(..), runFold, wrapSized, listToValue)
+import Core.Value (Value(..), FunSrc(..), Thunk(..), FoldStop(..), runFold, wrapSized, listToValue)
 import Core.Prim (Prim(..), lookupPrim, prims, binop, binopNames)
 import Core.Prelude (ffiNamespace, preludeBindings)
 import Core.Eval (evalClosed)
@@ -35,6 +35,8 @@ import Data.IORef (IORef, newIORef, readIORef, atomicModifyIORef')
 import Data.Int (Int64)
 import Data.Word (Word8)
 import System.IO.Unsafe (unsafePerformIO)
+import System.Mem.StableName (StableName, makeStableName, hashStableName, eqStableName)
+import qualified Data.IntMap.Strict as IntMap
 import System.Environment (lookupEnv)
 import System.IO (hPutStrLn, stderr)
 
@@ -286,6 +288,31 @@ isConcrete (Record _ bs)   = all (isConcrete . bindBody) bs
 isConcrete (Namespace bs)  = all (isConcrete . bindBody) bs
 isConcrete (CFunction {})  = True
 isConcrete _               = False
+
+-- | An argument the interpreter can be given: a concrete value, which may
+-- come with the definitions it uses bound around it (a module's function:
+-- an operator extended for records; what reflect makes of one)
+knownArg :: Expr -> Bool
+knownArg e = case e of
+  Record _ bs -> all (knownArg . bindBody) bs
+  Namespace bs -> all (knownArg . bindBody) bs
+  With b bs -> knownArg b && all (knownArg . bindBody) bs
+  _ -> isConcrete e
+
+-- | The number of parameters of a function value
+fnArity :: Expr -> Int
+fnArity e = case e of
+  Lam _ b -> 1 + fnArity b
+  With b _ -> fnArity b
+  _ -> 0
+
+-- | A function value: a lambda, or one with the definitions it uses bound
+-- around it
+isLamValue :: Expr -> Bool
+isLamValue e = case e of
+  Lam _ _ -> True
+  With b _ -> isLamValue b
+  _ -> False
 
 isWorldTainted :: Env -> Expr -> Bool
 isWorldTainted env expr =
@@ -584,8 +611,11 @@ reduceD d env (App f x) =
                 canUnroll = (concreteArgs || spineArgs) && d >= minRecDepth
                               && unrolls < effMaxUnrolls
                               && (hasSplice || argSz <= maxRecArgSize)
-            in case (if all isConcrete args' && not hasSplice then evalConstCall env closedCall else Nothing) of
-             Just v -> v
+            in case (if all knownArg args' && not hasSplice then evalConstCall d env closedCall else Nothing) of
+             -- (functions it gave back are their code as written, with the
+             -- values they captured around them: reduced here once)
+             Just v | isConcrete v -> v
+                    | otherwise -> reduceD d env v
              Nothing -> if canUnroll
                then let (params, body) = collectLams fn
                         nApply = min (length params) (length args')
@@ -633,6 +663,21 @@ reduceD d env (App f x) =
                     then Error ("splice function " <> n <> " exceeded unroll limit")
                     else foldl App (Name n) args'
           Nothing -> foldl App (Name n) args'
+      -- A large function given all its arguments, each known (a compiler
+      -- run on a constant: a shader, from its function), is run by the
+      -- interpreter, when that gives plain data: unfolding it symbolically
+      -- leaves what its recursive parts compute (and the code computing
+      -- it) to the program.
+      (hd, args@(_ : _))
+        | not (envReflect env)
+        , Just (key, fv) <- calledFn d env hd
+        , isLamValue fv
+        , fnArity fv == length args
+        , largeFn fv
+        , args' <- map (reduceArg d env) (init args) ++ [xr]
+        , all knownArg args'
+        , Just v <- evalConstCallAs False key (exprSize (foldl App (Name key) args')) d env (foldl App fv args') ->
+            if isConcrete v then v else reduceD d env v
       _ ->
         let f' = reduceD d env f
         in case f' of
@@ -1144,8 +1189,13 @@ evalSCC d reducedNames env (AcyclicSCC b) =
       -- if the reduced value is a C FFI call.
       env1 = if isPureTrait name env
              then env
-             else if isWorldTainted env body || isCFunctionCall val || mayCallEffect env val
+             else if tainted || isCFunctionCall val || mayCallEffect env val
                   then envMarkImpure name env else env
+      -- (a function is tainted by what its reduced code names: one read
+      -- from a record that also holds effectful functions, as an operator
+      -- destructured from a module is, is not tainted by them)
+      tainted | isLamValue val = isWorldTainted env val
+              | otherwise = isWorldTainted env body
       -- Emit warnings for Error nodes in reduced value
       env2 = case val of
         Error msg -> envAddWarning (GeneralWarning (bindPos b) (name <> ": " <> msg)) env1
@@ -1397,7 +1447,16 @@ reflectFn :: Int -> Env -> Expr -> Expr
 -- (a module's function read from outside is the function with the module's
 -- bindings it uses: reflected among them, so the names in its env are
 -- theirs, not the caller's)
-reflectFn d env0 (With body bs) = reduceD d env0 (With (App (Builtin "reflect") body) bs)
+-- (The reflection names what it uses in env, as code; the module's other
+-- bindings, which its quoted code mentions only as data, are not kept
+-- around it: they would hide that it is a known value.)
+reflectFn d env0 (With body bs) = case reduceD d env0 (With (App (Builtin "reflect") body) bs) of
+  With r@(Record "Reflected" _) bs' ->
+    let names = Set.fromList (map bindName bs')
+        need = closureNsDeps bs' (Set.intersection names (exprFreeVars r)) names
+        kept = [ b | b <- bs', bindName b `Set.member` need ]
+    in if null kept then r else With r kept
+  r -> r
 reflectFn d env0 v = case known v of
   Just fn ->
     let (defs, rt0) = walk Set.empty [] [] (Set.toList (exprFreeVars fn))
@@ -1464,6 +1523,9 @@ reflectFn d env0 v = case known v of
       | isBuiltinRef env n || Set.member n builtinNames = Nothing
       | otherwise = case envLookup n env of
           Just l@(Lam _ _) -> Just (Left (reduceD d env l))
+          -- (a module's function, with the module's bindings it uses: an
+          -- operator a module extends, imported)
+          Just w@(With body _) | isLamValue body -> Just (Left (reduceD d env w))
           Just (Builtin _) -> Nothing
           -- (a constructor's value, Nothing or True, is itself; another
           -- record the code reads, made of values known only at run time
@@ -4226,21 +4288,149 @@ isNamedFn _ _ = False
 -- depends on the world, C functions or unknown values is left to the
 -- reducer. The result is used only when it is plain data (numbers,
 -- strings, records, lists) of reasonable size.
-evalConstCall :: Env -> Expr -> Maybe Expr
-evalConstCall env call = do
-  let key = case collectApp call of
-        (Name n, _) -> n
-        _ -> ""
+evalConstCall :: Int -> Env -> Expr -> Maybe Expr
+evalConstCall d env call = evalConstCallAs True key (exprSize call) d env call
+  where key = case collectApp call of
+          (Name n, _) -> n
+          _ -> ""
+
+-- | The function a call's head names, if known: by its name in scope, or
+-- as a module's member; and the name (for evalTooBig)
+calledFn :: Int -> Env -> Expr -> Maybe (Text, Expr)
+calledFn d env hd = case hd of
+  Name n0 | n <- resolveAlias env n0, not (envIsRec n env), Just v <- envLookup n env -> Just (n, v)
+  FieldAccess (Name m) f | Map.member m (envMap env) -> Just (m <> "." <> f, reduceD d env hd)
+  _ -> Nothing
+
+-- | Whether a function value is large: its code and, for a module's
+-- function, the module's definitions it uses (not the rest of the module:
+-- its small helpers are not large). Remembered per function value: asked
+-- at each call of it.
+largeFn :: Expr -> Bool
+largeFn fv = unsafePerformIO $ do
+  sn <- makeStableName fv
+  let h = hashStableName sn
+  memo <- readIORef largeFnMemo
+  case [ r | (sn', r) <- IntMap.findWithDefault [] h memo, eqStableName sn sn' ] of
+    r : _ -> pure r
+    [] -> do
+      let r = size fv > maxCompilerSize
+      atomicModifyIORef' largeFnMemo (\m -> (IntMap.insertWith (++) h [(sn, r)] m, ()))
+      pure r
+  where
+    size e = case e of
+      With b bs ->
+        let names = Set.fromList (map bindName bs)
+            need = closureNsDeps bs (Set.intersection names (exprFreeVars b)) names
+        in size b + sum [ exprSize (bindBody x) | x <- bs, bindName x `Set.member` need ]
+      _ -> exprSize e
+
+-- | Size (in nodes) from which a function given known arguments is run at
+-- compile time (see largeFn)
+maxCompilerSize :: Int
+maxCompilerSize = 2000
+
+{-# NOINLINE largeFnMemo #-}
+largeFnMemo :: IORef (IntMap.IntMap [(StableName Expr, Bool)])
+largeFnMemo = unsafePerformIO (newIORef IntMap.empty)
+
+-- | evalConstCall, of a recursive function's call or not, by the name
+-- given; callSize: how big the call is as written (its arguments)
+evalConstCallAs :: Bool -> Text -> Int -> Int -> Env -> Expr -> Maybe Expr
+evalConstCallAs recursive key callSize d env call = do
+  let -- (reflect, in the interpreter: the function's code, reflected here)
+      reflectHook f = pure $ do
+        code <- valueToCode f
+        case reflectFn d env code of
+          r@(Record "Reflected" _) -> exprToValue r
+          _ -> Nothing
   deps <- closedDeps env call
-  v <- evalBudgeted key call deps
-  e <- valueToExpr v
-  if sizeExceeds maxEvalResultSize e then Nothing else Just e
+  v <- evalBudgeted recursive reflectHook key call deps
+  e <- valueToCode v
+  -- (a large result is kept when the call was given as much: a part of
+  -- its arguments, no new constant)
+  -- (a large function's result is kept only when small: what it compiled
+  -- (a shader's text), not bulk data such as a mesh, which as literal code
+  -- costs more to compile than to compute)
+  let limit = if recursive then maxEvalResultSize else maxCallResultSize
+  if sizeExceeds limit e && sizeExceeds callSize e then Nothing else Just e
+
+-- | A value computed at compile time as code: data as literals, and a
+-- function as its lambda with the values it captured put in it or bound
+-- around it (the definitions it was given stay names, which the caller has
+-- too). Nothing for what has no code (C values, a thunk not yet run, ...).
+valueToCode :: Value -> Maybe Expr
+valueToCode v0 = unsafePerformIO $ do
+  counter <- newIORef (0 :: Int)
+  let -- (outer: the captured values being made into code around this one:
+      -- name, identity, and the name it is bound to there, which a capture
+      -- of the same value here refers to: a local recursive function)
+      go 0 _ _ = pure Nothing
+      go k outer v = case v of
+        VRec tag fs -> do
+          fs' <- mapM (\(n, fv) -> fmap (mkBind n) <$> go k outer fv) fs
+          pure (Record tag <$> sequence fs')
+        VFun _ _ (Just (FunSrc lam lookupName)) -> do
+          let names = Set.toList (exprFreeVars lam)
+          locs <- mapM (\n -> (,) n <$> lookupName n) names
+          caps <- sequence [ (,) n <$> forced cv | (n, Just (Just cv)) <- locs ]
+          case sequence [ (,) n <$> cv | (n, cv) <- caps ] of
+            Nothing -> pure Nothing
+            Just caps' -> do
+              -- each capture: the name bound further out, or a new one
+              named <- mapM (\(n, cv) -> do
+                sn <- makeStableName cv
+                case [ f | (m, sn', f) <- outer, m == n, sn' == sn ] of
+                  f : _ -> pure (n, cv, f, False)
+                  [] -> do
+                    i <- atomicModifyIORef' counter (\c -> (c + 1, c))
+                    pure (n, cv, "_c" <> T.pack (show i) <> "_" <> n, True)) caps'
+              outer' <- (++ outer) <$> sequence
+                [ (\sn -> (n, sn, f)) <$> makeStableName cv | (n, cv, f, True) <- named ]
+              bs <- mapM (\(_, cv, f, _) -> fmap ((,) f) <$> go (k - 1) outer' cv)
+                         [ c | c@(_, _, _, True) <- named ]
+              let lam' = foldl (\acc (n, _, f, _) -> substExpr n (Name f) acc) lam named
+              pure (case sequence bs of
+                Nothing -> Nothing
+                Just [] -> Just lam'
+                -- (a captured value is put in place of its name, those it
+                -- names first; ones naming each other in a cycle (local
+                -- recursive functions) are bound around the lambda)
+                Just bs' ->
+                  let here = Set.fromList (map fst bs')
+                      sccs = stronglyConnComp
+                        [ (b, f, Set.toList (Set.intersection here (exprFreeVars e))) | b@(f, e) <- bs' ]
+                      step (x, bound) scc = case scc of
+                        AcyclicSCC (f, e) ->
+                          let e' = x e
+                          in (\y -> substExpr f e' (x y), bound)
+                        CyclicSCC cyc -> (x, bound ++ cyc)
+                      (put, cyclic) = foldl step (id, []) sccs
+                  in Just (if null cyclic then put lam'
+                           else With (put lam') [ mkBind f (put e) | (f, e) <- cyclic ]))
+        VThunk _ -> forced v >>= maybe (pure Nothing) (go k outer)
+        _ -> pure (valueToExpr v)
+  go (32 :: Int) [] v0
+  where
+    -- (a thunk already run is its value; one not run has no code here)
+    forced cv = case cv of
+      VThunk r -> do
+        t <- readIORef r
+        pure (case t of
+          Forced x -> Just x
+          _ -> Nothing)
+      _ -> pure (Just cv)
 
 -- | Largest literal (in nodes) a compile-time evaluation may produce; a
 -- bigger value stays a computation instead of becoming a constant in the C
 -- output.
 maxEvalResultSize :: Int
 maxEvalResultSize = 20000
+
+-- | Largest result (in nodes) of a large non-recursive function run at
+-- compile time (see evalConstCallAs)
+maxCallResultSize :: Int
+maxCallResultSize = 2000
 
 -- | Constructor-like tags of record literals in an expression (not the
 -- prelude's, whose fields ctorFields knows without a definition in scope)
@@ -4284,6 +4474,8 @@ closedDeps env e0
           Nothing
             | Just _ <- lookupPrim (stripShadowPrefix v) -> go rest (Set.insert v seen) acc
             | isConstructor v -> go rest (Set.insert v seen) acc
+            -- (reflect: the interpreter asks the reducer)
+            | stripShadowPrefix v == "reflect" -> go rest (Set.insert v seen) acc
             | otherwise -> Nothing
           Just (Name m) | m == v -> Nothing           -- a runtime variable
           Just (Builtin b)
@@ -4311,8 +4503,12 @@ closedDeps env e0
 
 -- | Allocation budget (bytes) for one evaluation, and for the whole
 -- compilation; once the total is spent the reducer folds on its own.
-evalCallBudget, evalTotalBudget :: Int64
+-- (A large non-recursive function's call, a shader compiled, gets more:
+-- it is run once, where a recursive function's calls recur while the
+-- reducer unrolls it.)
+evalCallBudget, evalLargeCallBudget, evalTotalBudget :: Int64
 evalCallBudget = 400 * 1024 * 1024
+evalLargeCallBudget = 1024 * 1024 * 1024
 evalTotalBudget = 8 * 1024 * 1024 * 1024
 
 -- MILANG_NO_CONST_EVAL=1 turns compile-time evaluation off (the reducer
@@ -4342,11 +4538,11 @@ evalMemo :: IORef (Map.Map String [([(Text, Expr)], Maybe Value)])
 evalMemo = unsafePerformIO (newIORef Map.empty)
 
 {-# NOINLINE evalBudgeted #-}
-evalBudgeted :: Text -> Expr -> [Binding] -> Maybe Value
-evalBudgeted key call deps
+evalBudgeted :: Bool -> (Value -> IO (Maybe Value)) -> Text -> Expr -> [Binding] -> Maybe Value
+evalBudgeted recursive hook key call deps
   -- (printing a large expression can cost far more than evaluating it:
   -- reduced expressions share subtrees, which show expands)
-  | sizeExceeds 2000 call = unsafePerformIO (evalFresh key whole)
+  | sizeExceeds 2000 call = unsafePerformIO (evalFresh recursive hook key whole)
   | otherwise = unsafePerformIO $ do
   let k = show call
       ds = [(bindName b, bindBody b) | b <- deps]
@@ -4354,22 +4550,27 @@ evalBudgeted key call deps
   case [r | (ds', r) <- Map.findWithDefault [] k memo, sameDeps ds ds'] of
     r : _ -> pure r
     [] -> do
-      r <- evalFresh key whole
+      r <- evalFresh recursive hook key whole
       atomicModifyIORef' evalMemo (\m -> (Map.insertWith (++) k [(ds, r)] m, ()))
       pure r
   where
-    whole = if null deps then call else With call deps
+    -- (always a block: its frame is the one closures' definitions are in,
+    -- see FunSrc)
+    whole = With call deps
     -- (== fails on a NaN literal, which equals itself in text)
     sameDeps xs ys = length xs == length ys
       && and (zipWith (\(n, a) (m, b) -> n == m && (a == b || show a == show b)) xs ys)
 
-evalFresh :: Text -> Expr -> IO (Maybe Value)
-evalFresh key e = do
+-- (recursive: whether the call is a recursive function's, which the
+-- reducer's unrolling meets again with nearly the same arguments: one that
+-- ran out of budget is not tried again)
+evalFresh :: Bool -> (Value -> IO (Maybe Value)) -> Text -> Expr -> IO (Maybe Value)
+evalFresh recursive hook key e = do
   left <- readIORef evalBudgetLeft
   tooBig <- readIORef evalTooBig
-  if left <= 0 || key `Set.member` tooBig then pure Nothing else do
-    let budget = min left evalCallBudget
-    (r, used, exhausted) <- evalClosed budget e
+  if left <= 0 || (recursive && key `Set.member` tooBig) then pure Nothing else do
+    let budget = min left (if recursive then evalCallBudget else evalLargeCallBudget)
+    (r, used, exhausted) <- evalClosed budget hook e
     atomicModifyIORef' evalBudgetLeft (\x -> (x - used, ()))
     dbg <- lookupEnv "MILANG_DEBUG_CONST_EVAL"
     case dbg of
@@ -4378,7 +4579,7 @@ evalFresh key e = do
                           ++ ", " ++ show (used `div` 1024) ++ " KiB of " ++ show (budget `div` 1024))
       _ -> pure ()
     case r of
-      Nothing | exhausted, key /= "" ->
+      Nothing | exhausted, recursive, key /= "" ->
         atomicModifyIORef' evalTooBig (\x -> (Set.insert key x, ()))
       _ -> pure ()
     pure r

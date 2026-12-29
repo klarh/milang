@@ -167,6 +167,9 @@ compile cx sc expr = case expr of
   Name n -> compileName cx sc n
   Builtin n -> case Map.lookup n (cxGlobals cx) of
     Just v -> constant v
+    -- (an operator's primitive: not a definition extending it in scope,
+    -- whose fallback this is)
+    Nothing | n `elem` binopNames -> constant (primOp (cxLabel cx) n)
     Nothing -> compileName cx sc n
 
   BinOp op l r
@@ -204,11 +207,14 @@ compile cx sc expr = case expr of
           xv <- xc env
           applyIn lbl fv xv
 
-  Lam p body ->
-    let bc = compile cx (S1 (lamParamName p) : sc) body
-        lbl = cxLabel cx
-        mk = if isQuotedParam p then VQFun else VFun
-    in \env -> pure (mk lbl (\x -> bc (F1 x env)))
+  Lam p body
+    | isQuotedParam p ->
+        let bc = compile cx (S1 (lamParamName p) : sc) body
+        in \env -> pure (VQFun (cxLabel cx) (\x -> bc (F1 x env)))
+    | otherwise ->
+        let bc = compile cx (S1 p : sc) body
+            lbl = cxLabel cx
+        in \env -> pure (VFun lbl (\x -> bc (F1 x env)) (Just (FunSrc expr (capturedIn sc env))))
 
   With body bs -> compileBlock cx sc (runtimeBindings bs) $ \sc' ->
     let bc = compile cx sc' body in \env' _ -> bc env'
@@ -311,10 +317,29 @@ compileName cx sc n
         Just v -> \_ -> pure v
         Nothing
           | Just (c, _) <- T.uncons n, isUpper c -> \_ -> pure (VRec n [])
+          -- (an operator not defined here is the primitive, as in the
+          -- reducer: (+) given as a function, an extension's fallback)
+          | n `elem` binopNames -> \_ -> pure (primOp lbl n)
           -- (reflect left to run time: in a function that was not inlined)
           | n == "reflect" -> \_ -> throwIn lbl "reflect needs a function known at compile time"
           | otherwise -> \_ -> throwIn lbl ("unbound variable: " <> n)
   where lbl = cxLabel cx
+
+-- | Where a name a lambda uses lives (see FunSrc): the outermost frame is
+-- the block of definitions an evaluated expression was given.
+capturedIn :: Scope -> Env -> Text -> IO (Maybe (Maybe Value))
+capturedIn sc env n = case resolve sc n of
+  Nothing -> pure Nothing
+  Just (Loc d slot)
+    | d == length sc - 1 -> pure (Just Nothing)
+    | otherwise -> case (frameAt d env, slot) of
+        (F1 v _, Nothing) -> pure (Just (Just v))
+        (FN slots _, Just i) -> Just . Just <$> unsafeReadIOArray slots i
+        _ -> pure (Just (Just uninit))
+
+-- | An operator's primitive, as a function of its two operands
+primOp :: Text -> Text -> Value
+primOp lbl n = VBuiltin n (\a -> pure (VBuiltin n (\b -> inFn lbl (binop n a b))))
 
 -- | A block of bindings (With / Namespace): a frame with a slot per name,
 -- evaluated in order; lazy bindings become thunks.  Later bindings and
@@ -445,7 +470,7 @@ fieldOf lbl v field = case v of
 -- forces what native functions return).
 applyIn :: Text -> Value -> Value -> IO Value
 applyIn lbl f x = case f of
-  VFun _ g -> g x
+  VFun _ g _ -> g x
   VQFun _ g -> g x
   VBuiltin _ g -> inFn lbl (g x)
   VCFun _ g -> inFn lbl (g x)
@@ -1162,12 +1187,15 @@ reportError ex
 -- is the same on every run, so compilation stays deterministic. Also
 -- returns the bytes allocated, and whether it stopped for lack of budget
 -- (or stack) rather than an error in the program.
-evalClosed :: Int64 -> Expr -> IO (Maybe Value, Int64, Bool)
-evalClosed budget e = do
+evalClosed :: Int64 -> (Value -> IO (Maybe Value)) -> Expr -> IO (Maybe Value, Int64, Bool)
+evalClosed budget reflectV e = do
   cache <- newIORef Map.empty
   let prims' = Map.fromList [(primName p, primValue p) | p <- prims]
       noGc = VBuiltin "gc_manage" (\_ -> pure (VBuiltin "gc_manage" (\_ -> failV "gc_manage is not available at compile time")))
-      cx = Ctx "<compile time>" (Map.insert "gc_manage" noGc prims') noFFI cache
+      -- (reflect, by the reducer: a function's code, from the code it was
+      -- made from)
+      reflectB = VBuiltin "reflect" (\f -> forceV f >>= reflectV >>= maybe (failV "reflect needs a function known at compile time") pure)
+      cx = Ctx "<compile time>" (Map.insert "reflect" reflectB (Map.insert "gc_manage" noGc prims')) noFFI cache
   r <- try (do
          setAllocationCounter budget
          enableAllocationLimit
