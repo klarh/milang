@@ -1,0 +1,22 @@
+-- A large function that reflects a function it is given after an argument
+-- not known at compile time (a kernel's buffers, kernel ins f): it is
+-- inlined, so reflect has the function at compile time; the rest of the
+-- call runs when the program runs.
+describe ins f =
+  r = reflect f
+  names = map (\i -> i.name) ins
+  first = default "" (at names 0)
+  count = len names
+  shape = if (count > 2) "many" (if (count == 2) "two" "one")
+  head = "kernel over " + first + " (" + shape + ")"
+  code = toString r.code
+  head + ": " + (if (len code > 0) "code" "none") + ", " + toString (fieldNames r.env)
+at xs k = xs ->
+  [] = Nothing
+  [x, ...rest] = if (k == 0) (Just x) (at rest (k - 1))
+scale = 3
+step i = i * scale + 1
+main world =
+  -- (the buffers' names, known only when the program runs)
+  ins = map (\a -> (name = a)) (if (len world.argv > 5) ["x", "y", "z"] ["a", "b"])
+  world.io.println (describe ins step)
