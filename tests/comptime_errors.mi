@@ -4,5 +4,6 @@ main world =
   k = len world.argv
   world.io.println (comptime (k + 1))
   world.io.println (comptime (runtime 3))
-  world.io.println (comptime (fold (\acc i -> acc + i) 0 (range 0 3000000)))
+  -- (a hundredth of comptime's budget, so the test is quick)
+  world.io.println (comptimeWith (effort = 0.01) (fold (\acc i -> acc + i) 0 (range 0 3000000)))
   world.io.println (comptimeWith (effort = 0) 1)

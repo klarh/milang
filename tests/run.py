@@ -98,10 +98,26 @@ def invoke(milang, cc, mode, filename, timeout):
         # rather than stopping the run)
         r = subprocess.run(cmd, timeout=timeout, capture_output=True, text=True,
                            encoding="utf-8", errors="backslashreplace",
-                           stdin=subprocess.DEVNULL)
+                           stdin=subprocess.DEVNULL, env=test_env(filename))
         return r.returncode, r.stdout, r.stderr
     except subprocess.TimeoutExpired:
         return None, "", ""
+
+
+def test_env(filename):
+    """The environment for a test: NAME.mi.env's KEY=VALUE lines (blank lines
+    and # comments aside) over this one's, e.g. a small compile-time budget
+    for a test of what happens when it runs out."""
+    env = dict(os.environ)
+    path = filename + ".env"
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    env[k.strip()] = v.strip()
+    return env
 
 
 def expected_path(filename):

@@ -76,8 +76,9 @@ now = count 1000
 
 `now` is the number 499500 in the program; `later` is a loop the program
 runs. Use `runtime` where computing at compile time costs more than it
-saves: a large loop over a known bound, or data that is bigger written into
-the program than computed (a mesh, a long list). On a function, `runtime f`
+saves: a large loop over a known bound, data that is bigger written into
+the program than computed (a mesh, a long list), or a benchmark, whose
+input should be the program's to work through (`fib (runtime 35)`). On a function, `runtime f`
 keeps its calls calls: `f` is not inlined where it is used.
 
 Neither has an effect, and neither changes what a program computes: only

@@ -93,6 +93,8 @@ Tests live in `tests/`. The Makefile runs all `tests/*.mi` in parallel.
 
 1. **Passing tests** — a `.mi` file that must exit 0 when run with `./milang run`.
 2. **Error tests** — a `.mi` file paired with a `.mi.errors` file. The program must fail, and every line in the `.errors` file must appear as a substring in stderr. Lines starting with `#` or blank lines are ignored.
+A test may also have a `NAME.mi.env` of `KEY=VALUE` lines, set in its environment: a test of what happens when compile time runs out sets `MILANG_COMPILE_EFFORT=0.01` (a hundredth of the budgets) rather than making CI allocate gigabytes.
+
 3. **Doc examples** — fenced `milang,run` blocks in `docs/src/` must run; `milang,error` blocks must be refused, with the text of each `-- error: TEXT` comment in the compiler's errors.
 
 `tests/lib/` contains importable helper modules used by test files.

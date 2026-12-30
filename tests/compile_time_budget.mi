@@ -1,6 +1,9 @@
 -- A large function's call given known arguments that allocates more than
 -- the compiler lets such a call use is left to the program, with a warning
 -- (the program then runs it: a shader compiled when the program starts)
+-- (compile_time_budget.mi.env makes the budget a hundredth of its size, so
+-- the test is quick; the call needs several times that, whatever GHC the
+-- compiler was built with)
 spin n acc = if (n == 0) acc (spin (n - 1) (acc + len (toString [n, n, n, n, n, n, n, n])))
 work k =
   w = k % 500 ->
@@ -504,7 +507,7 @@ work k =
     498 = 2 * k + 3
     499 = 9 * k + 4
     _ = 0
-  spin (130000 * (w + 1)) 0
+  spin (8000 * (w + 1)) 0
 total = work 2
 main world =
   world.io.println total
