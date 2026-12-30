@@ -72,10 +72,11 @@ data Env = Env
                                         -- a block, a module's or the
                                         -- program's): what compile-time
                                         -- evaluation spends is its
-  , envFnLater :: !Bool                 -- reducing the function of a call
-                                        -- given a function after (f a g:
-                                        -- f a): f is inlined if it reflects
-                                        -- (see reflectsIn)
+  , envLater :: ![ArgKind]              -- reducing the function of a call
+                                        -- given more arguments after (f a b
+                                        -- c: f a, b and c): what they are,
+                                        -- for whether to inline f (see
+                                        -- keepCall)
   , envReflect :: !Bool                 -- reducing a function for reflect:
                                         -- every helper it calls is inlined,
                                         -- whatever its size
@@ -101,7 +102,7 @@ data Warning
 
 emptyEnv :: Env
 emptyEnv = Env Map.empty Set.empty Set.empty Set.empty Map.empty Map.empty [] Map.empty False Nothing Set.empty Set.empty
-               (map fst worldCapabilities) False "" False False Set.empty Map.empty
+               (map fst worldCapabilities) False "" [] False Set.empty Map.empty
 
 -- | Initial env with Builtin entries for all builtin names.
 -- When the prelude is evaluated, its definitions override these entries.
@@ -578,8 +579,8 @@ reduceD d env (App f x)
 reduceD d env0 (App f x) =
   -- (a function comes after this call's argument: only this call's own
   -- function is reduced knowing it)
-  let fnLater = envFnLater env0
-      env = if fnLater then env0 { envFnLater = False } else env0 in
+  let later = envLater env0
+      env = if null later then env0 else env0 { envLater = [] } in
   -- Check for single-arg builtins by name before env lookup (e.g. len on strings).
   -- The reduced argument is shared with the paths below, so a builtin that
   -- can't fold doesn't cost a second reduction of its argument (which made
@@ -698,16 +699,12 @@ reduceD d env0 (App f x) =
         , Just v <- evalConstCallAs False key (exprSize (foldl App (Name key) args')) d env (foldl App fv args') ->
             if isConcrete v then v else reduceD d env v
       _ ->
-        let -- (f's function is given a function after: one reflecting
-            -- it must be inlined for reflect to see the function. Told
-            -- from x as written: reducing it here would reduce what the
-            -- call may never use, an if's branches)
-            givesFn = fnLater || case x of
-              Lam _ _ -> True
-              Name n -> maybe False isLamValue (envLookup n env)
-              _ -> False
+        let -- (f's function is given x after: whether to inline it
+            -- depends on all its arguments (see keepCall). Told from x as
+            -- written: reducing it here would reduce what the call may
+            -- never use, an if's branches)
             f' = reduceD d (case f of
-                              App _ _ | givesFn -> env { envFnLater = True }
+                              App _ _ -> env { envLater = argKindOf env x : later }
                               _ -> env) f
         in case f' of
           -- With-wrapped function (e.g. module lambda with recursive sibling
@@ -758,8 +755,8 @@ reduceD d env0 (App f x) =
           -- (Not a function that reflects one given after, as a kernel
           -- does (kernel ins f, ins not known): reflect needs the function
           -- at compile time.)
-          Lam _ _ | not (envReflect env), isNamedFn env f, not (isConcrete xr), not (withFn xr), sizeExceeds maxInlineSize f'
-                  , not (fnLater && reflectsIn env f') ->
+          Lam _ _ | not (envReflect env), isNamedFn env f, not (withFn xr), sizeExceeds maxInlineSize f'
+                  , keepCall env f' (reducedArgKind xr : later) ->
             App f xr
           -- (the argument reduced above is the one the rules that reduce
           -- it look at: reduced once)
@@ -4434,6 +4431,108 @@ calledFn d env hd = case hd of
   Name n0 | n <- resolveAlias env n0, not (envIsRec n env), Just v <- envLookup n env -> Just (n, v)
   FieldAccess (Name m) f | Map.member m (envMap env) -> Just (m <> "." <> f, reduceD d env hd)
   _ -> Nothing
+
+-- | What an argument is, for inlining: a function, a value known at
+-- compile time (a number, a record or constructor: what a case or a field
+-- access can fold on), or not known
+data ArgKind = ArgFn | ArgKnown | ArgUnknown
+  deriving (Eq, Show)
+
+-- | An argument's kind as written (not reduced: reducing it could reduce
+-- what the call never uses, an if's branches)
+argKindOf :: Env -> Expr -> ArgKind
+argKindOf env x = case x of
+  Lam _ _ -> ArgFn
+  IntLit _ -> ArgKnown
+  FloatLit _ -> ArgKnown
+  StringLit _ -> ArgKnown
+  SizedInt {} -> ArgKnown
+  SizedFloat {} -> ArgKnown
+  Record _ _ -> ArgKnown
+  ListLit _ -> ArgKnown
+  BinOp _ l r | argKindOf env l == ArgKnown, argKindOf env r == ArgKnown -> ArgKnown
+  Name n -> case envLookup n env of
+    Just v | isLamValue v -> ArgFn
+           | isConcrete v || recordLike v -> ArgKnown
+    _ -> ArgUnknown
+  _ -> ArgUnknown
+
+-- | A reduced argument's kind
+reducedArgKind :: Expr -> ArgKind
+reducedArgKind x
+  | isLamValue x = ArgFn
+  | isConcrete x || recordLike x = ArgKnown
+  | otherwise = ArgUnknown
+
+-- | Whether a call of a large named function fn, given arguments of these
+-- kinds (the first the call's own, then those after it), stays a call
+-- rather than having fn inlined. Inlined when an argument known at the
+-- call is one fn's body folds on, by how much it would: its size less a
+-- discount for each such argument is at most maxInlineSize (the measure
+-- GHC's simplifier makes). A function given one it calls, or reflects,
+-- is always inlined: specialising on it pays (and reflect needs it).
+keepCall :: Env -> Expr -> [ArgKind] -> Bool
+keepCall env fn kinds
+  | any (\(k, u) -> k == ArgFn && useSeen u) (zip kinds uses) = False
+  | ArgFn `elem` kinds && reflectsIn env fn = False
+  -- (all its arguments known: the call is likely to fold away)
+  | length kinds >= fnArity fn, all (/= ArgUnknown) (take (fnArity fn) kinds) = False
+  | otherwise = sizeExceeds (maxInlineSize + discount) fn
+  where
+    uses = paramUses fn
+    discount = sum [ useDiscount u | (ArgKnown, u) <- zip kinds uses ]
+
+-- | How a function's body uses one parameter
+data ParamUse = ParamUse
+  { useApplied :: !Bool  -- called
+  , useCases :: !Int     -- the code a case on it drops when it is known
+  , useFields :: !Int    -- fields read of it
+  , useOps :: !Int       -- operands of operators
+  , useSeen :: !Bool     -- used at all (passed on, too)
+  }
+
+-- | What knowing a parameter folds, in nodes
+useDiscount :: ParamUse -> Int
+useDiscount u = (if useApplied u then 20 else 0) + useCases u + 10 * useFields u + 2 * useOps u
+
+-- | How fn's body uses each of its parameters, in order. Remembered per
+-- function value: asked at each call of it.
+paramUses :: Expr -> [ParamUse]
+paramUses fn = unsafePerformIO $ do
+  sn <- makeStableName fn
+  let h = hashStableName sn
+  memo <- readIORef paramUsesMemo
+  case [ r | (sn', r) <- IntMap.findWithDefault [] h memo, eqStableName sn sn' ] of
+    r : _ -> pure r
+    [] -> do
+      let (ps, body) = collectLams fn
+          r = [ useOf (lamParamName p) body | p <- ps ]
+      atomicModifyIORef' paramUsesMemo (\m -> (IntMap.insertWith (++) h [(sn, r)] m, ()))
+      pure r
+  where
+    useOf p = go
+      where
+        is e = case e of
+          Name n -> n == p
+          _ -> False
+        go e = case e of
+          Name _ | is e -> ParamUse False 0 0 0 True
+          Case sc alts | is sc ->
+            let sizes = [ exprSize b | Alt _ _ b <- alts ]
+                here = ParamUse False (sum sizes - maximum (0 : sizes)) 0 0 True
+            in foldr plus here (map (\(Alt _ g b) -> plus (maybe none go g) (go b)) alts)
+          FieldAccess sc _ | is sc -> ParamUse False 0 1 0 True
+          BinOp _ l r -> plus (ParamUse False 0 0 (length (filter is [l, r])) False) (plus (go l) (go r))
+          App _ _ | (hd, args) <- collectApp e, is hd -> foldr (plus . go) (ParamUse True 0 0 0 True) args
+          Lam q b | lamParamName q == p -> none
+                  | otherwise -> go b
+          _ -> foldr (plus . go) none (exprChildren e)
+    none = ParamUse False 0 0 0 False
+    plus (ParamUse a c f o s) (ParamUse a' c' f' o' s') = ParamUse (a || a') (c + c') (f + f') (o + o') (s || s')
+
+{-# NOINLINE paramUsesMemo #-}
+paramUsesMemo :: IORef (IntMap.IntMap [(StableName Expr, [ParamUse])])
+paramUsesMemo = unsafePerformIO (newIORef IntMap.empty)
 
 -- | env reducing binding n, if no binding's is already: what compile-time
 -- evaluation spends there is n's (a binding of a block within it is its)
