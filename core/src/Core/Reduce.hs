@@ -53,6 +53,9 @@ data Env = Env
   , envTraits :: !(Map.Map Text Expr) -- trait annotations (:~ domain)
   , envWarns  :: ![Warning]           -- accumulated warnings/errors
   , envRecUnrolls :: !(Map.Map Text Int)  -- per-function recursive unroll count
+  , envRecArgs :: !(Map.Map Text [[Expr]]) -- the arguments of each unrolling
+                                        -- of a recursive function in this
+                                        -- chain (see growing)
   , envInlined :: !Bool                 -- reducing an inlined copy of a function
                                         -- body (checked where it is defined)
   , envSpine :: Maybe Text              -- the function being unrolled over a
@@ -101,7 +104,7 @@ data Warning
   deriving (Show)
 
 emptyEnv :: Env
-emptyEnv = Env Map.empty Set.empty Set.empty Set.empty Map.empty Map.empty [] Map.empty False Nothing Set.empty Set.empty
+emptyEnv = Env Map.empty Set.empty Set.empty Set.empty Map.empty Map.empty [] Map.empty Map.empty False Nothing Set.empty Set.empty
                (map fst worldCapabilities) False "" [] False Set.empty Map.empty
 
 -- | Initial env with Builtin entries for all builtin names.
@@ -178,16 +181,11 @@ maxInlineSize = 60
 
 
 -- | Maximum number of times a single recursive function may be unrolled
--- during one reduction chain. Prevents compile-time blowup when recursive
--- functions are called with all-constant arguments (e.g. range 0 100000).
+-- during one reduction chain: a backstop. Unrolling stops first where the
+-- arguments grow (see growing); this bounds a countdown that does not end
+-- soon (range 0 100000, when the interpreter has not run it).
 maxRecUnrolls :: Int
-maxRecUnrolls = 8
-
--- | Maximum total AST size of arguments for recursive unrolling. When
--- arguments grow (e.g. accumulator pattern), unrolling stops to prevent
--- generating huge inline expressions.
-maxRecArgSize :: Int
-maxRecArgSize = 64
+maxRecUnrolls = 16
 
 -- | Maximum recursive unrollings for functions whose body contains Splice.
 -- Splice is a compile-time operation with no runtime representation, so
@@ -209,11 +207,7 @@ matchedParams fn = go (snd (collectLams fn))
 maxSpineFnSize :: Int
 maxSpineFnSize = 120
 
--- | Length limit of such a list.
-maxSpineLen :: Int
-maxSpineLen = 4
-
--- | A short list whose spine (Cons cells ending in Nil) is known at compile
+-- | A list whose spine (Cons cells ending in Nil) is known at compile
 -- time, whatever its elements. The empty list counts only when asked
 -- (within an unrolling it already started: the last step of fold f z [x]).
 knownSpine :: Bool -> Expr -> Bool
@@ -221,9 +215,43 @@ knownSpine allowNil = go (0 :: Int)
   where
     go 0 (With r _) = go 0 r
     go k (Record "Nil" _) = k > 0 || allowNil
-    go k (Record "Cons" bs) | k < maxSpineLen =
+    go k (Record "Cons" bs) =
       maybe False (go (k + 1)) (lookup "tail" [ (bindName b, bindBody b) | b <- bs ])
     go _ _ = False
+
+-- | Whether a recursive function's arguments grow from an earlier
+-- unrolling's to these: each of an earlier one's is embedded in this one's
+-- (homeomorphic embedding, the supercompiler's whistle: x is in y as it
+-- is, or in a part of y). Unrolling on stops then: it would not end, or
+-- end only by the count. Arguments that shrink (a list's tail) or count
+-- (numbers, which embed only when equal) go on.
+growing :: [[Expr]] -> [Expr] -> Bool
+growing hist args
+  | sum (map exprSize args) > maxWhistleSize = True
+  | otherwise = any (\h -> length h == length args && and (zipWith embeds h args)) hist
+
+-- | Arguments larger than this, in all (nodes), are taken to grow: the
+-- test is quadratic
+maxWhistleSize :: Int
+maxWhistleSize = 2000
+
+-- | x is embedded in y: as it is (each part in the same part), or in a
+-- part of y
+embeds :: Expr -> Expr -> Bool
+embeds x y = couples x y || any (embeds x) (exprChildren y)
+  where
+    couples a b = case (a, b) of
+      (App f u, App g v) -> embeds f g && embeds u v
+      (BinOp o l r, BinOp o' l' r') -> o == o' && embeds l l' && embeds r r'
+      (Lam _ u, Lam _ v) -> embeds u v
+      (FieldAccess u f, FieldAccess v g) -> f == g && embeds u v
+      (Record t bs, Record t' bs') -> t == t' && map bindName bs == map bindName bs'
+                                       && and (zipWith (\p q -> embeds (bindBody p) (bindBody q)) bs bs')
+      (With u _, With v _) -> embeds u v
+      (Case u as, Case v bs) -> length as == length bs && embeds u v
+                                 && and (zipWith (\(Alt _ _ p) (Alt _ _ q) -> embeds p q) as bs)
+      (ListLit us, ListLit vs) -> length us == length vs && and (zipWith embeds us vs)
+      _ -> a == b
 
 -- | Check whether an expression tree contains Splice nodes.
 -- Splices inside Quote are excluded — they are resolved by the Quote
@@ -598,19 +626,11 @@ reduceD d env0 (App f x) =
       (Name n0, args) | n <- resolveAlias env n0, envIsRec n env ->
         let args' = map (reduceArg d env) (init args) ++ [xr]
             unrolls = Map.findWithDefault 0 n (envRecUnrolls env)
-            -- Function arguments (e.g. the step of a fold) count as one
-            -- node: the guard is for data accumulators that grow each
-            -- iteration, and a closure's body size says nothing about that.
-            -- Growth through closures (CPS) is still bounded by the
-            -- unroll limit.
-            argSz = sum (map argSize args')
-            argSize (Lam _ _) = 1
-            argSize a         = exprSize a
         in case envLookup n env of
           Just fn ->
             -- Splice is a compile-time operation with no runtime
             -- representation, so functions whose body contains Splice must
-            -- be fully unrolled.  Bypass the argSz guard and allow more
+            -- be fully unrolled.  Bypass the growth test and allow more
             -- iterations when splices are present.
             let hasSplice = containsSplice fn
                 effMaxUnrolls = if hasSplice then maxSpliceUnrolls
@@ -628,9 +648,11 @@ reduceD d env0 (App f x) =
                               && any (\(p, a) -> knownSpine (unrolls > 0) a && p `Set.member` matchedParams fn)
                                      (zip (fst (collectLams fn)) args')
                               && not (any (hasEffect env) args')
+                -- (stopped when the arguments grow: an earlier unrolling's
+                -- are embedded in these, as an accumulator's are)
                 canUnroll = (concreteArgs || spineArgs) && d >= minRecDepth
                               && unrolls < effMaxUnrolls
-                              && (hasSplice || argSz <= maxRecArgSize)
+                              && (hasSplice || not (growing (Map.findWithDefault [] n (envRecArgs env)) args'))
             in case (if all knownArg args' && not hasSplice then evalConstCall d env closedCall else Nothing) of
              -- (functions it gave back are their code as written, with the
              -- values they captured around them: reduced here once)
@@ -658,6 +680,8 @@ reduceD d env0 (App f x) =
                                       (zip applyParams' applyArgs))
                                  { envRecUnrolls = Map.insertWith (+) n 1
                                                      (envRecUnrolls env)
+                                 , envRecArgs = Map.insertWith (++) n [args']
+                                                  (envRecArgs env)
                                  , envSpine = if spineArgs then Just n else envSpine env
                                  , envInlined = True }
                         d' = d - nApply
@@ -674,9 +698,14 @@ reduceD d env0 (App f x) =
                     -- otherwise leave copies of its body wrapped around a
                     -- residual call: the same run-time work in more code.
                     -- Splice functions must always unroll.
-                    in if hasSplice || isConcrete result
-                            || (spineArgs && not (n `Set.member` exprFreeVars result)
-                                && exprSize result <= 4 * exprSize closedCall + 64)
+                    -- (Nor one that still names its parameters: reduction
+                    -- stopped by depth, maxDepth, leaves a part as written,
+                    -- with names bound only in the unrolling.)
+                        resultFvs = exprFreeVars result
+                        leaks = any (`Set.member` resultFvs) applyParams'
+                    in if not leaks && (hasSplice || isConcrete result
+                            || (spineArgs && not (n `Set.member` resultFvs)
+                                && exprSize result <= 4 * exprSize closedCall + 64))
                          then result
                          else foldl App (Name n) args'
                else if hasSplice && unrolls >= effMaxUnrolls

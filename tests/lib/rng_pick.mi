@@ -1,0 +1,14 @@
+-- (see unroll_leaves_no_names.mi)
+{drop} = import "std/list"
+m32 x = bitAnd x 4294967295
+imul a b = m32 (a * b)
+shr x k = x / (2 ** k)
+mix a = mix2 (imul (bitXor a (shr a 15)) (bitOr a 1))
+mix2 t = mix3 (bitXor t (m32 (t + imul (bitXor t (shr t 7)) (bitOr t 61))))
+mix3 t = bitXor t (shr t 14)
+next rng = next1 (m32 (rng.state + 1831565813))
+next1 s = (val = mix s; rng = (state = s))
+int lo hi rng = int1 lo hi (next rng)
+int1 lo hi r = (val = lo + shr (r.val * (hi - lo + 1)) 32; rng = r.rng)
+pick xs rng = pick1 xs (int 0 (len xs - 1) rng)
+pick1 xs r = (val = if (len xs == 0) Nothing (head (drop r.val xs)); rng = r.rng)
