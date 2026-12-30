@@ -1,0 +1,10 @@
+-- A call run at compile time that reaches a module's recursive function
+-- through the module (_l.drop): the module's record is made after the
+-- functions it holds, so the call runs (and is a constant in the program)
+_l = import "std/list"
+go n xs = if (n == 0) xs (go (n - 1) (_l.drop 1 xs))
+v = go 3 (range 0 10)
+w = comptime (go 2 (range 0 5))
+main world =
+  world.io.println v
+  world.io.println w
