@@ -38,6 +38,7 @@ import Core.Lexer (Assoc(..), OpTable)
 import Text.Megaparsec (errorBundlePretty)
 import Core.Reduce (takeEvalFailures, takeEvalOverBudget, exprSize, primOperatorsToBinOps, reduce, reduceProgram, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, patVars, substExpr, isPrivateName, chainOpen, worldCapabilities, Target(..), Threads(..), targetWorld, builtinEnvFor, markReduced)
 import Core.Eval (runInterpreted)
+import Core.Required (reflectLeftErrors)
 import Core.FFIBridge (ffiHooks)
 import Core.Optimize (optimize)
 import Core.Sys (sysCpuCount)
@@ -712,7 +713,8 @@ checkResolved file resolved =
       modErrs = moduleUnboundErrors file resolved
       msgs = dedupByLine (map fmtWarn userWarns ++ privateAccessErrors resolved
                           ++ (if null modErrs then unboundNameErrors resolved reduced else modErrs)
-                          ++ targetWorldErrors resolved reduced ++ reflectErrors reduced)
+                          ++ targetWorldErrors resolved reduced ++ reflectErrors reduced
+                          ++ reflectLeftErrors reduced)
   in (msgs, dedupByLine (sourceWarnings resolved), reduced)
 
 -- | Uses of reflect left unresolved in the program's own bindings after
