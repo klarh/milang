@@ -1,0 +1,16 @@
+-- A second definition in the same block that replaces the first (not a
+-- -> match without a catch-all, which extends it) is warned of: the first
+-- is never used. An extension is not.
+_comp md k = md.comps
+describe val = val -> _ = "unknown"
+describe val = val -> Just = "just"
+f x =
+  g y = y + 1
+  g y = y + 2
+  g x
+_comp v k = v + k
+main world =
+  world.io.println (describe Nothing)
+  world.io.println (describe (Just 1))
+  world.io.println (f 1)
+  world.io.println (_comp 1 2)
