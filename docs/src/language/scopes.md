@@ -69,6 +69,39 @@ outer = x
 inner = f
 ```
 
+## Defining a Value Again
+
+In a block, a value (a binding without parameters that is not a function)
+can be defined again. The new definition is in scope from that line on: the
+lines before it, and its own right-hand side, see the one before. This is
+how a value is stepped along, as a mutable variable would be elsewhere:
+
+```milang,run
+f k =
+  acc = k
+  acc = acc + 1
+  seen = acc * 10
+  acc = acc * 2
+  seen + acc
+r = f 3
+```
+
+`r` is `40 + 8`: `seen` sees the second `acc`, 4, and the result the last,
+8. It works the same whether the values are known at compile time or
+computed when the program runs, and for values from effects
+(`line = world.io.readLine ""` twice reads two lines). A block used as a
+record has each name's last value.
+
+Functions are different: a block's definitions of a function are one
+function, extended by each `->` match without a catch-all (see
+[Open Function Chaining](./open-functions.md)), and every use in the block,
+before or after them, is of the whole function. A function's own name in its
+body is the function itself (recursion), and a value's own name on its right
+is the value before it, so `acc = acc + 1` steps `acc` and is not a loop.
+
+At a file's top level, where the order of definitions does not count, a
+value is defined once: defining it again is an error.
+
 ## Inline Scopes (Braces)
 
 Braces are an indented block on one line, with `;` between its lines. The
@@ -122,7 +155,8 @@ main world =
 ## Binding Order
 
 - Bindings evaluate top-to-bottom (left-to-right in braces).
-- Later bindings may reference earlier ones.
+- Later bindings may reference earlier ones; a value defined again is the
+  new one from that line on (see above).
 - The compiler tracks impure (`world`-tainted) bindings and guarantees they
   execute in declaration order via an auto-monad spine.
 - Pure bindings can theoretically be reordered by the optimiser.

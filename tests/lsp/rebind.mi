@@ -1,0 +1,6 @@
+-- (for lsp_check.py: a value defined again in a block)
+f k =
+  acc = k
+  acc = acc + 1
+  acc
+main world = world.io.println (f 1)

@@ -1,0 +1,6 @@
+-- A value defined twice at the top level is an error: there the order
+-- definitions are written in does not count
+x = 1
+y = x + 1
+x = 2
+main world = world.io.println y

@@ -6,6 +6,7 @@ import qualified Data.Text as T
 import Data.Char (isUpper, isDigit)
 import Data.Void (Void)
 import Data.Maybe (fromMaybe)
+import Data.List (sortOn)
 import qualified Data.Map.Strict as Map
 import Control.Monad.Reader (runReader, asks, local)
 import Text.Megaparsec
@@ -309,19 +310,48 @@ pBareExpr = do
 -- body, a trailing bare expression is the block's value; otherwise the named
 -- bindings form an implicit record (or 0 if there are none).
 buildScope :: [Binding] -> Maybe Expr -> Expr
-buildScope children mBody =
-  let body = case mBody of
-        Just e -> e
+buildScope children0 mBody =
+  let (children, final) = rebindSequential children0
+      latest n = Map.findWithDefault n n final
+      body = case mBody of
+        Just e -> renameAll final e
         Nothing
           | not (null children), not (isNamedBind (last children)) ->
             Name (bindName (last children))
           | otherwise ->
-            let named = filter isNamedBind children
+            -- (each name once, its last value: the block as a record)
+            let named = Map.elems (Map.fromList [ (bindName b, (i, b)) | (i, b) <- zip [0 :: Int ..] children0, isNamedBind b ])
                 -- Reference names from scope instead of duplicating expressions
-                refs = map (\b -> b { bindBody = Name (bindName b) }) named
+                refs = [ b { bindBody = Name (latest (bindName b)) } | (_, b) <- sortOn fst named ]
             in if null named then IntLit 0 else Record "" refs
       (children', body') = rebindOuter children (Just body)
   in With (fromMaybe body body') children'
+
+-- | A value (a binding without parameters that is not a function) defined
+-- again in a block: the new one is in scope from there on, its own body
+-- seeing the one before (acc = acc + 1), as each line follows the one
+-- before. It gets a fresh name for the lines after it. (Functions are not:
+-- a block's definitions of a function are one function, extended or
+-- replaced: see Open Function Chaining.) The names each has at the end.
+rebindSequential :: [Binding] -> ([Binding], Map.Map Text Text)
+rebindSequential bs0 = let (bs, m, _) = foldl step ([], Map.empty, Map.empty) (zip [0 :: Int ..] bs0) in (reverse bs, m)
+  where
+    step (acc, m, seen) (i, b)
+      | isValue b, isNamedBind b, bindName b /= "_", Map.member n seen =
+          let fresh = "__outer" <> T.pack (show i) <> "_" <> n
+          in (b' { bindName = fresh } : acc, Map.insert n fresh m, seen)
+      | otherwise = (b' : acc, m, if isValue b then Map.insert n () seen else seen)
+      where
+        n = bindName b
+        -- (a parameter of the same name is its own)
+        b' = b { bindBody = renameAll (foldr Map.delete m (bindParams b)) (bindBody b) }
+    isValue b = bindDomain b `elem` [Value, Lazy] && null (bindParams b) && case bindBody b of
+      Lam _ _ -> False
+      _ -> True
+
+-- | renameName for each (old, new)
+renameAll :: Map.Map Text Text -> Expr -> Expr
+renameAll m e = Map.foldrWithKey renameName e m
 
 -- | In a block, a binding without parameters that uses its own name outside
 -- a lambda (x = x + 1, or {x = x} with a parameter x) means the outer
