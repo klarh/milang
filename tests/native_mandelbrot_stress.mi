@@ -32,12 +32,3 @@ main world =
   io.println (toString test_partial)
   io.println (toString test_map)
   io.println (toString test_record)
-
-main world =
-  io = world.io
-  io.println (toString test_direct)
-  io.println (toString test_escape)
-  io.println (toString test_closure)
-  io.println (toString test_partial)
-  io.println (toString test_map)
-  io.println (toString test_record)

@@ -943,7 +943,44 @@ privateAccessErrors _ = []
 -- is checked on its own.
 -- | Warnings about a program's (or a module's) own code
 sourceWarnings :: Expr -> [(Maybe SrcPos, String)]
-sourceWarnings e = preludeShadowWarnings e ++ unusedStatementWarnings e
+sourceWarnings e = preludeShadowWarnings e ++ unusedStatementWarnings e ++ redefinitionWarnings e
+
+-- | A name defined twice in one block (the file's top level, or a block in
+-- it) where the second definition replaces the first rather than extending
+-- it (an extension is a -> match without a catch-all: see Open Function
+-- Chaining): the first is then never used. Only a file's own definitions
+-- count: a module extending or replacing what it imports, or a block
+-- shadowing an outer name or the prelude's, is not reported. (Not the
+-- modules a program imports: they are checked as they load.)
+redefinitionWarnings :: Expr -> [(Maybe SrcPos, String)]
+redefinitionWarnings e = case e of
+  Namespace bs -> block (const True) bs ++ concatMap (go . bindBody) bs
+  _ -> []
+  where
+    go ex = case ex of
+      Namespace _ -> []
+      -- (in a block, only a name read there: one naming a line run for
+      -- what it does, read nowhere, means nothing either way)
+      With body bs ->
+        let read n = Set.member n (Set.unions (exprFreeVars body : map (exprFreeVars . fn) bs))
+        in block read bs ++ go body ++ concatMap (go . bindBody) bs
+      _ -> concatMap go (exprChildren ex)
+    fromFile b = maybe False (not . ("<" `isPrefixOf`) . srcFile) (bindPos b)
+    fn b = foldr Lam (bindBody b) (bindParams b)
+    imported b = null (bindParams b) && case bindBody b of
+      FieldAccess (Name m) _ -> "_destruct_" `T.isPrefixOf` m || "__mod_" `T.isPrefixOf` m
+      _ -> False
+    block read bs =
+      let defs = [ b | b <- bs, bindDomain b `elem` [Value, Lazy], fromFile b
+                     , bindName b /= "_"   -- (_ = ...: a line run for what it does)
+                     , not ("_stmt_" `T.isPrefixOf` bindName b), not ("_destruct_" `T.isPrefixOf` bindName b) ]
+      in [ (bindPos later, T.unpack n ++ ": this replaces the " ++ T.unpack n
+                           ++ " defined" ++ maybe "" (\p -> " on line " ++ show (srcLine p)) (bindPos earlier)
+                           ++ " in the same block (a second definition extends the first only when it is a -> match"
+                           ++ " without a catch-all): the two are easy to mix up, so give one of them another name")
+         | (i, earlier) <- zip [0 :: Int ..] defs, not (imported earlier), let n = bindName earlier, read n
+         , later <- take 1 [ b | (j, b) <- zip [0 ..] defs, j > i, bindName b == bindName earlier ]
+         , Nothing <- [chainOpen (fn later) (fn earlier)] ]
 
 -- | Statements of a block whose value is not used and that only compute
 -- data (a list, a record, a literal, a lambda, an operator): most often a
