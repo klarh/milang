@@ -1,0 +1,11 @@
+-- A recursive function unrolled over a list of known length (drop over
+-- eight elements, inside a filter's function) is kept only when its
+-- result names none of its parameters: reduction stopped by depth leaves
+-- a part as written, whose n is not the block's n after it.
+r = import "lib/rng_pick.mi"
+main world =
+  g = (state = 42)
+  xs = [1, 2, 3, 4, 5, 6, 7, 8]
+  world.io.println (toString (filter (\x -> Just x == (r.pick xs g).val) xs))
+  n = len world.argv
+  world.io.println n
