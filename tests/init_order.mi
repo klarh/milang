@@ -1,0 +1,11 @@
+-- A value naming one defined after it, which the compiler leaves a name
+-- (cube has a field known only when the program runs): the program makes
+-- cube first, so init's list holds it, not an empty value
+init = (shapes = [cube]; n = 0)
+shapeOf k = (name = "cube"; k = k; spread = fold (\a j -> a + j * k) 0 (range 0 (runtime 600)))
+cube = shapeOf 1
+_l = import "std/list"
+main world =
+  world.io.println (len init.shapes)
+  world.io.println (default cube (_l.at init.shapes 0)).name
+  world.io.println (default cube (_l.at init.shapes 0)).spread

@@ -2,7 +2,7 @@
 module Core.Reduce
   ( reduce, reduceProgram, reduceWithEnv, Env, emptyEnv, builtinEnv
   , Warning(..), warnings, takeEvalFailures, takeEvalOverBudget
-  , stripRuntime, ExplainEvent(..), setExplain, takeExplain, sourceNameOf
+  , stripRuntime, ExplainEvent(..), setExplain, takeExplain, sourceNameOf, initOrder, orderProgram
   , exprFreeVars, patVars, exprSize, isIfCase, isPrivateName, chainOpen, primOperatorsToBinOps
   , envInsert, envMap, envLookup
   , substExpr
@@ -5408,3 +5408,52 @@ unshadowSelf b = case bindBody b of
                   , bindBody = ren (bindBody ib) } | ib <- inner ] }
   _ -> b
   where n = bindName b
+
+-- | Bindings in the order they can be assigned: a value (not a function)
+-- after the bindings it uses as it is made, those it names and, through
+-- the functions it names (they may be called then), theirs; otherwise as
+-- written. A function needs nothing before it: it runs when called. (A
+-- cycle keeps the order it is written in.) The reducer gives the program's
+-- bindings in the order their source needs, but what it makes of them may
+-- name another: init = (shapes = [shapeOf 1]) becomes (shapes = [cube])
+-- where cube = shapeOf 1 comes later.
+initOrder :: (x -> Binding) -> [x] -> [x]
+initOrder bindOf xs
+  -- (a block defining a name twice keeps its order: a line between the two
+  -- means the first, the lines after the second)
+  | length valueNames /= Set.size (Set.fromList valueNames) = xs
+  | otherwise = map snd (reverse (snd (foldl (visit Set.empty) (Set.empty, []) indexed)))
+  where
+    indexed = zip [0 :: Int ..] xs
+    -- (values only: a name's type and documentation are bindings of it too)
+    valueNames = [ bindName b | x <- xs, let b = bindOf x, bindDomain b `elem` [Value, Lazy] ]
+    lamOf b = if null (bindParams b) then bindBody b else foldr Lam (bindBody b) (bindParams b)
+    isFn b = case lamOf b of
+      Lam _ _ -> True
+      _ -> False
+    meaning = Map.fromList [ (bindName b, i) | (i, x) <- indexed, let b = bindOf x, bindDomain b `elem` [Value, Lazy] ]
+    fnFvs = Map.fromList [ (bindName b, exprFreeVars (lamOf b)) | (_, x) <- indexed, let b = bindOf x, isFn b ]
+    byIndex = Map.fromList indexed
+    -- (what a value uses as it is made: the functions looked into once)
+    uses b
+      | isFn b = []
+      | otherwise = Set.toList (go Set.empty (Set.toList (exprFreeVars (lamOf b))) Set.empty)
+      where
+        go _ [] acc = acc
+        go seen (n : ns) acc
+          | Set.member n seen || n == bindName b = go seen ns acc
+          | Just i <- Map.lookup n meaning =
+              go (Set.insert n seen) (maybe [] Set.toList (Map.lookup n fnFvs) ++ ns) (Set.insert i acc)
+          | otherwise = go (Set.insert n seen) ns acc
+    visit path st@(done, out) (i, x)
+      | Set.member i done || Set.member i path = st
+      | otherwise =
+          let deps = [ (k, byIndex Map.! k) | k <- uses (bindOf x), k /= i ]
+              (done', out') = foldl (visit (Set.insert i path)) st deps
+          in if Set.member i done' then (done', out') else (Set.insert i done', (i, x) : out')
+
+-- | The program's bindings in the order they can be made (see initOrder)
+orderProgram :: Expr -> Expr
+orderProgram e = case e of
+  Namespace bs -> Namespace (initOrder id bs)
+  _ -> e
