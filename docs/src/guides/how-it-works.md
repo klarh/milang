@@ -123,3 +123,11 @@ Two compiler commands let you inspect intermediate stages:
 ./milang dump myfile.mi    # parsed AST
 ./milang reduce myfile.mi  # after partial evaluation
 ```
+
+For tuning the partial evaluator, `MILANG_STATS=FILE` appends a measurement
+of each function in the program, before reduction, to `FILE` as TSV: its
+size, its parameters, how often it is named in the program, how many
+bindings share its name (its uses are counted by name, so they are its own
+only when that is 1), and how often its body calls itself.
+`MILANG_DEBUG_CONST_EVAL=1` reports each call run by the interpreter at
+compile time and what it allocated.

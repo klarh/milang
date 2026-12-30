@@ -39,6 +39,7 @@ import Text.Megaparsec (errorBundlePretty)
 import Core.Reduce (takeEvalFailures, takeEvalOverBudget, exprSize, primOperatorsToBinOps, reduce, reduceProgram, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, patVars, substExpr, isPrivateName, chainOpen, worldCapabilities, Target(..), Threads(..), targetWorld, builtinEnvFor, markReduced)
 import Core.Eval (runInterpreted)
 import Core.Required (reflectLeftErrors)
+import Core.Stats (programStats, statsHeader)
 import Core.FFIBridge (ffiHooks)
 import Core.Optimize (optimize)
 import Core.Sys (sysCpuCount)
@@ -641,6 +642,15 @@ loadAndReduce :: String -> Bool -> String -> IO (Expr, LinkInfo)
 loadAndReduce cc noCache file = do
   ast <- loadAndParse file
   (resolved, li) <- resolveImports cc noCache file ast
+  statsOut <- lookupEnv "MILANG_STATS"
+  case statsOut of
+    Just out | not (null out) -> do
+      -- (MILANG_STATS=FILE: the program's functions measured, appended
+      -- to FILE as TSV; see Core.Stats)
+      new <- not <$> doesFileExist out
+      when new $ writeFile out (T.unpack statsHeader ++ "\n")
+      mapM_ (\l -> appendFile out (file ++ "\t" ++ T.unpack l ++ "\n")) (programStats (injectPrelude True resolved))
+    _ -> pure ()
   let (msgs, warns, reduced) = checkResolved file resolved
   mapM_ (\(pos, msg) -> hPutStrLn stderr $ "error: " ++ fmtLoc file pos ++ ": " ++ msg) msgs
   unless (null warns) noteWarned
