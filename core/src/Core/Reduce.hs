@@ -1,7 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 module Core.Reduce
   ( reduce, reduceProgram, reduceWithEnv, Env, emptyEnv, builtinEnv
-  , Warning(..), warnings, takeEvalFailures
+  , Warning(..), warnings, takeEvalFailures, takeEvalOverBudget
   , exprFreeVars, patVars, exprSize, isIfCase, isPrivateName, chainOpen, primOperatorsToBinOps
   , envInsert, envMap, envLookup
   , substExpr
@@ -34,6 +34,7 @@ import Core.Prelude (ffiNamespace, preludeBindings)
 import Core.Eval (evalClosed)
 import Data.IORef (IORef, newIORef, readIORef, atomicModifyIORef')
 import Data.Int (Int64)
+import Control.Monad (unless)
 import Data.Word (Word8)
 import System.IO.Unsafe (unsafePerformIO)
 import System.Mem.StableName (StableName, makeStableName, hashStableName, eqStableName)
@@ -67,6 +68,10 @@ data Env = Env
   , envTried :: !Bool                   -- reducing what world.task.try runs:
                                         -- its errors are caught, so one met
                                         -- at compile time is not warned of
+  , envFnLater :: !Bool                 -- reducing the function of a call
+                                        -- given a function after (f a g:
+                                        -- f a): f is inlined if it reflects
+                                        -- (see reflectsIn)
   , envReflect :: !Bool                 -- reducing a function for reflect:
                                         -- every helper it calls is inlined,
                                         -- whatever its size
@@ -92,7 +97,7 @@ data Warning
 
 emptyEnv :: Env
 emptyEnv = Env Map.empty Set.empty Set.empty Set.empty Map.empty Map.empty [] Map.empty False Nothing Set.empty Set.empty
-               (map fst worldCapabilities) False False Set.empty Map.empty
+               (map fst worldCapabilities) False False False Set.empty Map.empty
 
 -- | Initial env with Builtin entries for all builtin names.
 -- When the prelude is evaluated, its definitions override these entries.
@@ -566,7 +571,11 @@ reduceD d env (App f x)
       Builtin "reflect" -> True
       _ -> False
 
-reduceD d env (App f x) =
+reduceD d env0 (App f x) =
+  -- (a function comes after this call's argument: only this call's own
+  -- function is reduced knowing it)
+  let fnLater = envFnLater env0
+      env = if fnLater then env0 { envFnLater = False } else env0 in
   -- Check for single-arg builtins by name before env lookup (e.g. len on strings).
   -- The reduced argument is shared with the paths below, so a builtin that
   -- can't fold doesn't cost a second reduction of its argument (which made
@@ -685,7 +694,17 @@ reduceD d env (App f x) =
         , Just v <- evalConstCallAs False key (exprSize (foldl App (Name key) args')) d env (foldl App fv args') ->
             if isConcrete v then v else reduceD d env v
       _ ->
-        let f' = reduceD d env f
+        let -- (f's function is given a function after: one reflecting
+            -- it must be inlined for reflect to see the function. Told
+            -- from x as written: reducing it here would reduce what the
+            -- call may never use, an if's branches)
+            givesFn = fnLater || case x of
+              Lam _ _ -> True
+              Name n -> maybe False isLamValue (envLookup n env)
+              _ -> False
+            f' = reduceD d (case f of
+                              App _ _ | givesFn -> env { envFnLater = True }
+                              _ -> env) f
         in case f' of
           -- With-wrapped function (e.g. module lambda with recursive sibling
           -- bindings): unwrap the With by adding its residual bindings to env,
@@ -732,7 +751,11 @@ reduceD d env (App f x) =
           -- Lambda arguments still inline (specialising on them pays off),
           -- and so does a module's function read from outside (the
           -- function with the module's bindings it uses).
-          Lam _ _ | not (envReflect env), isNamedFn env f, not (isConcrete xr), not (withFn xr), sizeExceeds maxInlineSize f' ->
+          -- (Not a function that reflects one given after, as a kernel
+          -- does (kernel ins f, ins not known): reflect needs the function
+          -- at compile time.)
+          Lam _ _ | not (envReflect env), isNamedFn env f, not (isConcrete xr), not (withFn xr), sizeExceeds maxInlineSize f'
+                  , not (fnLater && reflectsIn env f') ->
             App f xr
           -- (the argument reduced above is the one the rules that reduce
           -- it look at: reduced once)
@@ -4407,6 +4430,33 @@ calledFn d env hd = case hd of
   FieldAccess (Name m) f | Map.member m (envMap env) -> Just (m <> "." <> f, reduceD d env hd)
   _ -> Nothing
 
+-- | Whether code calls reflect, itself or through the functions it uses
+-- (by name, or a module's by field), as they are bound in env
+reflectsIn :: Env -> Expr -> Bool
+reflectsIn env e0 = go Set.empty [e0]
+  where
+    go _ [] = False
+    go seen (e : rest)
+      | direct e = True
+      | otherwise =
+          let refs = [ (k, v) | (k, v) <- uses e, not (Set.member k seen) ]
+          in go (foldr (Set.insert . fst) seen refs) (map snd refs ++ rest)
+    direct e = case e of
+      Builtin "reflect" -> True
+      Name n -> stripShadowPrefix n == "reflect" && (isBuiltinRef env n || envLookup n env == Nothing)
+      _ -> any direct (exprChildren e)
+    -- (what code uses from env: a name's value, a module's field)
+    uses e = [ (n, v) | n <- Set.toList (exprFreeVars e), Just v <- [envLookup n env], not (recordLike v) ]
+          ++ [ (m <> "." <> fld, bindBody b) | (m, fld) <- fieldsOf e, Just r <- [envLookup m env]
+             , b <- recordBinds r, bindName b == fld ]
+    fieldsOf e = case e of
+      FieldAccess (Name m) fld -> [(m, fld)]
+      _ -> concatMap fieldsOf (exprChildren e)
+    recordBinds r = case r of
+      Record _ bs -> bs
+      Namespace bs -> bs
+      _ -> []
+
 -- | Whether a function value is large: its code and, for a module's
 -- function, the module's definitions it uses (not the rest of the module:
 -- its small helpers are not large). Remembered per function value: asked
@@ -4611,18 +4661,23 @@ closedDeps env e0
 -- (A large non-recursive function's call, a shader compiled, gets more:
 -- it is run once, where a recursive function's calls recur while the
 -- reducer unrolls it.)
+-- (Allocation is cheap: the interpreter allocates gigabytes a second, and
+-- a large shader's compiler, run here, allocates several. Left to the
+-- program, the same work is slower, both to reduce and when it runs.)
 evalCallBudget, evalLargeCallBudget, evalTotalBudget :: Int64
 evalCallBudget = 400 * 1024 * 1024
-evalLargeCallBudget = 1024 * 1024 * 1024
-evalTotalBudget = 8 * 1024 * 1024 * 1024
+evalLargeCallBudget = 16 * 1024 * 1024 * 1024
+evalTotalBudget = 64 * 1024 * 1024 * 1024
 
 -- MILANG_NO_CONST_EVAL=1 turns compile-time evaluation off (the reducer
 -- then folds on its own), for debugging and comparing results.
+{-# NOINLINE evalOff #-}
+evalOff :: Bool
+evalOff = unsafePerformIO (maybe False (`notElem` ["", "0"]) <$> lookupEnv "MILANG_NO_CONST_EVAL")
+
 {-# NOINLINE evalBudgetLeft #-}
 evalBudgetLeft :: IORef Int64
-evalBudgetLeft = unsafePerformIO $ do
-  off <- lookupEnv "MILANG_NO_CONST_EVAL"
-  newIORef (if maybe False (`notElem` ["", "0"]) off then 0 else evalTotalBudget)
+evalBudgetLeft = unsafePerformIO (newIORef (if evalOff then 0 else evalTotalBudget))
 
 -- | Functions whose evaluation ran out of budget: the reducer's own
 -- unrolling of such a call reaches the same function with nearly the same
@@ -4673,7 +4728,11 @@ evalFresh :: Bool -> Bool -> (Value -> IO (Maybe Value)) -> Text -> Expr -> IO (
 evalFresh recursive note hook key e = do
   left <- readIORef evalBudgetLeft
   tooBig <- readIORef evalTooBig
-  if left <= 0 || (recursive && key `Set.member` tooBig) then pure Nothing else do
+  -- (a large function's call not run for the budget is left to the
+  -- program: noted, to warn of it)
+  let outOfBudget = unless (recursive || not note || key == "" || evalOff) $
+        atomicModifyIORef' evalOverBudget (\x -> (key : x, ()))
+  if left <= 0 || (recursive && key `Set.member` tooBig) then outOfBudget >> pure Nothing else do
     let budget = min left (if recursive then evalCallBudget else evalLargeCallBudget)
     (r, used, exhausted, failure) <- evalClosed budget hook e
     atomicModifyIORef' evalBudgetLeft (\x -> (x - used, ()))
@@ -4686,6 +4745,7 @@ evalFresh recursive note hook key e = do
     case r of
       Nothing | exhausted, recursive, key /= "" ->
         atomicModifyIORef' evalTooBig (\x -> (Set.insert key x, ()))
+      Nothing | exhausted -> outOfBudget
       _ -> pure ()
     -- (a function given known arguments that fails with the program's
     -- error, a shader compiler refusing its function, fails so when the
@@ -4705,6 +4765,20 @@ evalFailures = unsafePerformIO (newIORef [])
 -- | The failures noted since the last call, each once, oldest first
 takeEvalFailures :: IO [(Text, Text)]
 takeEvalFailures = nub . reverse <$> atomicModifyIORef' evalFailures (\x -> ([], x))
+
+-- | Large functions' calls given known arguments that ran out of budget
+-- (see evalFresh): the functions called
+{-# NOINLINE evalOverBudget #-}
+evalOverBudget :: IORef [Text]
+evalOverBudget = unsafePerformIO (newIORef [])
+
+-- | Those noted since the last call, each once, oldest first, and the
+-- budget of one call and of all, in GiB
+takeEvalOverBudget :: IO ([Text], Int64, Int64)
+takeEvalOverBudget = do
+  ks <- nub . reverse <$> atomicModifyIORef' evalOverBudget (\x -> ([], x))
+  pure (ks, evalLargeCallBudget `div` gib, evalTotalBudget `div` gib)
+  where gib = 1024 * 1024 * 1024
 
 recordLike :: Expr -> Bool
 recordLike (Record _ _) = True

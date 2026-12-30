@@ -36,7 +36,7 @@ import Core.Syntax
 import Core.Parser (parseProgram, parseProgramWith, parseExpr)
 import Core.Lexer (Assoc(..), OpTable)
 import Text.Megaparsec (errorBundlePretty)
-import Core.Reduce (takeEvalFailures, exprSize, primOperatorsToBinOps, reduce, reduceProgram, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, patVars, substExpr, isPrivateName, chainOpen, worldCapabilities, Target(..), Threads(..), targetWorld, builtinEnvFor, markReduced)
+import Core.Reduce (takeEvalFailures, takeEvalOverBudget, exprSize, primOperatorsToBinOps, reduce, reduceProgram, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, patVars, substExpr, isPrivateName, chainOpen, worldCapabilities, Target(..), Threads(..), targetWorld, builtinEnvFor, markReduced)
 import Core.Eval (runInterpreted)
 import Core.FFIBridge (ffiHooks)
 import Core.Optimize (optimize)
@@ -648,7 +648,14 @@ loadAndReduce cc noCache file = do
   -- shader compiler refusing its function: they fail so when it runs)
   _ <- evaluate (exprSize reduced)
   failed <- takeEvalFailures
-  unless (null failed) noteWarned
+  (overBudget, callGiB, totalGiB) <- takeEvalOverBudget
+  unless (null failed && null overBudget) noteWarned
+  -- (a large function's call left to the program for its cost: a shader
+  -- compiled when the program starts)
+  mapM_ (\fn -> hPutStrLn stderr $ "warning: " ++ file ++ ": " ++ T.unpack (sourceName fn)
+          ++ ", given arguments known at compile time, was not run at compile time: it needs more than the "
+          ++ show callGiB ++ " GiB of allocation a call may use there, or the compilation's "
+          ++ show totalGiB ++ " GiB is spent; the program runs it when it runs") overBudget
   -- (one for each error: the calls a failing one makes fail with it too)
   -- (named by a public function, scene.kernel, rather than a helper of
   -- it, when one failed with the error too)

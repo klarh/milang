@@ -1180,6 +1180,11 @@ reportError ex
 
 -- ── Compile-time evaluation ─────────────────────────────────────────
 
+-- | The threads running a compile-time evaluation (see evalClosed)
+{-# NOINLINE budgetedThreads #-}
+budgetedThreads :: IORef (Set.Set ThreadId)
+budgetedThreads = unsafePerformIO (newIORef Set.empty)
+
 -- | Evaluate a closed expression for the reducer: no world, no C
 -- functions. The result is forced completely (record fields, list cells).
 -- Nothing when evaluation fails or allocates more than the budget (bytes),
@@ -1199,8 +1204,16 @@ evalClosed budget reflectV e = do
       reflectB = VBuiltin "reflect" (\f -> forceV f >>= reflectV >>= maybe (failV "reflect needs a function known at compile time (a function defined by name, as at the top level, not a value computed at run time)") pure)
       cx = Ctx "<compile time>" (Map.insert "reflect" reflectB (Map.insert "gc_manage" noGc prims')) noFFI cache
   writeIORef lastErrorCall Nothing
+  -- (an evaluation within another, as reflect's reduction can run: within
+  -- what the outer one has left, and the outer one, its allocation counted,
+  -- limited again after it)
+  tid <- myThreadId
+  outer <- Set.member tid <$> readIORef budgetedThreads
+  outerLeft <- getAllocationCounter
+  let budget' = if outer then max 0 (min budget outerLeft) else budget
+  atomicModifyIORef' budgetedThreads (\s -> (Set.insert tid s, ()))
   r <- try (do
-         setAllocationCounter budget
+         setAllocationCounter budget'
          enableAllocationLimit
          v <- compile cx [] e Top >>= deepForce
          disableAllocationLimit
@@ -1208,7 +1221,10 @@ evalClosed budget reflectV e = do
   disableAllocationLimit
   left <- getAllocationCounter
   called <- readIORef lastErrorCall
-  let used = max 0 (min budget (budget - left))
+  let used = max 0 (min budget' (budget' - left))
+  if outer
+    then setAllocationCounter (outerLeft - used) >> enableAllocationLimit
+    else atomicModifyIORef' budgetedThreads (\s -> (Set.delete tid s, ()))
   pure (case r of
     Right v -> (Just v, used, False, Nothing)
     Left (ex :: SomeException) -> (Nothing, used, exhausted ex, programError called ex))
