@@ -13,7 +13,7 @@ import Data.Time.Clock (getCurrentTime, diffUTCTime)
 import System.Environment (lookupEnv, getEnvironment, getExecutablePath)
 import System.Info (os, arch)
 import System.FilePath (dropExtension, takeDirectory, takeExtension, takeBaseName, takeFileName, (</>), normalise, dropTrailingPathSeparator)
-import Control.Monad (unless, when, forM)
+import Control.Monad (unless, when, forM, forM_)
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy.Char8 as BSL
 import qualified Data.Text as T
@@ -29,6 +29,8 @@ import Data.Maybe (isJust)
 import System.IO.Unsafe (unsafePerformIO, unsafeInterleaveIO)
 import Data.List (nub, isPrefixOf, isInfixOf, sort, sortOn, intercalate)
 import Control.Exception (catch, IOException, throwIO, evaluate)
+import System.CPUTime (getCPUTime)
+import Numeric (showFFloat)
 import Data.Aeson.Encode.Pretty (encodePretty)
 import Options.Applicative
 
@@ -36,7 +38,7 @@ import Core.Syntax
 import Core.Parser (parseProgram, parseProgramWith, parseExpr)
 import Core.Lexer (Assoc(..), OpTable)
 import Text.Megaparsec (errorBundlePretty)
-import Core.Reduce (takeEvalFailures, takeEvalOverBudget, exprSize, primOperatorsToBinOps, reduce, reduceProgram, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, patVars, substExpr, isPrivateName, chainOpen, worldCapabilities, Target(..), Threads(..), targetWorld, builtinEnvFor, markReduced)
+import Core.Reduce (stripRuntime, ExplainEvent(..), setExplain, takeExplain, takeEvalFailures, takeEvalOverBudget, exprSize, primOperatorsToBinOps, reduce, reduceProgram, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, patVars, substExpr, isPrivateName, chainOpen, worldCapabilities, Target(..), Threads(..), targetWorld, builtinEnvFor, markReduced)
 import Core.Eval (runInterpreted)
 import Core.Required (reflectLeftErrors)
 import Core.Stats (programStats, statsHeader)
@@ -57,6 +59,7 @@ import Core.Doc (renderDoc)
 import Core.Api (ApiOpts(..), ApiEnv(..), cmdApi)
 import Core.Format (formatSource, sameProgram)
 import Core.LSP (Checker(..), runLsp)
+import Core.Explain (BindingCost(..), explainSummary, costHint)
 import Data.FileEmbed (embedFile)
 import System.IO.Temp (withSystemTempDirectory)
 import Core.WebFiles (webNodePre, webModulePost, webPage, webLibrary)
@@ -121,6 +124,7 @@ data GlobalOpts = GlobalOpts
   , optNoFfi   :: Bool
   , optNoRemoteFfi :: Bool
   , optCC      :: Maybe String
+  , optExplain :: Bool
   , optCommand :: Command
   }
 
@@ -221,6 +225,8 @@ globalParser = GlobalOpts
         <> help "Refuse C FFI imports in modules imported by URL (and what they import)")
   <*> optional (strOption (long "cc" <> metavar "COMPILER"
         <> help "C compiler for header parsing and compilation"))
+  <*> switch (long "explain"
+        <> help "Report what compile time went to, binding by binding: calls run at compile time, recursion unrolled, and why some was left for the program")
   <*> commandParser
 
 commandParser :: Parser Command
@@ -383,7 +389,10 @@ main = do
     if optNoFfi gopts then FfiNone
     else if optNoRemoteFfi gopts then FfiLocalOnly
     else FfiAllowed
-  let nc = optNoCache gopts
+  -- (--explain reports the reduction: a cached build has none)
+  setExplain (optExplain gopts)
+  writeIORef explainRef (optExplain gopts)
+  let nc = optNoCache gopts || optExplain gopts
       tgt = case optCommand gopts of
         CmdRun o -> runTarget o
         CmdCompile o -> compTarget o
@@ -414,12 +423,13 @@ main = do
     CmdApi opts     -> cmdApi nc apiEnv opts
     CmdDoc opts     -> cmdDoc opts
     CmdFmt opts     -> cmdFmt opts
-    CmdLsp          -> runLsp Checker
+    CmdLsp          -> setExplain True >> runLsp Checker
       { ckResolve = \file src ast ->
           fmap (\(e, _, _) -> e) <$> resolveAndPin cc nc False (Just src) file ast
       , ckCheck = \file resolved -> let (es, ws, _) = checkResolved file resolved in (es, ws)
       , ckPrelude = (preludeSrc, preludeBindings)
       , ckStdlibDoc = stdlibDoc
+      , ckExplain = (\cs -> [ (bcName c, h) | c <- cs, Just h <- [costHint c] ]) . explainSummary <$> takeExplain
       }
     CmdTest opts    -> cmdTest opts { testGlobal = concat
                          [ ["--no-cache" | nc], ["--no-ffi" | optNoFfi gopts]
@@ -652,6 +662,8 @@ loadAndReduce cc noCache file = do
       mapM_ (\l -> appendFile out (file ++ "\t" ++ T.unpack l ++ "\n")) (programStats (injectPrelude True resolved))
     _ -> pure ()
   let (msgs, warns, reduced) = checkResolved file resolved
+  explaining <- readIORef explainRef
+  when explaining $ explainReport reduced
   mapM_ (\(pos, msg) -> hPutStrLn stderr $ "error: " ++ fmtLoc file pos ++ ": " ++ msg) msgs
   unless (null warns) noteWarned
   mapM_ (\(pos, msg) -> hPutStrLn stderr $ "warning: " ++ fmtLoc file pos ++ ": " ++ msg) warns
@@ -707,8 +719,9 @@ checkResolved :: FilePath -> Expr -> ([(Maybe SrcPos, String)], [(Maybe SrcPos, 
 checkResolved file resolved =
   let withPrelude = injectPrelude True resolved
       (reduced0, ws) = reduceProgram targetEnv withPrelude
-      -- (the primitive operators extended operators fall back to, as BinOp)
-      reduced = primOperatorsToBinOps reduced0
+      -- (the primitive operators extended operators fall back to, as BinOp;
+      -- runtime x as x)
+      reduced = stripRuntime (primOperatorsToBinOps reduced0)
       -- Filter out prelude-origin errors
       userWarns = filter (not . isPreludeWarning) ws
       -- Dedup and format errors
@@ -723,6 +736,7 @@ checkResolved file resolved =
       msgs = dedupByLine (map fmtWarn userWarns ++ privateAccessErrors resolved
                           ++ (if null modErrs then unboundNameErrors resolved reduced else modErrs)
                           ++ targetWorldErrors resolved reduced ++ reflectErrors reduced
+                          ++ comptimeErrors reduced
                           ++ reflectLeftErrors reduced)
   in (msgs, dedupByLine (sourceWarnings resolved), reduced)
 
@@ -749,6 +763,20 @@ reflectErrors (Namespace bs) =
         in maybe False (unresolved ps') g || unresolved ps' body) alts
       _ -> any (unresolved ps) (exprChildren e)
 reflectErrors _ = []
+
+-- | comptime that could not be done (see Core.Reduce's comptimeFn): an
+-- error at the binding, each once
+comptimeErrors :: Expr -> [(Maybe SrcPos, String)]
+comptimeErrors (Namespace bs) =
+  [ (bindPos b, T.unpack (sourceName (bindName b)) ++ ": " ++ T.unpack m)
+  | b <- bs, bindDomain b `elem` [Value, Lazy]
+  , maybe False (not . ("<" `isPrefixOf`) . srcFile) (bindPos b)
+  , m <- nub (errs (foldr Lam (bindBody b) (bindParams b))) ]
+  where
+    errs e = case e of
+      Error m | any (`T.isPrefixOf` m) ["comptime", "comptimeWith"] -> [m]
+      _ -> concatMap errs (exprChildren e)
+comptimeErrors _ = []
 
 -- | Uses of a part of the world the target has not (world.fs on the
 -- web), in the program's own bindings after reduction (so not in a branch
@@ -2619,3 +2647,24 @@ printWarnings file ws = do
       fmtWarn (GeneralWarning pos msg) = (pos, T.unpack msg)
       msgs = dedupByLine (map fmtWarn userWarns)
   mapM_ (\(pos, msg) -> hPutStrLn stderr $ "warning: " ++ fmtLoc file pos ++ ": " ++ msg) msgs
+
+-- | Whether --explain was given (see explainReport)
+{-# NOINLINE explainRef #-}
+explainRef :: IORef Bool
+explainRef = unsafePerformIO (newIORef False)
+
+-- | --explain: the time each of the program's bindings took to reduce
+-- (its own: not that of the bindings it uses), slowest first, with what
+-- compile time did in it
+explainReport :: Expr -> IO ()
+explainReport reduced = do
+  -- (the reduction, finished: each binding timed as it is)
+  _ <- evaluate (exprSize reduced)
+  costs <- explainSummary <$> takeExplain
+  let total = sum (map bcSecs costs)
+      shown = take 15 [ c | c <- costs, bcSecs c >= 0.01 || not (null (bcLines c)) ]
+  hPutStrLn stderr ("explain: reducing took " ++ showFFloat (Just 2) total " s"
+                    ++ " (loading, C generation and the C compiler are not counted); by binding, slowest first:")
+  forM_ shown $ \c -> do
+    hPutStrLn stderr ("  " ++ T.unpack (bcName c) ++ "  " ++ showFFloat (Just 2) (bcSecs c) " s")
+    forM_ (bcLines c) $ \l -> hPutStrLn stderr ("      " ++ l)

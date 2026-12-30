@@ -59,6 +59,9 @@ data Checker = Checker
     -- ^ errors and warnings of a resolved program
   , ckPrelude   :: (Text, [Binding])   -- ^ the prelude's source and bindings
   , ckStdlibDoc :: Text                -- ^ the standard library reference (Markdown)
+  , ckExplain   :: IO [(Text, Text)]
+    -- ^ what compile time went to in the checks since it was last asked:
+    -- a hint for each binding worth one
   }
 
 data Doc = Doc
@@ -66,6 +69,7 @@ data Doc = Doc
   , dVersion  :: !Int
   , dResolved :: !(Maybe Expr)        -- ^ from the last check whose imports resolved
   , dWorker   :: !(Maybe ThreadId)
+  , dHints    :: ![(Text, Text)]      -- ^ the last check's compile-time hints, by binding
   }
 
 data Server = Server
@@ -174,7 +178,8 @@ dispatch srv v = do
           , "hoverProvider" .= True
           , "definitionProvider" .= True
           , "documentSymbolProvider" .= True
-          , "documentFormattingProvider" .= True ]
+          , "documentFormattingProvider" .= True
+          , "inlayHintProvider" .= True ]
       , "serverInfo" .= object ["name" .= ("milang" :: Text)] ]
     "shutdown" -> writeIORef (svShutdown srv) True >> reply Null
     "exit" -> exitWith (if down then ExitSuccess else ExitFailure 1)
@@ -182,7 +187,7 @@ dispatch srv v = do
       let text = fromMaybe "" (textAt ["textDocument", "text"] params)
           ver = fromMaybe 0 (intAt ["textDocument", "version"] params)
       modifyMVar_ (svDocs srv) $ \m ->
-        pure (Map.insert uri (Doc text ver Nothing Nothing) m)
+        pure (Map.insert uri (Doc text ver Nothing Nothing []) m)
       schedule srv uri
     "textDocument/didChange" -> do
       let ver = intAt ["textDocument", "version"] params
@@ -217,6 +222,7 @@ dispatch srv v = do
     "textDocument/definition" -> withDoc uri reply $ \d -> do
       r <- definition srv uri d (position params)
       reply (fromMaybe Null r)
+    "textDocument/inlayHint" -> withDoc uri reply $ \d -> reply (toJSONList (inlayHints uri d))
     _ -> case mid of
       Just i | not ("$/" `T.isPrefixOf` method) -> sendError srv i (-32601) ("unknown method: " <> method)
       _ -> pure ()
@@ -254,22 +260,41 @@ check srv uri text ver = do
         Right (Left msg) -> pure ([diag text 1 Nothing (Left 0) msg], Nothing)
         Right (Right resolved) -> do
           out <- tryNonAsync $ do
+            _ <- ckExplain ck
             let (es, ws) = ckCheck ck file resolved
             _ <- evaluate (length (show (es, ws)))
-            pure (es, ws)
+            hs <- ckExplain ck
+            pure (es, ws, hs)
           pure $ case out of
-            Left e -> ([diag text 1 Nothing (Left 0) ("internal error: " ++ show e)], Just resolved)
-            Right (es, ws) ->
+            Left e -> ([diag text 1 Nothing (Left 0) ("internal error: " ++ show e)], Just (resolved, []))
+            Right (es, ws, hs) ->
               ( concat ([located file text 1 p m | (p, m) <- es] ++ [located file text 2 p m | (p, m) <- ws])
-              , Just resolved )
-  let (diags, resolved) = fromMaybe
+              , Just (resolved, hs) )
+  let (diags, checked) = fromMaybe
         ([diag text 2 Nothing (Left 0) "milang lsp: checking took more than 30 s; stopped"], Nothing) r
+      resolved = fst <$> checked
   current <- modifyMVar (svDocs srv) $ \m -> case Map.lookup uri m of
     Just d | dVersion d == ver ->
-      pure (Map.insert uri d { dResolved = maybe (dResolved d) Just resolved, dWorker = Nothing } m, True)
+      pure (Map.insert uri d { dResolved = maybe (dResolved d) Just resolved, dWorker = Nothing
+                             , dHints = maybe (dHints d) snd checked } m, True)
     _ -> pure (m, False)
   when current $ notify srv "textDocument/publishDiagnostics" $
     object ["uri" .= uri, "version" .= ver, "diagnostics" .= diags]
+
+-- | Hints at the end of a binding's first line: what its compile time went
+-- to (see ckExplain), for this file's top-level bindings
+inlayHints :: Text -> Doc -> [Value]
+inlayHints uri d = case dResolved d of
+  Just (Namespace bs) ->
+    [ object [ "position" .= object ["line" .= (l - 1), "character" .= lineLen (l - 1)]
+             , "label" .= ("⏱ " <> h), "paddingLeft" .= True ]
+    | b <- bs, Just p <- [bindPos b], normalise (srcFile p) == normalise file
+    , Just h <- [lookup (bindName b) (dHints d)], let l = srcLine p ]
+  _ -> []
+  where
+    file = uriToPath uri
+    ls = T.lines (dText d)
+    lineLen i = if i < length ls then T.length (ls !! i) else 0
 
 tryNonAsync :: IO a -> IO (Either SomeException a)
 tryNonAsync act = (Right <$> act) `catch` \e -> case fromException e of

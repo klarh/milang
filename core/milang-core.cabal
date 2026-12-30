@@ -17,6 +17,7 @@ executable milang-core
                   , Core.Reduce
                   , Core.Required
                   , Core.Stats
+                  , Core.Explain
                   , Core.Capabilities
                   , Core.CFFI
                   , Core.Optimize

@@ -2,6 +2,7 @@
 module Core.Reduce
   ( reduce, reduceProgram, reduceWithEnv, Env, emptyEnv, builtinEnv
   , Warning(..), warnings, takeEvalFailures, takeEvalOverBudget
+  , stripRuntime, ExplainEvent(..), setExplain, takeExplain, sourceNameOf
   , exprFreeVars, patVars, exprSize, isIfCase, isPrivateName, chainOpen, primOperatorsToBinOps
   , envInsert, envMap, envLookup
   , substExpr
@@ -32,9 +33,11 @@ import Core.Value (Value(..), FunSrc(..), Thunk(..), FoldStop(..), runFold, wrap
 import Core.Prim (Prim(..), lookupPrim, prims, binop, binopNames)
 import Core.Prelude (ffiNamespace, preludeBindings)
 import Core.Eval (evalClosed)
-import Data.IORef (IORef, newIORef, readIORef, atomicModifyIORef')
+import Data.IORef (IORef, newIORef, readIORef, atomicModifyIORef', writeIORef)
 import Data.Int (Int64)
-import Control.Monad (unless)
+import Control.Monad (unless, when)
+import Control.Exception (evaluate)
+import System.CPUTime (getCPUTime)
 import Data.Word (Word8)
 import System.IO.Unsafe (unsafePerformIO)
 import System.Mem.StableName (StableName, makeStableName, hashStableName, eqStableName)
@@ -311,6 +314,158 @@ spineLen = go 0
       Record "Nil" _ -> Just k
       Record "Cons" bs -> lookup "tail" [ (bindName b, bindBody b) | b <- bs ] >>= go (k + 1)
       _ -> Nothing
+
+-- | The program as it runs: runtime x is x (see reduceD)
+stripRuntime :: Expr -> Expr
+stripRuntime e = case e of
+  App (Builtin "runtime") x -> stripRuntime x
+  _ -> mapChildren stripRuntime e
+
+-- | Whether g names the builtin n (not a binding of the program's that
+-- shadows it)
+isBuiltinCall :: Text -> Env -> Expr -> Bool
+isBuiltinCall n env g = case g of
+  Name m -> stripShadowPrefix m == n && (isBuiltinRef env m || envLookup m env == Nothing)
+  Builtin m -> m == n
+  _ -> False
+
+-- | comptime x (see reduceD): x reduced; or, if it is not known yet but
+-- needs nothing of the program's run, run by the interpreter
+comptimeFn :: Int -> Env -> Double -> Expr -> Expr
+comptimeFn d env effort x =
+  let r = forceThunk d env (reduceD d env x)
+  in if comptimeDone r then r
+     else case comptimeBlockers env r of
+       bs@(_ : _) -> Error ("comptime: needs what is known only when the program runs: "
+                            <> T.intercalate ", " (map sourceNameOf bs))
+       [] -> case closedDeps env r of
+         Nothing -> Error "comptime: could not be computed at compile time (it calls C, or reads an import or a quote the interpreter cannot run)"
+         Just deps -> case comptimeEval env effort (With r deps) of
+           Right v -> v
+           Left why -> Error ("comptime: " <> why)
+
+-- | Done at compile time: data (a value of numbers, strings, records,
+-- lists) or a function
+comptimeDone :: Expr -> Bool
+comptimeDone e = isConcrete e || isLamValue e || case e of
+  Record _ bs -> all (comptimeDone . bindBody) bs
+  ListLit es -> all comptimeDone es
+  _ -> False
+
+-- | The names in e that are known only when the program runs: parameters
+-- (world, an argument), what is computed from world, and runtime's
+comptimeBlockers :: Env -> Expr -> [Text]
+comptimeBlockers env e = nub (go e)
+  where
+    go x = case x of
+      App (Builtin "runtime") _ -> ["runtime"]
+      _ -> [ v | v <- Set.toList (exprFreeVars x), blocks v ]
+           ++ concatMap go [ c | c@(App (Builtin "runtime") _) <- universe x ]
+    blocks v = v == "world" || envIsImpure v env || case envLookup v env of
+      Just (Name m) -> m == v
+      Nothing -> isNothing (lookupPrim (stripShadowPrefix v)) && not (isUpperName v)
+                 && stripShadowPrefix v `notElem` ["reflect", "runtime", "comptime", "comptimeWith"]
+                 && not (isBuiltinRef env v)
+      _ -> False
+    isUpperName v = case T.uncons v of
+      Just (c, _) -> c >= 'A' && c <= 'Z'
+      Nothing -> False
+    universe x = x : concatMap universe (exprChildren x)
+
+-- | A name as the program wrote it (a module's copy: _S<n>_M_f is f)
+sourceNameOf :: Text -> Text
+sourceNameOf n = case T.stripPrefix "_S" n of
+  Just rest | (ds, r) <- T.span (`elem` ['0' .. '9']) rest, not (T.null ds), Just r' <- T.stripPrefix "_" r ->
+    sourceNameOf (maybe r' id (T.stripPrefix "M_" r'))
+  _ -> n
+
+-- | What the compiler did at compile time for a binding, noted for
+-- --explain
+data ExplainEvent
+  = ExplainEval !Text !Int64 !Bool     -- a call the interpreter ran: the
+                                       -- function, what it allocated, done
+  | ExplainComptime !Int64 !Bool       -- a comptime the interpreter ran
+  | ExplainUnroll !Text !Int           -- an unrolling of a recursive
+                                       -- function: the depth it reached
+  | ExplainStopped !Text !Text         -- unrolling stopped: the function, why
+  | ExplainTime !Double                -- the binding's own reduction (CPU
+                                       -- seconds, not its dependencies')
+  deriving (Show)
+
+-- | For --explain, a top-level binding's reduction forced and timed when
+-- its value is first needed: its own time, less that of the bindings it
+-- needed (timed themselves)
+timedBinding :: Bool -> Text -> Expr -> Expr
+timedBinding top name r
+  | not top = r
+  | otherwise = unsafePerformIO $ do
+      on <- readIORef explainOn
+      if not on then pure r else do
+        atomicModifyIORef' explainNested (\st -> (0 : st, ()))
+        t0 <- getCPUTime
+        _ <- evaluate (exprSize r)
+        t1 <- getCPUTime
+        inner <- atomicModifyIORef' explainNested (\st -> case st of
+          c : rest -> (rest, c)
+          [] -> ([], 0))
+        let dt = fromIntegral (t1 - t0) / 1e12 :: Double
+        atomicModifyIORef' explainNested (\st -> case st of
+          c : rest -> (c + dt : rest, ())
+          [] -> ([], ()))
+        noteExplain name (ExplainTime (dt - inner))
+        pure r
+{-# NOINLINE timedBinding #-}
+
+{-# NOINLINE explainNested #-}
+explainNested :: IORef [Double]
+explainNested = unsafePerformIO (newIORef [])
+
+{-# NOINLINE explainOn #-}
+explainOn :: IORef Bool
+explainOn = unsafePerformIO (newIORef False)
+
+{-# NOINLINE explainLog #-}
+explainLog :: IORef [(Text, ExplainEvent)]
+explainLog = unsafePerformIO (newIORef [])
+
+-- | Note what happened for --explain (nothing unless it is on)
+setExplain :: Bool -> IO ()
+setExplain = writeIORef explainOn
+
+noteExplain :: Text -> ExplainEvent -> IO ()
+noteExplain owner ev = do
+  on <- readIORef explainOn
+  when on $ atomicModifyIORef' explainLog (\l -> ((owner, ev) : l, ()))
+
+-- | x, having noted ev (for pure code)
+explained :: Text -> ExplainEvent -> a -> a
+explained owner ev x = unsafePerformIO (noteExplain owner ev >> pure x)
+{-# NOINLINE explained #-}
+
+-- | What was noted, oldest first
+takeExplain :: IO [(Text, ExplainEvent)]
+takeExplain = reverse <$> atomicModifyIORef' explainLog (\l -> ([], l))
+
+-- | Run a closed expression for comptime, with effort times a large
+-- call's budget: its value as code, or why not
+comptimeEval :: Env -> Double -> Expr -> Either Text Expr
+comptimeEval env effort e = unsafePerformIO $ do
+  let budget = round (fromIntegral (16 * gib :: Int64) * max 1 evalEffort * effort) :: Int64
+      reflectHook f = pure $ do
+        code <- valueToCode f
+        case reflectFn maxDepth env code of
+          r@(Record "Reflected" _) -> exprToValue r
+          _ -> Nothing
+  (r, used, exhausted, failure) <- evalClosed budget reflectHook e
+  atomicModifyIORef' evalSpent (\(m, t) -> ((Map.insertWith (+) (envOwner env) used m, t + used), ()))
+  noteExplain (envOwner env) (ExplainComptime used (isJust r))
+  pure $ case r of
+    Just v | Just c <- valueToCode v -> Right c
+           | otherwise -> Left "its value has no form in the program (a C value, or a function made at run time)"
+    Nothing
+      | exhausted -> Left ("it needs more than its budget, " <> T.pack (show (budget `div` gib)) <> " GiB of allocation (comptimeWith (effort = n) gives n times as much)")
+      | Just msg <- failure -> Left ("it fails: " <> msg)
+      | otherwise -> Left "it could not be run at compile time"
 
 -- | Check whether an expression tree contains Splice nodes.
 -- Splices inside Quote are excluded — they are resolved by the Quote
@@ -663,6 +818,26 @@ reduceD d env (App f x)
       Builtin "reflect" -> True
       _ -> False
 
+-- runtime x: x, taken as not known at compile time: the reducer does not
+-- look into it (no folding, unrolling or inlining on what it is), nor does
+-- the interpreter running calls at compile time. The program has x as it
+-- is (see stripRuntime). runtime f, a function: its calls stay calls.
+reduceD d env (App f x)
+  | isBuiltinCall "runtime" env f = App (Builtin "runtime") (reduceD d env x)
+
+-- comptime x: x computed at compile time, or a compile error saying what
+-- it needs that is known only when the program runs. What the reducer does
+-- not fold, the interpreter runs, with a budget of its own (comptimeWith
+-- (effort = n) x: n times the budget).
+reduceD d env (App f x)
+  | isBuiltinCall "comptime" env f = comptimeFn d env 1 x
+reduceD d env (App (App f o) x)
+  | isBuiltinCall "comptimeWith" env f =
+      case reduceFieldAccess (forceThunk d env (reduceD d env o)) "effort" of
+        IntLit n | n > 0 -> comptimeFn d env (fromIntegral n) x
+        FloatLit n | n > 0 -> comptimeFn d env n x
+        _ -> Error "comptimeWith takes (effort = n), n a number above 0, known at compile time"
+
 reduceD d env0 (App f x) =
   -- (a function comes after this call's argument: only this call's own
   -- function is reduced knowing it)
@@ -722,7 +897,8 @@ reduceD d env0 (App f x) =
              Just v | isConcrete v -> v
                     | otherwise -> reduceD d env v
              Nothing -> if canUnroll
-               then let (params, body) = collectLams fn
+               then explained (envOwner env) (ExplainUnroll n (unrolls + 1)) $
+                    let (params, body) = collectLams fn
                         nApply = min (length params) (length args')
                         applyParams = take nApply params
                         applyArgs = take nApply args'
@@ -773,6 +949,13 @@ reduceD d env0 (App f x) =
                          else foldl App (Name n) args'
                else if hasSplice && unrolls >= effMaxUnrolls
                     then Error ("splice function " <> n <> " exceeded unroll limit")
+                    -- (noted for --explain: unrolling it was possible, but
+                    -- stopped here)
+                    else if (concreteArgs || spineArgs) && unrolls > 0
+                    then explained (envOwner env) (ExplainStopped n
+                           (if unrolls >= effMaxUnrolls
+                              then "at the unroll limit (" <> T.pack (show effMaxUnrolls) <> ")"
+                              else "its arguments grow, or the list it goes over is too long to unroll to its end")) (foldl App (Name n) args')
                     else foldl App (Name n) args'
           Nothing -> foldl App (Name n) args'
       -- A large function given all its arguments, each known (a compiler
@@ -1305,7 +1488,7 @@ evalSCC d reducedNames env (AcyclicSCC b) =
             else if name `Set.member` reducedNames && b' == b && not (name `elem` openOperators)
                     && not (isNamespaceVal body)
               then body
-              else reduceD d (owned name env) body
+              else timedBinding (T.null (envOwner env)) name (reduceD d (owned name env) body)
       -- (what the block keeps of it: the same reduction, when the body is
       -- the binding's own, not merged with an open definition; and when
       -- it was reduced, so the block knows what came before it)
@@ -1727,7 +1910,7 @@ builtinNames = Set.fromList (map primName prims) <> Set.fromList
   , "replace", "slice", "indexOf", "split", "join"
   , "concat"
   , "error", "byteAt", "fromByte", "pack", "unpack", "unpackAt", "bitAnd", "bitOr", "bitXor"
-  , "compiles", "reflect"
+  , "compiles", "reflect", "runtime", "comptime", "comptimeWith"
   ]
 
 -- | Builtins implemented by the C runtime (see Core.Builtins).
@@ -4989,6 +5172,7 @@ evalFresh recursive note owner hook key e = do
   else do
     (r, used, exhausted, failure) <- evalClosed budget hook e
     atomicModifyIORef' evalSpent (\(m, t) -> ((Map.insertWith (+) owner used m, t + used), ()))
+    noteExplain owner (ExplainEval key used (isJust r))
     dbg <- lookupEnv "MILANG_DEBUG_CONST_EVAL"
     case dbg of
       Just v | v `notElem` ["", "0"] ->

@@ -1,0 +1,15 @@
+-- comptime: computed at compile time (by the reducer, or else the
+-- interpreter); runtime: left for the program, the same value
+sq x = x * x
+table = comptime (map sq (range 0 6))
+total = comptime (fold (\acc i -> acc + i % 7) 0 (range 0 20000))
+more = comptimeWith (effort = 2) (len (filter (\i -> i % 3 == 0) (range 0 3000)))
+count n = fold (\acc i -> acc + i) 0 (range 0 n)
+main world =
+  world.io.println table
+  world.io.println total
+  world.io.println more
+  world.io.println (count (runtime 10))
+  world.io.println (count 10)
+  -- (runtime f: its calls stay calls, giving the same)
+  world.io.println ((runtime sq) 7)

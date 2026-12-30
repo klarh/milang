@@ -62,7 +62,8 @@ uri = pathlib.Path(path).as_uri()
 text = open(path).read()
 caps = request('initialize', {'processId': None, 'rootUri': pathlib.Path(proj).as_uri(), 'capabilities': {}})['capabilities']
 expect('capabilities', sorted(caps), ['definitionProvider', 'documentFormattingProvider',
-                                      'documentSymbolProvider', 'hoverProvider', 'textDocumentSync'])
+                                      'documentSymbolProvider', 'hoverProvider', 'inlayHintProvider',
+                                      'textDocumentSync'])
 send('initialized', {}, False)
 send('textDocument/didOpen', {'textDocument': {'uri': uri, 'languageId': 'milang', 'version': 1, 'text': text}}, False)
 expect('diagnostics', diags(uri), [])
@@ -84,6 +85,17 @@ expect('hover map', hover(9, 20), '```milang\nmap : (a : b) : List : List\n```\n
 expect('definition g.area', definition(4, 25), ('geom.mi', 3, 0))
 expect('definition step', definition(5, 7), ('main.mi', 4, 2))
 expect('definition x', definition(4, 28), ('main.mi', 4, 2))
+
+# compile time's hints: on the binding computed at compile time, not the cheap one
+cpath = os.path.join(proj, 'costly.mi')
+curi = pathlib.Path(cpath).as_uri()
+send('textDocument/didOpen', {'textDocument': {'uri': curi, 'languageId': 'milang', 'version': 1, 'text': open(cpath).read()}}, False)
+expect('costly diagnostics', diags(curi), [])
+hints = request('textDocument/inlayHint', {'textDocument': {'uri': curi},
+                'range': {'start': {'line': 0, 'character': 0}, 'end': {'line': 9, 'character': 0}}})
+expect('inlay hint lines', [h['position']['line'] for h in hints], [2])
+expect('inlay hint label', all(h['label'].startswith('⏱ compile: ') and 'GiB run' in h['label'] for h in hints), True)
+send('textDocument/didClose', {'textDocument': {'uri': curi}}, False)
 
 def names(ss):
     return [(s['name'], s['kind'], names(s.get('children', []))) for s in ss]

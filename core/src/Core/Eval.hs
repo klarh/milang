@@ -1117,7 +1117,8 @@ runInterpreted ffi hidden argv prog = do
   let world = buildWorld argv
       prims' = Map.fromList [(primName p, primValue p) | p <- prims]
       noGc = VBuiltin "gc_manage" (\_ -> pure (VBuiltin "gc_manage" (\_ -> failV "gc_manage: the C FFI is not available")))
-      globals0 = Map.insert "gc_manage" (maybe noGc id (ffiGcManage ffi)) prims'
+      globals0 = Map.insert "runtime" (VBuiltin "runtime" pure)
+                   (Map.insert "gc_manage" (maybe noGc id (ffiGcManage ffi)) prims')
   result <- try $ case prog of
     Namespace bs -> do
       let rbs = runtimeBindings bs
@@ -1202,7 +1203,9 @@ evalClosed budget reflectV e = do
       -- (reflect, by the reducer: a function's code, from the code it was
       -- made from)
       reflectB = VBuiltin "reflect" (\f -> forceV f >>= reflectV >>= maybe (failV "reflect needs a function known at compile time (a function defined by name, as at the top level, not a value computed at run time)") pure)
-      cx = Ctx "<compile time>" (Map.insert "reflect" reflectB (Map.insert "gc_manage" noGc prims')) noFFI cache
+      -- (runtime x: known only when the program runs, so not here)
+      runtimeB = VBuiltin "runtime" (\_ -> failV "runtime: a value known only when the program runs")
+      cx = Ctx "<compile time>" (Map.insert "runtime" runtimeB (Map.insert "reflect" reflectB (Map.insert "gc_manage" noGc prims'))) noFFI cache
   writeIORef lastErrorCall Nothing
   -- (an evaluation within another, as reflect's reduction can run: within
   -- what the outer one has left, and the outer one, its allocation counted,

@@ -65,7 +65,10 @@ stdin and stdout. It gives
   reference for builtins and prelude functions;
 - **go to definition**: for names in the file, in the blocks around the
   cursor, and in imported modules (`m.name`);
-- **an outline**: the bindings, nested as the blocks are.
+- **an outline**: the bindings, nested as the blocks are;
+- **compile-time hints**: at the end of a binding's first line, what
+  reducing it took, when that is a tenth of a second or more (see
+  [Compile Time](../language/compile-time.md)).
 
 Start it from the project's directory (editors usually do). Setting it up:
 

@@ -172,6 +172,9 @@ Functions for inspecting and modifying record structure at runtime:
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
+| `comptime` | `a : a` | `comptime x` is `x`, computed at compile time, or a compile error naming what it needs that is known only when the program runs. Has a budget of its own. See [Compile Time](./compile-time.md). |
+| `comptimeWith` | `Record : a : a` | `comptimeWith (effort = n) x`: `comptime x` with `n` times the budget. |
+| `runtime` | `a : a` | `runtime x` is `x`, taken as not known at compile time: nothing depending on it is folded, unrolled or run by the compiler. `runtime f` keeps `f`'s calls calls. |
 | `values` | `List : List` | Block-to-list collector. When used with `=>`, collects each line of the block as a list element. Used by the FFI annotation DSL. |
 
 ## Standard Modules
