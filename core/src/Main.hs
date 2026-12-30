@@ -649,14 +649,13 @@ loadAndReduce cc noCache file = do
   -- shader compiler refusing its function: they fail so when it runs)
   _ <- evaluate (exprSize reduced)
   failed <- takeEvalFailures
-  (overBudget, callGiB, totalGiB) <- takeEvalOverBudget
+  overBudget <- takeEvalOverBudget
   unless (null failed && null overBudget) noteWarned
   -- (a large function's call left to the program for its cost: a shader
   -- compiled when the program starts)
-  mapM_ (\fn -> hPutStrLn stderr $ "warning: " ++ file ++ ": " ++ T.unpack (sourceName fn)
-          ++ ", given arguments known at compile time, was not run at compile time: it needs more than the "
-          ++ show callGiB ++ " GiB of allocation a call may use there, or the compilation's "
-          ++ show totalGiB ++ " GiB is spent; the program runs it when it runs") overBudget
+  mapM_ (\(fn, why) -> hPutStrLn stderr $ "warning: " ++ file ++ ": " ++ T.unpack (sourceName fn)
+          ++ ", given arguments known at compile time, was not run at compile time: " ++ T.unpack why
+          ++ "; the program runs it when it runs (MILANG_COMPILE_EFFORT=2 doubles what compile time may spend)") overBudget
   -- (one for each error: the calls a failing one makes fail with it too)
   -- (named by a public function, scene.kernel, rather than a helper of
   -- it, when one failed with the error too)
