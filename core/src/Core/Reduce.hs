@@ -456,16 +456,16 @@ comptimeEval env effort e = unsafePerformIO $ do
         case reflectFn maxDepth env code of
           r@(Record "Reflected" _) -> exprToValue r
           _ -> Nothing
-  (r, used, exhausted, failure) <- evalClosed budget reflectHook e
+  (r, used, exhausted, failure, stopped) <- evalClosed budget reflectHook e
   atomicModifyIORef' evalSpent (\(m, t) -> ((Map.insertWith (+) (envOwner env) used m, t + used), ()))
   noteExplain (envOwner env) (ExplainComptime used (isJust r))
   pure $ case r of
     Just v | Just c <- valueToCode v -> Right c
            | otherwise -> Left "its value has no form in the program (a C value, or a function made at run time)"
     Nothing
-      | exhausted -> Left ("it needs more than its budget, " <> T.pack (show (budget `div` gib)) <> " GiB of allocation (comptimeWith (effort = n) gives n times as much)")
+      | exhausted -> Left ("it needs more than its budget, " <> T.pack (allocSize budget) <> " of allocation (comptimeWith (effort = n) gives n times as much)")
       | Just msg <- failure -> Left ("it fails: " <> msg)
-      | otherwise -> Left "it could not be run at compile time"
+      | otherwise -> Left ("the compile-time interpreter could not run it: " <> stopped)
 
 -- | Check whether an expression tree contains Splice nodes.
 -- Splices inside Quote are excluded — they are resolved by the Quote
@@ -5009,8 +5009,18 @@ exprOpNames ex = case ex of
 closedDeps :: Env -> Expr -> Maybe [Binding]
 closedDeps env e0
   | not (evaluable e0) = Nothing
-  | otherwise = go (namesIn e0) Set.empty []
+  | otherwise = ordered <$> go (namesIn e0) Set.empty []
   where
+    -- (each before what uses it: the interpreter sets a block's bindings up
+    -- in order, and one that is not a function, a module's record, reads
+    -- the names it holds as it is made)
+    ordered bs =
+      let names = Set.fromList (map bindName bs)
+      in concatMap flat (stronglyConnComp
+           [ (b, bindName b, filter (`Set.member` names) (namesIn (bindBody b))) | b <- bs ])
+    flat c = case c of
+      AcyclicSCC b -> [b]
+      CyclicSCC cs -> cs
     -- free variables, and operators defined as functions (&&, |>, ...)
     namesIn ex = Set.toList (exprFreeVars ex) ++ Set.toList (exprOpNames ex)
     go [] _ acc = Just acc
@@ -5170,7 +5180,7 @@ evalFresh recursive note owner hook key e = do
   else if budget <= 0 then outOfBudget limit >> pure (Nothing, Just limit)
   else if recursive && (owner, key) `Set.member` tooBig then pure (Nothing, Just ShortCall)
   else do
-    (r, used, exhausted, failure) <- evalClosed budget hook e
+    (r, used, exhausted, failure, _) <- evalClosed budget hook e
     atomicModifyIORef' evalSpent (\(m, t) -> ((Map.insertWith (+) owner used m, t + used), ()))
     noteExplain owner (ExplainEval key used (isJust r))
     dbg <- lookupEnv "MILANG_DEBUG_CONST_EVAL"
@@ -5219,11 +5229,14 @@ takeEvalOverBudget = do
   pure (nubBy (\a b -> fst a == fst b) [ (k, why w) | (k, w) <- ks ])
   where
     why w = T.pack $ case w of
-      ShortCall -> "it needs more than the " ++ size evalLargeCallBudget ++ " of allocation a call may use there"
-      ShortBinding -> "its binding's " ++ size evalBindingBudget ++ " of compile-time work are spent"
-      ShortTotal -> "the compilation's " ++ size evalTotalBudget ++ " of compile-time work are spent"
-    size n | n >= gib = show (n `div` gib) ++ " GiB"
-           | otherwise = show (n `div` mib) ++ " MiB"
+      ShortCall -> "it needs more than the " ++ allocSize evalLargeCallBudget ++ " of allocation a call may use there"
+      ShortBinding -> "its binding's " ++ allocSize evalBindingBudget ++ " of compile-time work are spent"
+      ShortTotal -> "the compilation's " ++ allocSize evalTotalBudget ++ " of compile-time work are spent"
+
+-- | An allocation, as a message says it: 16 GiB, 163 MiB
+allocSize :: Int64 -> String
+allocSize n | n >= gib = show (n `div` gib) ++ " GiB"
+            | otherwise = show (n `div` mib) ++ " MiB"
 
 recordLike :: Expr -> Bool
 recordLike (Record _ _) = True

@@ -1194,8 +1194,9 @@ budgetedThreads = unsafePerformIO (newIORef Set.empty)
 -- returns the bytes allocated, and whether it stopped for lack of budget
 -- (or stack) rather than an error in the program.
 -- (the result; the allocation used; whether the budget ran out; and the
--- program's error, an error call's message, when it failed with one)
-evalClosed :: Int64 -> (Value -> IO (Maybe Value)) -> Expr -> IO (Maybe Value, Int64, Bool, Maybe Text)
+-- program's error, an error call's message, when it failed with one; and
+-- what stopped it, whatever it was, when it failed)
+evalClosed :: Int64 -> (Value -> IO (Maybe Value)) -> Expr -> IO (Maybe Value, Int64, Bool, Maybe Text, Text)
 evalClosed budget reflectV e = do
   cache <- newIORef Map.empty
   let prims' = Map.fromList [(primName p, primValue p) | p <- prims]
@@ -1229,8 +1230,8 @@ evalClosed budget reflectV e = do
     then setAllocationCounter (outerLeft - used) >> enableAllocationLimit
     else atomicModifyIORef' budgetedThreads (\s -> (Set.delete tid s, ()))
   pure (case r of
-    Right v -> (Just v, used, False, Nothing)
-    Left (ex :: SomeException) -> (Nothing, used, exhausted ex, programError called ex))
+    Right v -> (Just v, used, False, Nothing, "")
+    Left (ex :: SomeException) -> (Nothing, used, exhausted ex, programError called ex, stopped ex))
   where
     -- (only an error call's: not what the evaluator could not do, a name
     -- it was not given)
@@ -1239,6 +1240,10 @@ evalClosed budget reflectV e = do
           Just (if lbl `elem` ["<top level>", "<compile time>"] then msg else msg <> " (in " <> lbl <> ")")
       | Just (MiError msg) <- fromException ex, called == Just msg = Just msg
       | otherwise = Nothing
+    stopped ex = case fromException ex of
+      Just (ErrorIn msg _) -> msg
+      _ | Just (MiError msg) <- fromException ex -> msg
+        | otherwise -> T.pack (takeWhile (/= '\n') (show ex))
     exhausted ex = case fromException ex of
       Just AllocationLimitExceeded -> True
       Nothing -> case fromException ex of
