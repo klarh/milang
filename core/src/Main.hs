@@ -38,7 +38,7 @@ import Core.Syntax
 import Core.Parser (parseProgram, parseProgramWith, parseExpr)
 import Core.Lexer (Assoc(..), OpTable)
 import Text.Megaparsec (errorBundlePretty)
-import Core.Reduce (stripRuntime, ExplainEvent(..), setExplain, takeExplain, takeEvalFailures, takeEvalOverBudget, exprSize, primOperatorsToBinOps, reduce, reduceProgram, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, patVars, substExpr, isPrivateName, chainOpen, worldCapabilities, Target(..), Threads(..), targetWorld, builtinEnvFor, markReduced)
+import Core.Reduce (stripRuntime, orderProgram, ExplainEvent(..), setExplain, takeExplain, takeEvalFailures, takeEvalOverBudget, exprSize, primOperatorsToBinOps, reduce, reduceProgram, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, patVars, substExpr, isPrivateName, chainOpen, worldCapabilities, Target(..), Threads(..), targetWorld, builtinEnvFor, markReduced)
 import Core.Eval (runInterpreted)
 import Core.Required (reflectLeftErrors)
 import Core.Stats (programStats, statsHeader)
@@ -721,7 +721,7 @@ checkResolved file resolved =
       (reduced0, ws) = reduceProgram targetEnv withPrelude
       -- (the primitive operators extended operators fall back to, as BinOp;
       -- runtime x as x)
-      reduced = stripRuntime (primOperatorsToBinOps reduced0)
+      reduced = orderProgram (stripRuntime (primOperatorsToBinOps reduced0))
       -- Filter out prelude-origin errors
       userWarns = filter (not . isPreludeWarning) ws
       -- Dedup and format errors

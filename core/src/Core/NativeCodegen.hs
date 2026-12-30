@@ -18,7 +18,7 @@ import Core.Syntax
 import Core.CDedup (dedupeC, Item(..), Kind(..), splitItems)
 import Core.Builtins (runtimeBuiltins, runtimeDirect)
 import Core.CFFI (runtimeSource, runtimeSplit, CGState(..), cfunctionToC, cRetTypeName, cDoubleLit, cSizedBits)
-import Core.Reduce (exprFreeVars, isIfCase, substExpr)
+import Core.Reduce (exprFreeVars, isIfCase, substExpr, initOrder)
 import System.IO (Handle, hPutStr, hPutStrLn)
 
 -- | Inferred native type for specialized code generation
@@ -2240,7 +2240,11 @@ emitBindings0 afterGC st0 bindings = do
                                    else foldr Lam (bindBody b) (bindParams b)) of
             Lam _ _ -> True
             _ -> False
-          (closureBs, otherBs) = partition isLamBind bsWithCVars
+          (closureBs, otherBs0) = partition isLamBind bsWithCVars
+          -- (the other bindings each after those it reads as it is made:
+          -- directly, or through a function of the group it calls then,
+          -- init = (shapes = [cube]) after cube; else as written)
+          otherBs = filter (not . isLamBind) (initOrder fst (closureBs ++ otherBs0))
       -- Clear any previous patches
       writeIORef (ncgEnvPatches st) []
       -- Process closures first
