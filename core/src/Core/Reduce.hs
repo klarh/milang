@@ -39,6 +39,7 @@ import Data.Word (Word8)
 import System.IO.Unsafe (unsafePerformIO)
 import System.Mem.StableName (StableName, makeStableName, hashStableName, eqStableName)
 import qualified Data.IntMap.Strict as IntMap
+import qualified Data.Sequence as Seq
 import System.Environment (lookupEnv)
 import System.IO (hPutStrLn, stderr)
 
@@ -223,35 +224,93 @@ knownSpine allowNil = go (0 :: Int)
 -- unrolling's to these: each of an earlier one's is embedded in this one's
 -- (homeomorphic embedding, the supercompiler's whistle: x is in y as it
 -- is, or in a part of y). Unrolling on stops then: it would not end, or
--- end only by the count. Arguments that shrink (a list's tail) or count
--- (numbers, which embed only when equal) go on.
+-- end only by the count. Arguments that shrink (a list's tail) go on; a
+-- number is taken to embed any other (a counter counts on, toward no end
+-- known at compile time: one that ends was run by the interpreter). The
+-- functions among the arguments (a fold's step) are left out: the same
+-- in every unrolling, they say nothing of growth.
 growing :: [[Expr]] -> [Expr] -> Bool
 growing hist args
-  | sum (map exprSize args) > maxWhistleSize = True
-  | otherwise = any (\h -> length h == length args && and (zipWith embeds h args)) hist
+  | sum (map exprSize (data_ args)) > maxWhistleSize = True
+  | otherwise = any (\h -> length h == length args && and (zipWith embeds (data_ h) (data_ args))) hist
+  where data_ = filter (not . isLamValue)
 
--- | Arguments larger than this, in all (nodes), are taken to grow: the
--- test is quadratic
+-- | Data arguments larger than this, in all (nodes), are taken to grow:
+-- the test costs their sizes multiplied, at each recursive call
 maxWhistleSize :: Int
-maxWhistleSize = 2000
+maxWhistleSize = 200
 
 -- | x is embedded in y: as it is (each part in the same part), or in a
--- part of y
+-- part of y. Decided for each pair of their parts once, in a table: the
+-- test as written, without, is exponential.
 embeds :: Expr -> Expr -> Bool
-embeds x y = couples x y || any (embeds x) (exprChildren y)
+embeds x0 y0 = emb 0 0
   where
-    couples a b = case (a, b) of
-      (App f u, App g v) -> embeds f g && embeds u v
-      (BinOp o l r, BinOp o' l' r') -> o == o' && embeds l l' && embeds r r'
-      (Lam _ u, Lam _ v) -> embeds u v
-      (FieldAccess u f, FieldAccess v g) -> f == g && embeds u v
-      (Record t bs, Record t' bs') -> t == t' && map bindName bs == map bindName bs'
-                                       && and (zipWith (\p q -> embeds (bindBody p) (bindBody q)) bs bs')
-      (With u _, With v _) -> embeds u v
-      (Case u as, Case v bs) -> length as == length bs && embeds u v
-                                 && and (zipWith (\(Alt _ _ p) (Alt _ _ q) -> embeds p q) as bs)
-      (ListLit us, ListLit vs) -> length us == length vs && and (zipWith embeds us vs)
-      _ -> a == b
+    xs = nodes x0
+    ys = nodes y0
+    nx = Seq.length xs
+    ny = Seq.length ys
+    table = Seq.fromFunction nx (\i -> Seq.fromFunction ny (\j -> embAt i j))
+    emb i j = Seq.index (Seq.index table i) j
+    embAt i j = let (_, _, ycs) = Seq.index ys j
+                in couples i j || any (emb i) ycs
+    couples i j =
+      let (a, acs, _) = Seq.index xs i
+          (b, bcs, _) = Seq.index ys j
+      in case (a, b) of
+        (IntLit _, IntLit _) -> True
+        (FloatLit _, FloatLit _) -> True
+        (SizedInt {}, SizedInt {}) -> True
+        (SizedFloat {}, SizedFloat {}) -> True
+        _ | Just ka <- shape a, Just kb <- shape b ->
+              ka == kb && length acs == length bcs && and (zipWith emb acs bcs)
+          | otherwise -> a == b
+    -- (a node's shape, when its parts are matched part by part: the
+    -- constructor and what it carries besides its parts)
+    shape e = case e of
+      App _ _ -> Just "app"
+      BinOp o _ _ -> Just ("op " <> o)
+      Lam _ _ -> Just "lam"
+      FieldAccess _ f -> Just ("field " <> f)
+      Record t bs -> Just ("rec " <> t <> " " <> T.unwords (map bindName bs))
+      With _ _ -> Just "with"
+      Case _ as -> Just ("case " <> T.pack (show (length as)))
+      ListLit vs -> Just ("list " <> T.pack (show (length vs)))
+      _ -> Nothing
+    -- (the parts matched: as couples compares them)
+    partsOf e = case e of
+      App f u -> [f, u]
+      BinOp _ l r -> [l, r]
+      Lam _ u -> [u]
+      FieldAccess u _ -> [u]
+      Record _ bs -> map bindBody bs
+      With u _ -> [u]
+      Case u as -> u : [ b | Alt _ _ b <- as ]
+      ListLit vs -> vs
+      _ -> []
+    -- (every part of e, numbered in preorder: the expression, its parts'
+    -- numbers (compared by couples), and all its children's (searched: a
+    -- binding's body, a guard, too))
+    nodes :: Expr -> Seq.Seq (Expr, [Int], [Int])
+    nodes e0 = snd (go 0 e0)
+      where
+        go k e =
+          let ps = partsOf e
+              others = [ c | c <- exprChildren e, all (/= c) ps ]
+              (k', idsRev, acc) = foldl' (\(kk, is, sq) c -> let (kk', sq') = go kk c in (kk', kk : is, sq Seq.>< sq'))
+                                         (k + 1, [], Seq.empty) (ps ++ others)
+              ids = reverse idsRev
+          in (k', (e, take (length ps) ids, ids) Seq.<| acc)
+
+-- | The length of a list whose spine is known
+spineLen :: Expr -> Maybe Int
+spineLen = go 0
+  where
+    go k e = case e of
+      With r _ | k == 0 -> go k r
+      Record "Nil" _ -> Just k
+      Record "Cons" bs -> lookup "tail" [ (bindName b, bindBody b) | b <- bs ] >>= go (k + 1)
+      _ -> Nothing
 
 -- | Check whether an expression tree contains Splice nodes.
 -- Splices inside Quote are excluded — they are resolved by the Quote
@@ -645,7 +704,11 @@ reduceD d env0 (App f x) =
                 -- body has recursive calls of its own, multiplies the work)
                 spineArgs = not concreteArgs && exprSize fn <= maxSpineFnSize
                               && maybe True (== n) (envSpine env)
-                              && any (\(p, a) -> knownSpine (unrolls > 0) a && p `Set.member` matchedParams fn)
+                              -- (and short enough to unroll to its end: one
+                              -- that is not would be unrolled to the limit
+                              -- and thrown away)
+                              && any (\(p, a) -> knownSpine (unrolls > 0) a && p `Set.member` matchedParams fn
+                                                 && maybe False (<= effMaxUnrolls - unrolls) (spineLen a))
                                      (zip (fst (collectLams fn)) args')
                               && not (any (hasEffect env) args')
                 -- (stopped when the arguments grow: an earlier unrolling's
@@ -758,7 +821,9 @@ reduceD d env0 (App f x) =
                 env' = foldl (\e b -> envInsert (bindName b) (bindBody b) e) env bs
                 env'' = env' { envLetBound = Set.union letNames (envLetBound env')
                              , envRec = Set.union recNames (envRec env') }
-                result = reduceD d env'' (App inner x)
+                -- (the call's later arguments go with it: whether to
+                -- inline inner depends on them too)
+                result = reduceD d env'' { envLater = later } (App inner x)
                 -- Re-wrap: if result still references With-bound names (e.g.
                 -- recursive self-refs after partial application), carry the
                 -- bindings forward so they aren't lost to outer-scope shadows.
@@ -4484,7 +4549,12 @@ argKindOf env x = case x of
     Just v | isLamValue v -> ArgFn
            | isConcrete v || recordLike v -> ArgKnown
     _ -> ArgUnknown
-  _ -> ArgUnknown
+  -- (an expression of known values and functions: secs - floor secs,
+  -- secs known)
+  _ | fvs <- Set.toList (exprFreeVars x), not (null fvs)
+    , all (\n -> maybe False (\v -> isConcrete v || recordLike v || isLamValue v) (envLookup n env)) fvs
+    , any (\n -> maybe False (\v -> isConcrete v || recordLike v) (envLookup n env)) fvs -> ArgKnown
+    | otherwise -> ArgUnknown
 
 -- | A reduced argument's kind
 reducedArgKind :: Expr -> ArgKind
@@ -4504,8 +4574,9 @@ keepCall :: Env -> Expr -> [ArgKind] -> Bool
 keepCall env fn kinds
   | any (\(k, u) -> k == ArgFn && useSeen u) (zip kinds uses) = False
   | ArgFn `elem` kinds && reflectsIn env fn = False
-  -- (all its arguments known: the call is likely to fold away)
-  | length kinds >= fnArity fn, all (/= ArgUnknown) (take (fnArity fn) kinds) = False
+  -- (all its arguments known, or all it is given, as d.daysInMonth 2024
+  -- given to map: the call is likely to fold away)
+  | all (/= ArgUnknown) (take (fnArity fn) kinds) = False
   | otherwise = sizeExceeds (maxInlineSize + discount) fn
   where
     uses = paramUses fn
