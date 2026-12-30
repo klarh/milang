@@ -1,0 +1,8 @@
+-- comptime refuses what is known only when the program runs, naming it,
+-- and what needs more than its budget
+main world =
+  k = len world.argv
+  world.io.println (comptime (k + 1))
+  world.io.println (comptime (runtime 3))
+  world.io.println (comptime (fold (\acc i -> acc + i) 0 (range 0 3000000)))
+  world.io.println (comptimeWith (effort = 0) 1)

@@ -32,12 +32,15 @@ Bindings are sorted into *strongly connected components* so that each group is
 reduced in dependency order. Mutually-recursive bindings land in the same SCC
 and are handled together.
 
-### Depth-limited recursion
+### Unrolling recursion
 
-Recursive functions are unrolled only when every argument is concrete, and
-reduction is capped at a fixed depth (128 steps). This prevents the compiler
-from looping on unbounded recursion while still collapsing finite recursive
-computations at compile time.
+A recursive call is unrolled when its arguments are known (or it goes over
+a list whose length is known), while they do not grow: unrolling stops where
+an earlier call's arguments are embedded in the new ones, as an
+accumulator's are. A counter counts as growing (a call that counts to a
+known end is run by the interpreter, below), and the depth is at most 16.
+An unrolling that does not reach the end is thrown away: the call is left
+as it was written.
 
 ### Evaluating constant calls
 
@@ -51,14 +54,20 @@ time, as written, when:
 - it depends on the world or on C functions;
 - it fails (the reducer then handles the call as it would without this
   step, so errors are reported exactly as before);
-- it needs more than a fixed amount of work: about 400 MB of allocation per
-  call and 8 GB per compilation. A function that runs out is not tried
-  again. The limit counts allocation rather than time, so a program always
-  compiles the same way;
+- it needs more than a fixed amount of work: 400 MB of allocation for a
+  recursive function's call, 16 GiB for a large function's (a compiler,
+  given what it compiles), 64 GiB for a binding's calls in all and 256 GiB
+  for the program's. A function that runs out is not tried again. The
+  limit counts allocation rather than time, so a program always compiles
+  the same way;
 - the result is too large to be worth writing into the program.
 
-Set `MILANG_NO_CONST_EVAL=1` to turn this off, and
-`MILANG_DEBUG_CONST_EVAL=1` to print each evaluation and what it cost.
+`MILANG_COMPILE_EFFORT=2` doubles the budgets, and `0` (or
+`MILANG_NO_CONST_EVAL=1`) turns this off; `MILANG_DEBUG_CONST_EVAL=1` prints
+each evaluation and what it cost. To have something computed at compile
+time or not, whatever the budgets, write `comptime x` or `runtime x`, and
+to see where compile time went, `milang --explain`: see
+[Compile Time](./compile-time.md).
 
 ## Zero-cost abstractions
 

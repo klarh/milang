@@ -35,6 +35,7 @@
 
 - [Open Function Chaining](./language/open-functions.md)
 - [Partial Evaluation](./language/partial-eval.md)
+- [Compile Time: Writing for the Partial Evaluator](./language/compile-time.md)
 - [Thunks & Laziness](./language/thunks.md)
 - [Metaprogramming](./language/metaprogramming.md)
 - [The Compiler, from Code](./language/compiler.md)

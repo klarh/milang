@@ -1,0 +1,4 @@
+-- (for lsp_check.py: a binding computed at compile time, with a hint)
+cheap = 1 + 2
+table = fold (\acc i -> acc + i) 0 (range 0 100000)
+main world = world.io.println (cheap + table)
