@@ -494,6 +494,13 @@ membersOf e = case e of
 isValueB :: Binding -> Bool
 isValueB b = bindDomain b `elem` [Value, Lazy]
 
+-- | A name as written: the parser renames a value defined again in a block
+-- (and one using an outer one of its name) __outerN_x
+writtenName :: Text -> Text
+writtenName n = case T.stripPrefix "__outer" n of
+  Just rest | (ds, r) <- T.span isDigit rest, not (T.null ds), Just x <- T.stripPrefix "_" r -> x
+  _ -> n
+
 generated :: Text -> Bool
 generated n = T.null n || "_stmt_" `T.isPrefixOf` n || "_destruct_" `T.isPrefixOf` n
 
@@ -518,17 +525,27 @@ data Found
 -- | What a name at a position refers to, innermost scope first. A name a
 -- lambda or a case binds somewhere in the way is not looked up further
 -- (it is probably that).
-lookupName :: Text -> [([Binding], Maybe Binding)] -> Maybe Found
-lookupName n levels = go (reverse levels)
+lookupName :: (Int, Int) -> Text -> [([Binding], Maybe Binding)] -> Maybe Found
+lookupName (line, col) n levels = go (reverse levels)
   where
     go [] = Nothing
     go ((bs, encl) : rest) =
       case encl of
         Just e | n `elem` map lamParamName (bindParams e) -> Just (Param e)
-        _ -> case [b | b <- bs, bindName b == n, isValueB b] of
-          (b : _) -> Just (Found b bs)
-          [] | Just e <- encl, bindsLocally (bindBody e) -> Nothing
+        _ -> case pick [b | b <- bs, writtenName (bindName b) == n, isValueB b] of
+          Just b -> Just (Found b bs)
+          Nothing | Just e <- encl, bindsLocally (bindBody e) -> Nothing
              | otherwise -> go rest
+    -- (a value defined again in a block is the new one from its line on:
+    -- the name of a definition is it, a use the last on a line before, and
+    -- otherwise the first)
+    pick cs = case ( [ c | c <- cs, Just q <- [bindPos c], srcLine q == line, srcCol q <= col, col < srcCol q + T.length n ]
+                   , [ c | c <- cs, Just q <- [bindPos c], srcLine q < line ] ) of
+      (c : _, _) -> Just c
+      (_, before@(_ : _)) -> Just (last before)
+      _ -> case cs of
+        (c : _) -> Just c
+        [] -> Nothing
     bindsLocally ex = case ex of
       Lam p body -> lamParamName p == n || bindsLocally body
       Case s alts -> bindsLocally s || or [ n `elem` patNames pat || maybe False bindsLocally g || bindsLocally b
@@ -546,11 +563,11 @@ lookupName n levels = go (reverse levels)
 resolveChain :: FilePath -> (Int, Int) -> [Binding] -> Maybe [Binding] -> [Text] -> Maybe Found
 resolveChain file p bs resolved parts = case parts of
   [] -> Nothing
-  [n] -> lookupName n (scopesAt file p bs)
+  [n] -> lookupName p n (scopesAt file p bs)
   (n : more) ->
-    let first = lookupName n (scopesAt file p bs)
+    let first = lookupName p n (scopesAt file p bs)
         -- (an import's members are in the resolved program)
-        firstR = resolved >>= \rbs -> lookupName n (scopesAt file p rbs)
+        firstR = resolved >>= \rbs -> lookupName p n (scopesAt file p rbs)
         start = case (first, firstR) of
           (Just (Found b _), Just (Found rb _)) | null (membersOf (bindBody b)) -> Just rb
           (Just (Found b _), _) -> Just b
@@ -708,7 +725,7 @@ symbols text endLine bs =
                | otherwise = 13
           children = symbols text e (blocksIn (bindBody b))
       in object $
-           [ "name" .= bindName b, "kind" .= kind
+           [ "name" .= writtenName (bindName b), "kind" .= kind
            , "range" .= range (l - 1) 0 (e - 1) (utf16Col lastT (T.length lastT))
            , "selectionRange" .= range (l - 1) (utf16Col lineT s) (l - 1) (utf16Col lineT en) ]
            ++ ["children" .= children | not (null children), not (isImportish (bindBody b))]

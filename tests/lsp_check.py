@@ -97,6 +97,23 @@ expect('inlay hint lines', [h['position']['line'] for h in hints], [2])
 expect('inlay hint label', all(h['label'].startswith('⏱ compile: ') and 'GiB run' in h['label'] for h in hints), True)
 send('textDocument/didClose', {'textDocument': {'uri': curi}}, False)
 
+# a value defined again in a block: the outline shows it as written, and a
+# use is of the definition on the last line before it
+rpath = os.path.join(proj, 'rebind.mi')
+ruri = pathlib.Path(rpath).as_uri()
+send('textDocument/didOpen', {'textDocument': {'uri': ruri, 'languageId': 'milang', 'version': 1, 'text': open(rpath).read()}}, False)
+expect('rebind diagnostics', diags(ruri), [])
+def rdef(line, ch):
+    r = request('textDocument/definition', {'textDocument': {'uri': ruri}, 'position': {'line': line, 'character': ch}})
+    return r['range']['start']['line'] if r else None
+expect('rebind: the result', rdef(4, 3), 3)
+expect('rebind: its own right-hand side', rdef(3, 9), 2)
+expect('rebind: the second definition', rdef(3, 3), 3)
+expect('rebind symbols', [(s['name'], [c['name'] for c in s.get('children', [])])
+                          for s in request('textDocument/documentSymbol', {'textDocument': {'uri': ruri}})],
+       [('f', ['acc', 'acc']), ('main', [])])
+send('textDocument/didClose', {'textDocument': {'uri': ruri}}, False)
+
 def names(ss):
     return [(s['name'], s['kind'], names(s.get('children', []))) for s in ss]
 expect('symbols', names(request('textDocument/documentSymbol', {'textDocument': {'uri': uri}})),

@@ -1,0 +1,34 @@
+-- A value defined again in a block is in scope from that line on: the
+-- lines before it, and its own right-hand side, see the one before. The
+-- same whether the compiler knows the values or the program computes them.
+f k =
+  x = k + 1
+  a = x * 10
+  x = k + 2
+  a + x
+g k =
+  acc = k
+  acc = acc + 1
+  acc = acc * 2
+  acc
+-- (a block as a record: each name's last value)
+h k =
+  y = k
+  y = y + 1
+  z = 7
+-- (a function defined between the two sees the first)
+r k =
+  n = k
+  step i = i + n
+  n = 100
+  step 1 + n
+main world =
+  -- (values from effects: each line its own)
+  line = world.io.readLine ""
+  world.io.println ("first " + toString line)
+  line = world.io.readLine ""
+  world.io.println ("second " + toString line)
+  k = len world.argv
+  world.io.println [f 0, f k, g 3, g k]
+  world.io.println (h 1)
+  world.io.println [r 0, r k]

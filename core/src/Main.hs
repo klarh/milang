@@ -737,7 +737,8 @@ checkResolved file resolved =
                           ++ (if null modErrs then unboundNameErrors resolved reduced else modErrs)
                           ++ targetWorldErrors resolved reduced ++ reflectErrors reduced
                           ++ comptimeErrors reduced
-                          ++ reflectLeftErrors reduced)
+                          ++ reflectLeftErrors reduced
+                          ++ topValueTwiceErrors resolved)
   in (msgs, dedupByLine (sourceWarnings resolved), reduced)
 
 -- | Uses of reflect left unresolved in the program's own bindings after
@@ -945,6 +946,39 @@ privateAccessErrors _ = []
 sourceWarnings :: Expr -> [(Maybe SrcPos, String)]
 sourceWarnings e = preludeShadowWarnings e ++ unusedStatementWarnings e ++ redefinitionWarnings e
 
+-- | A value (not a function) defined twice at a file's top level: the top
+-- level is not in order (each definition sees the others, wherever they
+-- are written), so it has no meaning. (In a block, a value defined again
+-- is in scope from there on: the parser gives it a fresh name.) Every
+-- file's: a module is a namespace in the program.
+topValueTwiceErrors :: Expr -> [(Maybe SrcPos, String)]
+topValueTwiceErrors e = case e of
+  Namespace bs ->
+    let defs = [ b | b <- bs, isValueDef b, fromFile b, bindName b /= "_"
+                   , not ("_stmt_" `T.isPrefixOf` bindName b), not ("_destruct_" `T.isPrefixOf` bindName b) ]
+    in [ (bindPos later, T.unpack (bindName later) ++ ": defined again (first on line "
+                         ++ maybe "?" (show . srcLine) (bindPos earlier)
+                         ++ "): a value is defined once at the top level, where the order lines are written in"
+                         ++ " does not count (in a block, a value defined again is in scope from there on)")
+       | (i, earlier) <- zip [0 :: Int ..] defs, not (importedDef earlier)
+       , later <- take 1 [ b | (j, b) <- zip [0 ..] defs, j > i, bindName b == bindName earlier ] ]
+       ++ concatMap (topValueTwiceErrors . bindBody) bs
+  _ -> concatMap topValueTwiceErrors (exprChildren e)
+  where
+    fromFile b = maybe False (not . ("<" `isPrefixOf`) . srcFile) (bindPos b)
+
+-- | A binding that is a value, not a function
+isValueDef :: Binding -> Bool
+isValueDef b = bindDomain b `elem` [Value, Lazy] && null (bindParams b) && case bindBody b of
+  Lam _ _ -> False
+  _ -> True
+
+-- | A name imported with {x} = import ...
+importedDef :: Binding -> Bool
+importedDef b = null (bindParams b) && case bindBody b of
+  FieldAccess (Name m) _ -> "_destruct_" `T.isPrefixOf` m || "__mod_" `T.isPrefixOf` m
+  _ -> False
+
 -- | A name defined twice in one block (the file's top level, or a block in
 -- it) where the second definition replaces the first rather than extending
 -- it (an extension is a -> match without a catch-all: see Open Function
@@ -980,6 +1014,9 @@ redefinitionWarnings e = case e of
                            ++ " without a catch-all): the two are easy to mix up, so give one of them another name")
          | (i, earlier) <- zip [0 :: Int ..] defs, not (imported earlier), let n = bindName earlier, read n
          , later <- take 1 [ b | (j, b) <- zip [0 ..] defs, j > i, bindName b == bindName earlier ]
+         -- (a value defined again: in a block it is in scope from there on,
+         -- at the top level an error)
+         , not (isValueDef earlier && isValueDef later)
          , Nothing <- [chainOpen (fn later) (fn earlier)] ]
 
 -- | Statements of a block whose value is not used and that only compute

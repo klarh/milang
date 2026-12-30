@@ -195,9 +195,11 @@ warnings (the program still compiles):
   the name on smaller data (an iterator's `map f rest`) is not reported.
 - A name imported with `{name} = import "..."` and then defined again in
   the same scope: the import is never used.
-- A name defined twice in the same block of a file (its top level, or a
-  block in it), the second replacing the first: the two are easy to mix
-  up. Only the file's own definitions count, so a module extending or
-  replacing a function it imports, or a block shadowing an outer name, is
-  not reported; neither is an extension, which chains onto the first, nor
-  a name in a block that nothing there reads.
+- A function defined twice in the same block of a file (its top level, or
+  a block in it), the second replacing the first: the two are easy to mix
+  up. (A value defined again in a block is in scope from there on: see
+  [Scopes](./scopes.md); at the top level that is an error.) Only the
+  file's own definitions count, so a module extending or replacing a
+  function it imports, or a block shadowing an outer name, is not
+  reported; neither is an extension, which chains onto the first, nor a
+  name in a block that nothing there reads.
