@@ -20,7 +20,7 @@ import qualified Data.Set as Set
 import Data.Graph (stronglyConnComp, SCC(..))
 import Data.List (isPrefixOf, foldl', nub, nubBy, partition)
 import Text.Read (readMaybe)
-import Data.Maybe (isJust, fromMaybe)
+import Data.Maybe (isJust, isNothing, fromMaybe)
 import Data.Char (isAlpha, isDigit, isUpper, ord)
 import Data.Text.Encoding (encodeUtf8, decodeUtf8')
 import qualified Data.ByteString as BS
@@ -68,6 +68,10 @@ data Env = Env
   , envTried :: !Bool                   -- reducing what world.task.try runs:
                                         -- its errors are caught, so one met
                                         -- at compile time is not warned of
+  , envOwner :: !Text                  -- the binding being reduced (of
+                                        -- a block, a module's or the
+                                        -- program's): what compile-time
+                                        -- evaluation spends is its
   , envFnLater :: !Bool                 -- reducing the function of a call
                                         -- given a function after (f a g:
                                         -- f a): f is inlined if it reflects
@@ -97,7 +101,7 @@ data Warning
 
 emptyEnv :: Env
 emptyEnv = Env Map.empty Set.empty Set.empty Set.empty Map.empty Map.empty [] Map.empty False Nothing Set.empty Set.empty
-               (map fst worldCapabilities) False False False Set.empty Map.empty
+               (map fst worldCapabilities) False "" False False Set.empty Map.empty
 
 -- | Initial env with Builtin entries for all builtin names.
 -- When the prelude is evaluated, its definitions override these entries.
@@ -1210,7 +1214,7 @@ evalSCC d reducedNames env (AcyclicSCC b) =
             else if name `Set.member` reducedNames && b' == b && not (name `elem` openOperators)
                     && not (isNamespaceVal body)
               then body
-              else reduceD d env body
+              else reduceD d (owned name env) body
       -- (what the block keeps of it: the same reduction, when the body is
       -- the binding's own, not merged with an open definition; and when
       -- it was reduced, so the block knows what came before it)
@@ -1312,7 +1316,8 @@ keptBinding d env once b
     before i n = maybe False (\(j, _) -> j < i) (Map.lookup n done)
 
 reduceBind :: Int -> Env -> Binding -> Binding
-reduceBind d env b =
+reduceBind d env0 b =
+  let env = owned (bindName b) env0 in
   case bindDomain b of
     Value -> b { bindBody = reduceD d env (wrapLambda (bindParams b) (bindBody b)), bindParams = [] }
     Lazy  -> b { bindBody = reduceD d env (bindBody b) }
@@ -4430,6 +4435,12 @@ calledFn d env hd = case hd of
   FieldAccess (Name m) f | Map.member m (envMap env) -> Just (m <> "." <> f, reduceD d env hd)
   _ -> Nothing
 
+-- | env reducing binding n, if no binding's is already: what compile-time
+-- evaluation spends there is n's (a binding of a block within it is its)
+owned :: Text -> Env -> Env
+owned n env | T.null (envOwner env) = env { envOwner = n }
+            | otherwise = env
+
 -- | Whether code calls reflect, itself or through the functions it uses
 -- (by name, or a module's by field), as they are bound in env
 reflectsIn :: Env -> Expr -> Bool
@@ -4500,7 +4511,7 @@ evalConstCallAs recursive key callSize d env call = do
           r@(Record "Reflected" _) -> exprToValue r
           _ -> Nothing
   deps <- closedDeps env call
-  v <- evalBudgeted recursive (not (envTried env)) reflectHook key call deps
+  v <- evalBudgeted recursive (not (envTried env)) (envOwner env) reflectHook key call deps
   e <- valueToCode v
   -- (a large result is kept when the call was given as much: a part of
   -- its arguments, no new constant)
@@ -4656,34 +4667,59 @@ closedDeps env e0
       Thunk b -> evaluable b
       _ -> all evaluable (exprChildren ex)
 
--- | Allocation budget (bytes) for one evaluation, and for the whole
--- compilation; once the total is spent the reducer folds on its own.
--- (A large non-recursive function's call, a shader compiled, gets more:
--- it is run once, where a recursive function's calls recur while the
--- reducer unrolls it.)
+-- | The work compile-time evaluation may do, as allocation (bytes): the
+-- same on every run, unlike time, so compilation stays deterministic.
+-- One call of a recursive function (the reducer meets its calls again as
+-- it unrolls it); one call of a large function (a compiler run on a
+-- constant: a shader from its function); all of a binding's calls (each
+-- binding of a block, a module's or the program's, has its own: what one
+-- spends does not decide another's, so the order bindings are reduced in
+-- does not either); and all of them, a backstop. MILANG_COMPILE_EFFORT
+-- scales them all (1 by default; 0 turns compile-time evaluation off, as
+-- MILANG_NO_CONST_EVAL=1 does). They bound work, not what is made: the
+-- reducer's own limits (inlining, unrolling) shape the program and are
+-- not scaled.
 -- (Allocation is cheap: the interpreter allocates gigabytes a second, and
 -- a large shader's compiler, run here, allocates several. Left to the
 -- program, the same work is slower, both to reduce and when it runs.)
-evalCallBudget, evalLargeCallBudget, evalTotalBudget :: Int64
-evalCallBudget = 400 * 1024 * 1024
-evalLargeCallBudget = 16 * 1024 * 1024 * 1024
-evalTotalBudget = 64 * 1024 * 1024 * 1024
+evalCallBudget, evalLargeCallBudget, evalBindingBudget, evalTotalBudget :: Int64
+evalCallBudget = scaled (400 * mib)
+evalLargeCallBudget = scaled (16 * gib)
+evalBindingBudget = scaled (64 * gib)
+evalTotalBudget = scaled (256 * gib)
+
+mib, gib :: Int64
+mib = 1024 * 1024
+gib = 1024 * mib
+
+scaled :: Int64 -> Int64
+scaled n = round (fromIntegral n * evalEffort)
+
+-- | MILANG_COMPILE_EFFORT (a number, 1 by default)
+{-# NOINLINE evalEffort #-}
+evalEffort :: Double
+evalEffort = unsafePerformIO $ do
+  v <- lookupEnv "MILANG_COMPILE_EFFORT"
+  pure (maybe 1 (\x -> maybe 1 (max 0) (readMaybe x)) v)
 
 -- MILANG_NO_CONST_EVAL=1 turns compile-time evaluation off (the reducer
 -- then folds on its own), for debugging and comparing results.
 {-# NOINLINE evalOff #-}
 evalOff :: Bool
 evalOff = unsafePerformIO (maybe False (`notElem` ["", "0"]) <$> lookupEnv "MILANG_NO_CONST_EVAL")
+  || evalEffort <= 0
 
-{-# NOINLINE evalBudgetLeft #-}
-evalBudgetLeft :: IORef Int64
-evalBudgetLeft = unsafePerformIO (newIORef (if evalOff then 0 else evalTotalBudget))
+-- | What each binding (by name) has spent, and all of them
+{-# NOINLINE evalSpent #-}
+evalSpent :: IORef (Map.Map Text Int64, Int64)
+evalSpent = unsafePerformIO (newIORef (Map.empty, 0))
 
--- | Functions whose evaluation ran out of budget: the reducer's own
--- unrolling of such a call reaches the same function with nearly the same
--- arguments, and trying again each step would only spend the budget.
+-- | Functions whose evaluation ran out of budget, in a binding: the
+-- reducer's own unrolling of such a call reaches the same function with
+-- nearly the same arguments, and trying again each step would only spend
+-- the budget.
 {-# NOINLINE evalTooBig #-}
-evalTooBig :: IORef (Set.Set Text)
+evalTooBig :: IORef (Set.Set (Text, Text))
 evalTooBig = unsafePerformIO (newIORef Set.empty)
 
 -- | Results of earlier evaluations, by the closed expression: the reducer
@@ -4697,12 +4733,16 @@ evalTooBig = unsafePerformIO (newIORef Set.empty)
 evalMemo :: IORef (Map.Map String [([(Text, Expr)], Maybe Value)])
 evalMemo = unsafePerformIO (newIORef Map.empty)
 
+-- | Why a call was not run to its end at compile time
+data Short = ShortCall | ShortBinding | ShortTotal
+  deriving (Eq)
+
 {-# NOINLINE evalBudgeted #-}
-evalBudgeted :: Bool -> Bool -> (Value -> IO (Maybe Value)) -> Text -> Expr -> [Binding] -> Maybe Value
-evalBudgeted recursive note hook key call deps
+evalBudgeted :: Bool -> Bool -> Text -> (Value -> IO (Maybe Value)) -> Text -> Expr -> [Binding] -> Maybe Value
+evalBudgeted recursive note owner hook key call deps
   -- (printing a large expression can cost far more than evaluating it:
   -- reduced expressions share subtrees, which show expands)
-  | sizeExceeds 2000 call = unsafePerformIO (evalFresh recursive note hook key whole)
+  | sizeExceeds 2000 call = unsafePerformIO (fst <$> evalFresh recursive note owner hook key whole)
   | otherwise = unsafePerformIO $ do
   let k = show call
       ds = [(bindName b, bindBody b) | b <- deps]
@@ -4710,8 +4750,11 @@ evalBudgeted recursive note hook key call deps
   case [r | (ds', r) <- Map.findWithDefault [] k memo, sameDeps ds ds'] of
     r : _ -> pure r
     [] -> do
-      r <- evalFresh recursive note hook key whole
-      atomicModifyIORef' evalMemo (\m -> (Map.insertWith (++) k [(ds, r)] m, ()))
+      (r, short) <- evalFresh recursive note owner hook key whole
+      -- (not a call stopped for what its binding, or all, had left: in
+      -- another binding it may run to its end)
+      unless (short `elem` [Just ShortBinding, Just ShortTotal]) $
+        atomicModifyIORef' evalMemo (\m -> (Map.insertWith (++) k [(ds, r)] m, ()))
       pure r
   where
     -- (always a block: its frame is the one closures' definitions are in,
@@ -4723,29 +4766,41 @@ evalBudgeted recursive note hook key call deps
 
 -- (recursive: whether the call is a recursive function's, which the
 -- reducer's unrolling meets again with nearly the same arguments: one that
--- ran out of budget is not tried again)
-evalFresh :: Bool -> Bool -> (Value -> IO (Maybe Value)) -> Text -> Expr -> IO (Maybe Value)
-evalFresh recursive note hook key e = do
-  left <- readIORef evalBudgetLeft
+-- ran out of budget is not tried again in that binding)
+-- (owner: the binding whose reduction made the call)
+evalFresh :: Bool -> Bool -> Text -> (Value -> IO (Maybe Value)) -> Text -> Expr -> IO (Maybe Value, Maybe Short)
+evalFresh recursive note owner hook key e = do
+  (spent, total) <- readIORef evalSpent
   tooBig <- readIORef evalTooBig
-  -- (a large function's call not run for the budget is left to the
-  -- program: noted, to warn of it)
-  let outOfBudget = unless (recursive || not note || key == "" || evalOff) $
-        atomicModifyIORef' evalOverBudget (\x -> (key : x, ()))
-  if left <= 0 || (recursive && key `Set.member` tooBig) then outOfBudget >> pure Nothing else do
-    let budget = min left (if recursive then evalCallBudget else evalLargeCallBudget)
+  let callCap = if recursive then evalCallBudget else evalLargeCallBudget
+      bindingLeft = evalBindingBudget - Map.findWithDefault 0 owner spent
+      totalLeft = evalTotalBudget - total
+      budget = minimum [callCap, bindingLeft, totalLeft]
+      -- (what limited the budget, should the call run out)
+      limit | totalLeft <= min callCap bindingLeft = ShortTotal
+            | bindingLeft <= callCap = ShortBinding
+            | otherwise = ShortCall
+      -- (a large function's call not run for the budget is left to the
+      -- program: noted, to warn of it)
+      outOfBudget why = unless (recursive || not note || key == "" || evalOff) $
+        atomicModifyIORef' evalOverBudget (\x -> ((key, why) : x, ()))
+  if evalOff then pure (Nothing, Nothing)
+  else if budget <= 0 then outOfBudget limit >> pure (Nothing, Just limit)
+  else if recursive && (owner, key) `Set.member` tooBig then pure (Nothing, Just ShortCall)
+  else do
     (r, used, exhausted, failure) <- evalClosed budget hook e
-    atomicModifyIORef' evalBudgetLeft (\x -> (x - used, ()))
+    atomicModifyIORef' evalSpent (\(m, t) -> ((Map.insertWith (+) owner used m, t + used), ()))
     dbg <- lookupEnv "MILANG_DEBUG_CONST_EVAL"
     case dbg of
       Just v | v `notElem` ["", "0"] ->
-        hPutStrLn stderr ("const eval " ++ T.unpack key ++ ": " ++ maybe "failed" (const "ok") r
+        hPutStrLn stderr ("const eval " ++ T.unpack key ++ " (in " ++ T.unpack owner ++ "): "
+                          ++ maybe "failed" (const "ok") r
                           ++ ", " ++ show (used `div` 1024) ++ " KiB of " ++ show (budget `div` 1024))
       _ -> pure ()
     case r of
-      Nothing | exhausted, recursive, key /= "" ->
-        atomicModifyIORef' evalTooBig (\x -> (Set.insert key x, ()))
-      Nothing | exhausted -> outOfBudget
+      Nothing | exhausted, recursive, key /= "", limit == ShortCall ->
+        atomicModifyIORef' evalTooBig (\x -> (Set.insert (owner, key) x, ()))
+      Nothing | exhausted -> outOfBudget limit
       _ -> pure ()
     -- (a function given known arguments that fails with the program's
     -- error, a shader compiler refusing its function, fails so when the
@@ -4754,7 +4809,7 @@ evalFresh recursive note hook key e = do
       Just msg | note, key /= "" ->
         atomicModifyIORef' evalFailures (\x -> ((key, msg) : x, ()))
       _ -> pure ()
-    pure r
+    pure (r, if isNothing r && exhausted then Just limit else Nothing)
 
 -- | Calls run at compile time that failed with the program's error: the
 -- function called and the error (see evalFresh)
@@ -4767,18 +4822,25 @@ takeEvalFailures :: IO [(Text, Text)]
 takeEvalFailures = nub . reverse <$> atomicModifyIORef' evalFailures (\x -> ([], x))
 
 -- | Large functions' calls given known arguments that ran out of budget
--- (see evalFresh): the functions called
+-- (see evalFresh): the functions called, and why
 {-# NOINLINE evalOverBudget #-}
-evalOverBudget :: IORef [Text]
+evalOverBudget :: IORef [(Text, Short)]
 evalOverBudget = unsafePerformIO (newIORef [])
 
--- | Those noted since the last call, each once, oldest first, and the
--- budget of one call and of all, in GiB
-takeEvalOverBudget :: IO ([Text], Int64, Int64)
+-- | Those noted since the last call, each once, oldest first: the
+-- function called, and what was spent (a call's budget, its binding's or
+-- all), as text
+takeEvalOverBudget :: IO [(Text, Text)]
 takeEvalOverBudget = do
-  ks <- nub . reverse <$> atomicModifyIORef' evalOverBudget (\x -> ([], x))
-  pure (ks, evalLargeCallBudget `div` gib, evalTotalBudget `div` gib)
-  where gib = 1024 * 1024 * 1024
+  ks <- reverse <$> atomicModifyIORef' evalOverBudget (\x -> ([], x))
+  pure (nubBy (\a b -> fst a == fst b) [ (k, why w) | (k, w) <- ks ])
+  where
+    why w = T.pack $ case w of
+      ShortCall -> "it needs more than the " ++ size evalLargeCallBudget ++ " of allocation a call may use there"
+      ShortBinding -> "its binding's " ++ size evalBindingBudget ++ " of compile-time work are spent"
+      ShortTotal -> "the compilation's " ++ size evalTotalBudget ++ " of compile-time work are spent"
+    size n | n >= gib = show (n `div` gib) ++ " GiB"
+           | otherwise = show (n `div` mib) ++ " MiB"
 
 recordLike :: Expr -> Bool
 recordLike (Record _ _) = True
