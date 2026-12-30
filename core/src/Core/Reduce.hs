@@ -4291,8 +4291,12 @@ typeCheckBindings env bindings =
       tenv = collectTypeEnv env bindings
       -- Only check value/lazy bindings, not annotation bindings
       valueBinds = filter (\b -> bindDomain b == Value || bindDomain b == Lazy) bindings
+      reduced = Set.fromList [ bindName b | b <- bindings, isReducedMarker' b ]
       origWarns = concatMap (checkTypeBinding tenv localAnnots . dropCompilesBranches) valueBinds
-                  ++ concatMap (ctorLiteralWarns env) valueBinds
+                  -- (not a body the compiler already reduced, a module's
+                  -- function hoisted out of it: a value made by r <- (f = v)
+                  -- reads there as a literal, which it was not written as)
+                  ++ concatMap (ctorLiteralWarns env) [ b | b <- valueBinds, not (bindName b `Set.member` reduced) ]
       -- Also check reduced bodies for operand errors: after inlining,
       -- composition type mismatches (e.g. 2 * toString(...)) become visible.
       reducedWarns = concatMap (\b ->
