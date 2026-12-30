@@ -1,4 +1,4 @@
 comptime: needs what is known only when the program runs: k
 comptime: needs what is known only when the program runs: runtime
-comptime: it needs more than its budget, 16 GiB of allocation (comptimeWith (effort = n) gives n times as much)
+comptime: it needs more than its budget, 163 MiB of allocation (comptimeWith (effort = n) gives n times as much)
 comptimeWith takes (effort = n), n a number above 0, known at compile time
