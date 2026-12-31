@@ -604,8 +604,10 @@ pParens = do
   mop <- optional (try (pOperator <* scn <* symbol ")"))
   case mop of
     Just op -> pure $ Name op
-    Nothing -> noFold $ do
-      emptyRec <- optional (symbol ")")
+    -- (the closing ")" without what follows it, taken after: a line after
+    -- it, indented past the statement, continues the statement)
+    Nothing -> (<* sc) $ noFold $ do
+      emptyRec <- optional (char ')')
       case emptyRec of
         Just _ -> pure (Record "" [])
         Nothing -> do
@@ -619,14 +621,14 @@ pParens = do
                 scn
                 rest <- pExprML `sepEndBy` (symbol "," *> scn)
                 scn
-                _ <- symbol ")"
+                _ <- char ')'
                 pure (tupleRecord (e : rest))
               Nothing -> do
                 -- (e -> Pat = body; Pat = body): a match inside an
                 -- expression; the alternatives may also go on separate lines
                 mAlts <- optional (try pParenAlts)
                 scn
-                _ <- symbol ")"
+                _ <- char ')'
                 pure (maybe e (Case e) mAlts)
 
 -- | Whether a record's first field comes next: `name params =` or `name :=`
@@ -637,11 +639,12 @@ startsField = fmap (maybe False (const True)) $ optional $ try $ lookAhead $ do
   void pBindOp
 
 -- | The fields of a record after its opening parenthesis, and the `)`
+-- (not what follows it)
 pRecordBody :: Parser [Binding]
 pRecordBody = do
   bs <- (skipBraceWhitespace *> pBraceBinding) `sepEndBy` pSep
   skipBraceWhitespace
-  _ <- symbol ")"
+  _ <- char ')'
   pure bs
 
 -- | A tuple's record: fields _0, _1, ...
@@ -876,7 +879,7 @@ pNameOrRecord = do
       mbs <- optional $ try $ do
         _ <- symbol "("
         scn
-        ([] <$ symbol ")") <|> (startsField >>= \ok -> if ok then pRecordBody else empty)
+        ([] <$ symbol ")") <|> (startsField >>= \ok -> if ok then pRecordBody <* sc else empty)
       case mbs of
         Just bs -> pure $ Record n bs
         Nothing -> pure $ Name n

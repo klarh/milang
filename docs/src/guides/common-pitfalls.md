@@ -322,16 +322,30 @@ f (x + 1) y       -- parens only to group the sub-expression x + 1
 
 Use `|>` to avoid deeply nested function calls:
 
-```milang
+```milang,run
+lst = [3, -1, 4, -1, 5]
 -- Nested (hard to read):
-toString (sum (map (\x -> x * 2) (filter (\x -> x > 0) lst)))
-
+nested = toString (sum (map (\x -> x * 2) (filter (\x -> x > 0) lst)))
 -- Piped (reads left to right):
-lst
+piped = lst |> filter (\x -> x > 0) |> map (\x -> x * 2) |> sum |> toString
+-- Over several lines: in parentheses (or with \ at the end of each line)
+long = (lst
   |> filter (\x -> x > 0)
   |> map (\x -> x * 2)
-  |> sum
-  |> toString
+  |> sum)
+```
+
+After a binding's `=`, lines indented below it are the binding's own block,
+not a continuation, which is why the pipeline above is in parentheses. A
+bare statement in a block continues onto lines indented past it without
+either:
+
+```milang,run
+main world =
+  [3, -1, 4]
+    |> filter (\x -> x > 0)
+    |> map toString
+    |> world.io.println
 ```
 
 ## Lazy Bindings Need `:=`
