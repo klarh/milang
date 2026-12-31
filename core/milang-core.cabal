@@ -76,7 +76,7 @@ executable milang-core
   -- Built for WebAssembly (wasm32-wasi-cabal): a module a page calls (its
   -- REPL, replEval in Main), not a program with a main
   if arch(wasm32)
-    ghc-options:     -no-hs-main -optl-mexec-model=reactor "-optl-Wl,--export=replEval"
+    ghc-options:     -no-hs-main -optl-mexec-model=reactor "-optl-Wl,--export=replEval,--export=runProgram"
     build-depends:   ghc-experimental
   -- GHC 9.4's C stub for a "wrapper" import that returns a pointer stores
   -- it through an ffi_arg; Apple's clang treats that as an error.

@@ -114,6 +114,15 @@ to a program's file.
 | `:help` | the commands |
 | `:q` | quit |
 
+## In a browser
+
+The [Try milang](../try.md) chapter is this REPL in the page: the compiler,
+built for WebAssembly, compiling for the web target. `world` there is what
+a page's program has (`world.io.println` prints; files, processes and
+`readLine` are compile errors), and imports of the standard library work,
+but not of C headers, URLs or git repositories. The book's examples run the
+same way: each one with its output has a ▶ button.
+
 ## How it works
 
 Each input is added to the session, and the session is compiled as a

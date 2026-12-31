@@ -1543,6 +1543,13 @@ resolveExpr _ _ e = pure e  -- literals, names, errors
 -- | Unified import resolution: handles local files and URLs
 resolveImport :: ResCtx -> String -> String -> Maybe String -> Bool -> Maybe [T.Text] -> IO Expr
 resolveImport ctx dir pathStr expectedHash standardImport funFilter
+#if defined(wasm32_HOST_ARCH)
+  -- (the compiler in a page has no C headers, curl or git)
+  | isHeaderImport pathStr = pure (Error (T.pack ("cannot import " ++ pathStr
+      ++ " here: the compiler running in WebAssembly has no C headers")))
+  | isURL pathStr || isGitSpec pathStr = pure (Error (T.pack ("cannot import " ++ pathStr
+      ++ " here: the compiler running in WebAssembly does not fetch modules")))
+#endif
   | isHeaderImport pathStr = do
       refusal <- ffiRefusal dir pathStr
       case refusal of
@@ -2043,6 +2050,11 @@ optimizerNames _ = Set.empty
 scriptHidden :: FilePath -> Expr -> IO (Set.Set T.Text)
 scriptHidden file expr = do
   parsed <- loadAndParse file
+  pure (scriptHiddenFrom parsed expr)
+
+-- | scriptHidden, given the file as parsed
+scriptHiddenFrom :: Expr -> Expr -> Set.Set T.Text
+scriptHiddenFrom parsed expr =
   let userBs = case parsed of { Namespace bs -> bs; _ -> [] }
       -- `{a; b} = import "..."` binds a hidden _destruct_N record plus the
       -- names it picks out; those are library functions, not results.
@@ -2051,8 +2063,8 @@ scriptHidden file expr = do
       imported = Set.fromList [ bindName b | b <- userBs
                               , FieldAccess (Name t) _ <- [bindBody b], Set.member t importTmps ]
       userNames = Set.fromList (map bindName userBs) `Set.difference` (imported <> importTmps)
-  pure (Set.unions [preludeNames, runtimeBuiltinNames, internal, importTmps, imported]
-          `Set.difference` userNames)
+  in Set.unions [preludeNames, runtimeBuiltinNames, internal, importTmps, imported]
+          `Set.difference` userNames
   where
     isImport (Import _) = True
     isImport (App (Name "import'") _) = True
@@ -2778,6 +2790,42 @@ replHelp = unlines
 -- the page displays. (main is not run: see the cabal file.)
 
 foreign export javascript "replEval" webReplEval :: JSString -> IO ()
+foreign export javascript "runProgram" webRunProgram :: JSString -> IO ()
+
+-- | A whole program (a book's example), compiled for the web target and run
+-- by the interpreter, as milang run --interpret runs a file: its output on
+-- stdout, errors and warnings on stderr, as example.mi
+webRunProgram :: JSString -> IO ()
+webRunProgram js = do
+  writeIORef targetRef (Web ThreadsNone)
+  let src = T.pack (fromJSString js)
+      file = "example.mi"
+      tell kind (pos, msg) = hPutStrLn stderr (kind ++ ": " ++ fmtLoc file pos ++ ": " ++ msg)
+  case parseProgram file src of
+    Left err -> hPutStrLn stderr (errorBundlePretty err)
+    Right ast -> do
+      r <- resolveAndPin "cc" True False (Just src) file ast
+      case r of
+        Left err -> hPutStrLn stderr err
+        Right (resolved, li, _) -> do
+          let (msgs, warns, reduced) = checkResolved file resolved
+          mapM_ (tell "warning") warns
+          _ <- evaluate (exprSize reduced)
+          _ <- takeEvalFailures
+          _ <- takeEvalOverBudget
+          if not (null msgs)
+            then mapM_ (tell "error") msgs >> hPutStrLn stderr (show (length msgs) ++ " error(s)")
+            else do
+              let stripped = optimize (stripDeepModules 3 (pruneModules reduced))
+                  hidden = scriptHiddenFrom ast reduced <> optimizerNames stripped
+              ffi <- ffiHooks "cc" (linkArgs li) stripped
+              ec <- runInterpreted ffi hidden [file] stripped
+                      `catch` \(e :: ExitCode) -> pure e
+              case ec of
+                ExitFailure n -> hPutStrLn stderr ("(exit status " ++ show n ++ ")")
+                ExitSuccess -> pure ()
+  hFlush stdout
+  hFlush stderr
 
 {-# NOINLINE webSession #-}
 webSession :: IORef Repl

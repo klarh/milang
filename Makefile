@@ -65,7 +65,12 @@ test-remote:
 	$(PYTHON) tests/remote_imports.py -m ${MILANG} $(if $(CC),--cc $(CC),)
 	$(PYTHON) tests/package_imports.py -m ${MILANG} $(if $(CC),--cc $(CC),)
 
+# (with the REPL's WebAssembly, when web-repl/build.sh has built it: the
+# examples' run buttons and the Try milang chapter use it)
 docs:
+	rm -rf docs/src/repl
+	if [ -f web-repl/milang.wasm ]; then mkdir -p docs/src/repl && \
+	  cp web-repl/milang.wasm web-repl/ghc_wasm_jsffi.js web-repl/milang-repl.mjs web-repl/wasi.mjs docs/src/repl/; fi
 	cd docs && mdbook build
 
 docs-serve:
