@@ -1,0 +1,14 @@
+-- A statement goes on to the lines indented past it, also after a
+-- parenthesised argument (a lambda's, a record's, a tuple's)
+Pt = {Pt x y}
+main world =
+  world.io.println (len [1, 2])
+    |> toString
+    |> len
+  [1, -2, 3]
+    |> filter (\x -> x > 0)
+    |> map (\x -> x * 2)
+    |> world.io.println
+  (Pt (x = 1; y = 2)).x
+    + (3, 4)._1
+    |> world.io.println
