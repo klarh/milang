@@ -4,7 +4,7 @@ The `:!` annotation domain declares how the parser should handle a user-defined 
 
 ## Syntax
 
-```milang
+```text
 (op) :! (prec = N; assoc = Left)
 ```
 

@@ -16,9 +16,9 @@ There are no special syntactic forms in Milang — control flow, conditionals, a
 
 Partial evaluation is the heart of the compiler: any expression that can be resolved at compile time is evaluated by the compiler itself. The result is that high-level abstractions often carry zero runtime cost — configuration, macro-like computation, and many optimizations happen automatically while compiling into straightforward C.
 
-Milang uses an explicit capability-based IO model: the program entry point receives a `world` record that contains sub-records like `io` and `process`. By passing only the capabilities a function needs, you restrict what it can do. The compiler targets C and emits code suitable for `gcc` or `clang`, which makes Milang programs portable and fast.
+Milang uses an explicit capability-based IO model: the program entry point receives a `world` record that contains sub-records like `io` and `process`. By passing only the capabilities a function needs, you restrict what it can do. The compiler targets C and emits code suitable for `gcc` or `clang`, which makes Milang programs portable and fast. The same programs also run in browsers and node (`--target web`, through Emscripten), or directly in the compiler's interpreter (`milang run --interpret`), which needs no C compiler.
 
-The repository contains focused examples covering language features referenced throughout this guide.
+To try it, start `milang repl` (see [REPL](./guides/repl.md)), or run the examples in this book: each one marked with a ▶ button runs in your browser, where you can edit it first.
 
 ## Quick Example
 
@@ -36,8 +36,9 @@ main world =
 
 ## How It Compiles
 
-```bash
+```text
 milang source -> parse -> import resolution -> partial evaluation -> C codegen -> gcc
+                                                                  \-> interpreter (run --interpret, the REPL)
 ```
 
 The partial evaluator is the heart of milang: it reduces all compile-time-known expressions to values, leaving only runtime-dependent code in the output. This means zero runtime overhead for abstractions that are fully known at compile time.
