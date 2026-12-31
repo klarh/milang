@@ -1,105 +1,127 @@
 # REPL
 
-The milang REPL (Read-Eval-Print Loop) lets you evaluate expressions and define bindings interactively.
+The milang REPL (Read-Eval-Print Loop) runs code as you type it: expressions
+show their values, definitions are kept for what you type next, and `world`
+is there for effects.
 
 ## Starting the REPL
 
 ```bash
-./milang repl
+milang repl
 ```
 
-You'll see a `λ>` prompt. Type any expression and press Enter to evaluate it:
+You'll see a `λ>` prompt. Type an expression and press Enter to see its
+value:
 
 ```text
 λ> 2 + 3
 5
 λ> "hello" + " " + "world"
 "hello world"
+λ> map (\x -> x * x) [1, 2, 3, 4, 5]
+[1, 4, 9, 16, 25]
 ```
 
-Type `:q` or press **Ctrl-D** to exit.
+Strings are shown quoted, so `"1"` and `1` look different. Type `:q` or
+press **Ctrl-D** to quit; **Ctrl-C** stops a computation that is taking too
+long, and keeps the session. The arrow keys recall earlier lines, also from
+earlier sessions (kept in `~/.milang_history`).
 
-## Defining Bindings
+## Definitions
 
-Bindings persist across inputs, so you can build up definitions incrementally:
+Definitions are kept for the inputs after them. A definition shows nothing;
+type the name to see its value:
 
 ```text
 λ> double x = x * 2
-double = (\x -> (x * 2))
-λ> double 21
-42
 λ> quadruple x = double (double x)
-quadruple = (\x -> (double (double x)))
 λ> quadruple 5
 20
 ```
 
-## Single-line Input
-
-The REPL reads one line at a time. Each binding must fit on a single line. Use semicolons to separate alternatives within a `->` pattern match:
-
-```text
-λ> area s = s -> Circle = 3.14 * s.radius * s.radius; Rect = s.width * s.height
-```
-
-Multi-line indented definitions must be written in a `.mi` file and loaded via `milang run`.
-
-## Prelude Functions
-
-All standard prelude functions are available immediately — no imports needed:
+The session is a block, as a function's body is, and follows the same rules
+(see [Scopes](../language/scopes.md)). A value defined again is the new one
+from then on, and its own right-hand side sees the one before. A function
+defined earlier keeps the value it saw:
 
 ```text
-λ> map (\x = x * x) [1, 2, 3, 4, 5]
-Cons (head = 1, tail = Cons (head = 4, tail = ...))
-λ> filter (\x = x > 3) [1, 2, 3, 4, 5]
-Cons (head = 4, tail = Cons (head = 5, tail = Nil ()))
-λ> fold (\acc x = acc + x) 0 [1, 2, 3]
-6
-λ> len [10, 20, 30]
-3
+λ> x = 3
+λ> f y = y * x
+λ> x = x + 1
+λ> x
+4
+λ> f 5
+15
 ```
 
-> **Note:** Lists are displayed as raw `Cons`/`Nil` record expressions — the REPL shows the partially-evaluated AST, not a pretty-printed representation.
+A function's definitions are one function: a second `->` match without a
+catch-all extends the first, and any other second definition replaces it,
+which the REPL warns of.
 
-## Type Annotations
+## Definitions over several lines
 
-You can add type annotations to bindings:
+A line ending in `=`, `->`, `\`, an operator or an open bracket starts an
+input of several lines, ended by an empty line:
 
 ```text
-λ> x :: Int
-λ> x = 42
-x = 42
+λ> area s = s ->
+..   Circle = 3.14 * s.r * s.r
+..   Rect = s.w * s.h
+..
+λ> Shape = {Circle r; Rect w h}
+λ> area (Rect (w = 2; h = 5))
+10
 ```
 
-The type is associated with the binding and checked when the value is defined.
+## Effects
 
-## Viewing Bindings
-
-Use `:env` to show all user-defined bindings (prelude bindings are hidden):
+The session is the body of a `main`, and `world` is its parameter: what a
+program's `main` may do, the REPL may do, with the capabilities passed
+explicitly in the same way.
 
 ```text
-λ> double x = x * 2
-double = (\x -> (x * 2))
-λ> :env
-double = (\x -> (x * 2))
+λ> world.io.println "hello"
+hello
+λ> line = world.io.readLine "name? "
+name? Ada
+λ> line
+Just (val = "Ada")
 ```
 
-## How It Works
+Each input runs once. What a definition computed is kept as its value, so
+`line` above is the line that was read, and reading it later reads nothing
+again. (A value that is not plain data, such as a record holding a function,
+is kept as written instead; when that would run an effect again, as for a
+function made from `world`, it is not kept, and the REPL says so.)
 
-Each REPL input is:
+## Imports
 
-1. Parsed as either a binding (namespace) or a bare expression
-2. Reduced using the same partial evaluator as `milang reduce`
-3. The reduced form is printed
+```text
+λ> l = import "std/list"
+λ> m = import "mymodule.mi"
+```
 
-New bindings extend the accumulated environment for all subsequent inputs. This is a **pure partial evaluator** — there is no C compilation or gcc invocation in the REPL. Residuals (expressions that cannot be further reduced) are printed as-is.
+Paths are relative to the directory the REPL was started in, as they are
+to a program's file.
 
-## Limitations
+## Commands
 
-- **No IO** — the REPL evaluates pure expressions only. There is no `world` value available, so `world.io.println` and similar IO operations cannot be used.
-- **No imports** — `import` declarations are not supported in the REPL.
-- **No multi-line input** — each input must fit on a single line. Write multi-line programs in `.mi` files.
-- **No command history** — the up/down arrow keys do not recall previous inputs.
-- **Raw list output** — lists are printed as `Cons`/`Nil` record expressions, not `[1, 2, 3]`.
+| Command | |
+|---|---|
+| `:env` | the names defined so far |
+| `:load FILE` | add a file's definitions (all but its `main`) |
+| `:reset` | forget all definitions |
+| `:help` | the commands |
+| `:q` | quit |
 
-For IO and imports, write a `.mi` file and use `milang run` instead.
+## How it works
+
+Each input is added to the session, and the session is compiled as a
+program's `main` is: the same parser, imports, type and capability checks
+and partial evaluator as `milang run --interpret`, then run by the
+interpreter. So what the REPL accepts, a program's `main` accepts, and the
+other way around; an input with an error is not added. Each value an input
+defines is kept as a constant afterwards (a literal of what it computed),
+which is how effects run once. A value too large to keep as a literal (more
+than about 20,000 parts) is kept as written and computed again when it is
+needed.

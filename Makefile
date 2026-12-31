@@ -39,6 +39,7 @@ test:
 	$(PYTHON) tests/doc_check.py -m ${MILANG}
 	$(PYTHON) tests/fmt_check.py -m ${MILANG}
 	$(PYTHON) tests/lsp_check.py -m ${MILANG}
+	$(PYTHON) tests/repl_check.py -m ${MILANG}
 	$(PYTHON) tests/web_check.py -m ${MILANG}
 
 # The tests compiled for the web (--target web: emcc and node), in each

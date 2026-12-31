@@ -4,7 +4,7 @@
 module Main where
 
 import System.Exit (exitFailure, exitWith, ExitCode(..))
-import System.IO (hPutStrLn, stderr, withFile, IOMode(..), stdout, hFlush, hSetBuffering, BufferMode(..), hFileSize, readFile', openFile)
+import System.IO (hSetEncoding, utf8, stdin, hPutStrLn, stderr, withFile, IOMode(..), stdout, hFlush, hSetBuffering, BufferMode(..), hFileSize, readFile', openFile)
 import System.Process (readProcessWithExitCode, createProcess, proc, waitForProcess, CreateProcess(delegate_ctlc, env, std_in, std_out, std_err), StdStream(..))
 import System.Directory (removeFile, doesFileExist, getCurrentDirectory, findExecutable, canonicalizePath, makeAbsolute,
                          getXdgDirectory, XdgDirectory(..), createDirectoryIfMissing, renameFile, listDirectory,
@@ -25,10 +25,10 @@ import Data.FileEmbed (embedDir)
 import qualified Data.Set as Set
 import qualified Data.Map.Strict as Map
 import Data.IORef
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, fromMaybe)
 import System.IO.Unsafe (unsafePerformIO, unsafeInterleaveIO)
-import Data.List (nub, isPrefixOf, isInfixOf, sort, sortOn, intercalate)
-import Control.Exception (catch, IOException, throwIO, evaluate)
+import Data.List (nub, isPrefixOf, isInfixOf, sort, sortOn, intercalate, stripPrefix)
+import Control.Exception (catch, IOException, throwIO, evaluate, AsyncException(..))
 import System.CPUTime (getCPUTime)
 import Numeric (showFFloat)
 import Data.Aeson.Encode.Pretty (encodePretty)
@@ -38,8 +38,11 @@ import Core.Syntax
 import Core.Parser (parseProgram, parseProgramWith, parseExpr)
 import Core.Lexer (Assoc(..), OpTable)
 import Text.Megaparsec (errorBundlePretty)
-import Core.Reduce (stripRuntime, orderProgram, ExplainEvent(..), setExplain, takeExplain, takeEvalFailures, takeEvalOverBudget, exprSize, primOperatorsToBinOps, reduce, reduceProgram, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, patVars, substExpr, isPrivateName, chainOpen, worldCapabilities, Target(..), Threads(..), targetWorld, builtinEnvFor, markReduced)
-import Core.Eval (runInterpreted)
+import Core.Reduce (stripRuntime, orderProgram, ExplainEvent(..), setExplain, valueToExpr, takeExplain, takeEvalFailures, takeEvalOverBudget, exprSize, primOperatorsToBinOps, reduce, reduceProgram, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, patVars, substExpr, isPrivateName, chainOpen, worldCapabilities, Target(..), Threads(..), targetWorld, builtinEnvFor, markReduced)
+import Core.Eval (runInterpreted, runMainValue, showValue, deepForce, reportError)
+import Core.Value (Value(..))
+import qualified System.Console.Haskeline as HL
+import Control.Monad.IO.Class (liftIO)
 import Core.Required (reflectLeftErrors)
 import Core.Stats (programStats, statsHeader)
 import Core.FFIBridge (ffiHooks)
@@ -435,7 +438,7 @@ main = do
                          [ ["--no-cache" | nc], ["--no-ffi" | optNoFfi gopts]
                          , ["--no-remote-ffi" | optNoRemoteFfi gopts]
                          , maybe [] (\c -> ["--cc", c]) (optCC gopts) ] }
-    CmdRepl         -> cmdRepl
+    CmdRepl         -> cmdRepl cc nc
 
 -- | milang doc: Markdown for one module, from its source alone (no
 -- imports are resolved, so it works on any module, including C FFI ones).
@@ -2661,66 +2664,255 @@ pruneBinaryCache dir = do
           (take (length dated - 256) (sortOn fst old))
 
 -- ── REPL ─────────────────────────────────────────────────────────
+--
+-- The session is the body of a main: each input is added to it, and the
+-- whole of it is compiled and run as a program is, so a value defined
+-- again is the new one from there on, a function's definitions are one
+-- function, and world is main's parameter. What an input computed is kept
+-- as its result: a value's definition is replaced by a constant (the value
+-- as a literal, a hidden top-level binding), so its effects are not run
+-- again; a statement is run once and dropped.
 
-cmdRepl :: IO ()
-cmdRepl = do
+-- | A part of the session: one definition or statement, as written
+data Chunk = Chunk
+  { chLines :: [T.Text]          -- ^ its lines, from column 0
+  , chKind  :: ChunkKind
+  , chFree  :: Set.Set T.Text    -- ^ the names it uses
+  }
+
+data ChunkKind
+  = KValue T.Text       -- ^ a value (no parameters, not a function)
+  | KStmt Bool          -- ^ a statement (True: a direct call of world.…)
+  | KOther [T.Text]     -- ^ a function, a type, a doc, ... (the names)
+
+data Repl = Repl
+  { rpChunks :: [Chunk]
+  , rpConsts :: [(T.Text, Expr)]   -- ^ __repl_N = a value, as a literal
+  , rpNext   :: Int
+  }
+
+cmdRepl :: String -> Bool -> IO ()
+cmdRepl cc nc = do
+  -- (the prompt is a λ, and what is typed may be any text: not the
+  -- locale's encoding, which on Windows has no λ)
+  mapM_ (`hSetEncoding` utf8) [stdin, stdout, stderr]
   hSetBuffering stdout LineBuffering
-  putStrLn "milang REPL (type :q to quit, :env to show bindings)"
-  -- Bootstrap with prelude
-  let preludeNS = Namespace preludeBindings
-      (preludeEnv, _, _) = reduceWithEnv builtinEnv preludeNS
-  replLoop preludeEnv
+  putStrLn "milang REPL: :help for commands, :q to quit"
+  home <- lookupEnv "HOME"
+  let settings = (HL.defaultSettings :: HL.Settings IO)
+        { HL.historyFile = (</> ".milang_history") <$> home }
+  HL.runInputT settings (replLoop cc nc (Repl [] [] 0))
+    `catch` (\(ec :: ExitCode) -> exitWith ec)
 
-replLoop :: Env -> IO ()
-replLoop env = do
-  putStr "λ> "
-  hFlush stdout
-  mLine <- (Just <$> getLine) `catch` (\(_ :: IOException) -> pure Nothing)
-  case mLine of
-    Nothing -> putStrLn "" -- EOF
-    Just line
-      | line == ":q" || line == ":quit" -> pure ()
-      | line == ":env" -> do
-          let binds = Map.toAscList (envMap env)
-              userBinds = filter (\(k,_) -> not (Set.member k preludeNames)) binds
-          mapM_ (\(k,v) -> putStrLn $ T.unpack k ++ " = " ++ prettyExpr 0 v) userBinds
-          replLoop env
-      | T.null (T.strip (T.pack line)) -> replLoop env
+replLoop :: String -> Bool -> Repl -> HL.InputT IO ()
+replLoop cc nc st = do
+  mInput <- readInput
+  case mInput of
+    Nothing -> pure ()
+    Just input
+      | cmd `elem` [":q", ":quit"] -> pure ()
+      | cmd `elem` [":h", ":help"] -> HL.outputStr replHelp >> replLoop cc nc st
+      | cmd == ":reset" -> replLoop cc nc (Repl [] [] 0)
+      | cmd == ":env" -> do
+          HL.outputStr (unlines (sessionNames st))
+          replLoop cc nc st
+      | cmd == ":load" -> do
+          let file = T.unpack (T.strip rest)
+          ok <- liftIO (doesFileExist file)
+          if not ok then HL.outputStrLn ("no file " ++ file) >> replLoop cc nc st else do
+            src <- liftIO (TIO.readFile file)
+            -- (its definitions, without its main)
+            let cs = [ c | c <- splitChunks (T.lines src), not ("main " `T.isPrefixOf` T.unwords (take 1 c)) ]
+            st' <- liftIO (replInput cc nc st (concat cs))
+            replLoop cc nc st'
+      | ":" `T.isPrefixOf` cmd -> HL.outputStrLn ("unknown command " ++ T.unpack cmd ++ " (:help lists them)") >> replLoop cc nc st
+      | all (T.null . T.strip) input -> replLoop cc nc st
       | otherwise -> do
-          let src = T.pack line
-          -- Try as bindings (namespace) first, then as expression
-          case parseProgram "<repl>" src of
-            Right ns@(Namespace _) -> do
-              let (env', reduced, ws) = reduceWithEnv env ns
-              printWarnings "<repl>" ws
-              -- Print any value bindings that were just defined
-              case reduced of
-                Namespace bs -> mapM_ (\b ->
-                  when (bindDomain b == Value && bindName b /= "_") $
-                    putStrLn $ T.unpack (bindName b) ++ " = " ++ prettyExpr 0 (bindBody b)
-                  ) bs
-                _ -> pure ()
-              replLoop env'
-            _ -> case parseExpr "<repl>" src of
-              Right expr -> do
-                let (_, result, ws) = reduceWithEnv env expr
-                printWarnings "<repl>" ws
-                putStrLn (prettyExpr 0 result)
-                replLoop env
-              Left err -> do
-                hPutStrLn stderr $ errorBundlePretty err
-                replLoop env
+          st' <- liftIO (replInput cc nc st input `catch` \(e :: AsyncException) -> case e of
+                   UserInterrupt -> hFlush stdout >> hPutStrLn stderr "interrupted" >> pure st
+                   _ -> throwIO e)
+          replLoop cc nc st'
+      where
+        (cmd, rest) = T.breakOn " " (T.strip (T.unlines input))
+  where
+    -- (a line ending in =, ->, \, an operator or an open bracket goes on:
+    -- the input is then all lines up to an empty one)
+    readInput = do
+      m <- HL.getInputLine "λ> "
+      case m of
+        Nothing -> pure Nothing
+        Just l | continues (T.pack l) -> Just . (T.pack l :) <$> more
+               | otherwise -> pure (Just [T.pack l])
+    more = do
+      m <- HL.getInputLine ".. "
+      case m of
+        Just l | not (T.null (T.strip (T.pack l))) -> (T.pack l :) <$> more
+        _ -> pure []
+    continues l =
+      let t = T.stripEnd l
+          opens = T.count "(" t + T.count "[" t + T.count "{" t
+          closes = T.count ")" t + T.count "]" t + T.count "}" t
+      in not (":" `T.isPrefixOf` T.strip t)
+         && (any (`T.isSuffixOf` t) ["=", "->", "\\", "(", "[", "{", ",", "+", "-", "*", "/", "|>", "&&", "||"] || opens > closes)
 
-printWarnings :: String -> [Warning] -> IO ()
-printWarnings file ws = do
-  let userWarns = filter (not . isPreludeWarning) ws
-      fmtWarn (TypeWarning pos name msg) =
-        (pos, T.unpack name ++ ": " ++ T.unpack msg)
-      fmtWarn (TraitWarning pos name msg) =
-        (pos, T.unpack name ++ ": " ++ T.unpack msg)
-      fmtWarn (GeneralWarning pos msg) = (pos, T.unpack msg)
-      msgs = dedupByLine (map fmtWarn userWarns)
-  mapM_ (\(pos, msg) -> hPutStrLn stderr $ "warning: " ++ fmtLoc file pos ++ ": " ++ msg) msgs
+replHelp :: String
+replHelp = unlines
+  [ "Type an expression to see its value, or definitions to add them. world is"
+  , "main's parameter: world.io.println \"hi\" prints. A line ending in =, ->"
+  , "or an open bracket starts a definition of several lines, ended by an"
+  , "empty line. A value defined again is the new one from then on."
+  , "  :env          the names defined"
+  , "  :load FILE    add a file's definitions (not its main)"
+  , "  :reset        forget them all"
+  , "  :q            quit" ]
+
+-- | The names the session defines, as written
+sessionNames :: Repl -> [String]
+sessionNames st = nub [ T.unpack n | c <- rpChunks st, n <- case chKind c of
+                                       KValue v -> [v]
+                                       KOther ns -> ns
+                                       KStmt _ -> [] ]
+
+-- | Lines split where a line starts at column 0 (after the indentation
+-- they all share is taken off)
+splitChunks :: [T.Text] -> [[T.Text]]
+splitChunks ls0 =
+  let ind l = T.length (T.takeWhile (== ' ') l)
+      common = case [ ind l | l <- ls0, not (T.null (T.strip l)) ] of
+        [] -> 0
+        is -> minimum is
+      ls = map (T.drop common) ls0
+      go acc [] = reverse (map reverse acc)
+      go acc (l : r)
+        | T.null (T.strip l) || "--" `T.isPrefixOf` T.strip l = case acc of
+            (c : cs) -> go ((l : c) : cs) r
+            [] -> go acc r
+        | ind l == 0 = go ([l] : acc) r
+        | otherwise = case acc of
+            (c : cs) -> go ((l : c) : cs) r
+            [] -> go [[l]] r
+  in filter (any (\l -> not (T.null (T.strip l)) && not ("--" `T.isPrefixOf` T.strip l))) (go [] ls)
+
+-- | Lines as main's block
+asBlock :: [[T.Text]] -> T.Text
+asBlock cs = T.unlines ("main world =" : [ "  " <> l | c <- cs, l <- c ])
+
+-- | What a chunk is, from the block it parses to; or its syntax error
+classify :: [T.Text] -> Either String Chunk
+classify ls = case parseProgram "<repl>" (asBlock [ls]) of
+  Left err -> Left (errorBundlePretty err)
+  Right (Namespace [b]) | With _ kids <- bindBody b ->
+    let named = [ k | k <- kids, not ("_stmt_" `T.isPrefixOf` bindName k) ]
+        free = Set.unions [ exprFreeVars (bindBody k) `Set.difference` Set.fromList (bindParams k) | k <- kids ]
+    in Right $ Chunk ls (case kids of
+      [k] | "_stmt_" `T.isPrefixOf` bindName k -> KStmt (worldCall (bindBody k))
+      [k] | bindDomain k == Value, null (bindParams k), not (isLam (bindBody k)), bindName k /= "_" -> KValue (written (bindName k))
+      _ -> KOther (nub (map (written . bindName) named))) free
+  Right _ -> Right (Chunk ls (KOther []) Set.empty)
+  where
+    -- (x = x + 1 alone refers to an x outside: the parser names it
+    -- __outerN_x, and the x it uses x)
+    written n = case T.stripPrefix "__outer" n of
+      Just r | (ds, r') <- T.span isDigit r, not (T.null ds), Just x <- T.stripPrefix "_" r' -> x
+      _ -> n
+    isLam (Lam _ _) = True
+    isLam _ = False
+    worldCall e = case e of
+      App f _ -> worldCall f
+      FieldAccess x _ -> rooted x
+      _ -> False
+    rooted e = case e of
+      Name "world" -> True
+      FieldAccess x _ -> rooted x
+      _ -> False
+
+-- | One input: compiled and run with the session before it; the session
+-- after it (as it was, when it fails)
+replInput :: String -> Bool -> Repl -> [T.Text] -> IO Repl
+replInput cc nc st input =
+  case mapM classify (splitChunks input) of
+    Left err -> hPutStrLn stderr err >> pure st
+    Right new -> do
+      cwd <- getCurrentDirectory
+      let file = cwd </> "<repl>"
+          -- (the input's values, and its last statement's value, given
+          -- back by main as a record)
+          values = [ n | Chunk _ (KValue n) _ <- new ]
+          (body, shown) = case reverse new of
+            (Chunk ls (KStmt direct) _ : before) ->
+              (map chLines (reverse before) ++ [("__repl_it =" : map ("  " <>) ls)], not direct)
+            _ -> (map chLines new, False)
+          result = [ "(" <> T.intercalate "; " (["__repl_r_it = __repl_it" | shown]
+                       ++ [ "__repl_r" <> T.pack (show i) <> " = " <> n | (i, n) <- zip [0 :: Int ..] values ]) <> ")"
+                   | shown || not (null values) ]
+          old = map chLines (rpChunks st)
+          src = asBlock (old ++ body ++ [ result | not (null result) ])
+          firstLine = 2 + length (concat old)
+          lastLine = firstLine + length (concat body) - 1
+          inInput (Just p, _) = srcLine p >= firstLine && srcLine p <= lastLine
+          inInput _ = False
+          -- (the session is main's body: "main: " says nothing here)
+          -- (nor are its line numbers, of the program the session is
+          -- compiled as)
+          tell kind (_, msg) = hPutStrLn stderr (kind ++ ": " ++ T.unpack (unLine (T.pack (fromMaybe msg (stripPrefix "main: " msg)))))
+          unLine t = case T.breakOn " on line " t of
+            (a, b) | not (T.null b), (ds, r) <- T.span isDigit (T.drop 9 b), not (T.null ds) -> a <> " earlier" <> unLine r
+                   | otherwise -> t
+      case parseProgram file src of
+        Left err -> hPutStrLn stderr (errorBundlePretty err) >> pure st
+        Right (Namespace bs) -> do
+          let consts = [ Binding Value n [] e Nothing | (n, e) <- rpConsts st ]
+          resolved <- resolveAndPin cc nc False (Just src) file (Namespace (consts ++ bs))
+          case resolved of
+            Left err -> hPutStrLn stderr err >> pure st
+            Right (ast, li, _) -> do
+              let (msgs, warns, reduced) = checkResolved file ast
+              mapM_ (tell "warning") (filter inInput warns)
+              _ <- evaluate (exprSize reduced)
+              _ <- takeEvalFailures
+              _ <- takeEvalOverBudget
+              if not (null msgs) then mapM_ (tell "error") msgs >> pure st else do
+                let stripped = optimize (stripDeepModules 3 (pruneModules reduced))
+                ffi <- ffiHooks cc (("-I" ++ cwd) : linkArgs li) stripped
+                r <- runMainValue ffi ["<repl>"] stripped
+                case r of
+                  Left ex -> reportError ex >> pure st
+                  Right v -> do
+                    let field n = case v of
+                          VRec _ fs -> lookup n fs
+                          _ -> Nothing
+                    when shown $ forM_ (field "__repl_r_it") $ \it -> showValue it >>= TIO.putStrLn
+                    keep st new [ (n, field ("__repl_r" <> T.pack (show i))) | (i, n) <- zip [0 :: Int ..] values ]
+        Right _ -> pure st
+
+-- | The session with an input that ran: its statements dropped, its values
+-- kept as constants (or as written, when they are not plain data and use
+-- no effect)
+keep :: Repl -> [Chunk] -> [(T.Text, Maybe Value)] -> IO Repl
+keep st new vals = go st (filter (not . isStmt) new) (Map.fromList vals)
+  where
+    isStmt c = case chKind c of { KStmt _ -> True; _ -> False }
+    -- (a part using world, or a part that uses it)
+    worldly prior c = "world" `Set.member` chFree c
+      || not (Set.null (chFree c `Set.intersection` Set.fromList (concatMap defined (filter (worldly []) prior))))
+    defined c = case chKind c of
+      KValue n -> [n]
+      KOther ns -> ns
+      KStmt _ -> []
+    go s [] _ = pure s
+    go s (c : cs) m = case chKind c of
+      KValue n | Just (Just v) <- Map.lookup n m -> do
+        fv <- deepForce v
+        case valueToExpr fv of
+          Just e | exprSize e < 20000 -> do
+            let k = "__repl_" <> T.pack (show (rpNext s))
+                c' = c { chLines = [n <> " = " <> k], chFree = Set.singleton k }
+            go s { rpChunks = rpChunks s ++ [c'], rpConsts = rpConsts s ++ [(k, e)], rpNext = rpNext s + 1 } cs m
+          _ | worldly (rpChunks s) c -> do
+                hPutStrLn stderr (T.unpack n ++ ": not kept: its value is not plain data (or too large to keep), and it was made with world, whose effects are not run again")
+                go s cs m
+            | otherwise -> go s { rpChunks = rpChunks s ++ [c] } cs m
+      _ -> go s { rpChunks = rpChunks s ++ [c] } cs m
 
 -- | Whether --explain was given (see explainReport)
 {-# NOINLINE explainRef #-}
