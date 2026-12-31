@@ -565,7 +565,7 @@ nExprToC0 st (Lam param body) = do
       let nCaptures = length capturedFvs
       addTopDef st $ unlines
         [ "typedef struct {"
-        , unlines [ "  MiVal " ++ sanitizeName fv ++ ";" | fv <- capturedFvs ]
+        , unlines [ "  MiVal " ++ cVarName fv ++ ";" | fv <- capturedFvs ]
         , "} " ++ envTypeName ++ ";"
         , ""
         ]
@@ -575,7 +575,7 @@ nExprToC0 st (Lam param body) = do
           innerScope = Map.fromList $
             (param, "_arg") :
             [(realName, "_arg") | realName /= param] ++
-            [ (fv, "_env->" ++ sanitizeName fv) | fv <- capturedFvs ] ++
+            [ (fv, "_env->" ++ cVarName fv) | fv <- capturedFvs ] ++
             [(sn, cVarName sn) | sn <- selfFvs]
           -- Clear self-names and forward-decls so inner lambdas capture normally
           scoped = withScope st innerScope
@@ -607,7 +607,7 @@ nExprToC0 st (Lam param body) = do
         then do
           -- No deferred captures: emit inline as before
           let envAlloc = "({ " ++ envTypeName ++ " *_e = mi_nenv_alloc(sizeof(" ++ envTypeName ++ ")); " ++
-                concatMap (\fv -> "_e->" ++ sanitizeName fv ++ " = " ++
+                concatMap (\fv -> "_e->" ++ cVarName fv ++ " = " ++
                            maybe (cVarName fv) id (Map.lookup fv (ncgScope st)) ++ "; ")
                   capturedFvs ++
                 "mi_native_env_n(" ++ fnName ++ ", _e, " ++ show nCaptures ++ "); })"
@@ -615,14 +615,14 @@ nExprToC0 st (Lam param body) = do
         else do
           -- Some captures are forward-declared: skip them inline, record patches
           let envAlloc = "({ " ++ envTypeName ++ " *_e = mi_nenv_alloc(sizeof(" ++ envTypeName ++ ")); " ++
-                concatMap (\fv -> "_e->" ++ sanitizeName fv ++ " = " ++
+                concatMap (\fv -> "_e->" ++ cVarName fv ++ " = " ++
                            maybe (cVarName fv) id (Map.lookup fv (ncgScope st)) ++ "; ")
                   immediateFvs ++
                 "mi_native_env_n(" ++ fnName ++ ", _e, " ++ show nCaptures ++ "); })"
               -- Backpatch via MiVal's env pointer: ((envType *)cvar.as.native.env)->field = value;
               patches = map (\fv ->
                 let val = maybe (cVarName fv) id (Map.lookup fv (ncgScope st))
-                in (envTypeName, sanitizeName fv, val))
+                in (envTypeName, cVarName fv, val))
                 deferredFvs
           modifyIORef (ncgEnvPatches st) (patches ++)
           pure envAlloc
@@ -829,12 +829,12 @@ nExprToC0 st (Thunk body) = do
       pure $ "((MiVal){.type = MI_THUNK, .as.native = {" ++ fnName ++ ", NULL, 0}})"
     else do
       registered <- readIORef (ncgFlatFns st)
-      let innerScope = Map.fromList [(fv, "_env->" ++ sanitizeName fv) | fv <- capturedFvs]
+      let innerScope = Map.fromList [(fv, "_env->" ++ cVarName fv) | fv <- capturedFvs]
           bodyScope = keepFlat st registered capturedFvs (withScope st innerScope)
       bodyC <- nExprToC bodyScope body
       addTopDef st $ unlines $
         [ "typedef struct {"
-        ] ++ ["  MiVal " ++ sanitizeName fv ++ ";" | fv <- capturedFvs] ++
+        ] ++ ["  MiVal " ++ cVarName fv ++ ";" | fv <- capturedFvs] ++
         [ "} " ++ envTypeName ++ ";"
         , ""
         , "static MiVal " ++ fnName ++ "(MiVal _arg, void *_env_raw) {"
@@ -848,7 +848,7 @@ nExprToC0 st (Thunk body) = do
       let nCaptures = length capturedFvs
       pure $ "({ " ++ envTypeName ++ " *_te = mi_nenv_alloc(sizeof(" ++ envTypeName ++ ")); " ++
              concatMap (\fv ->
-               "_te->" ++ sanitizeName fv ++ " = " ++
+               "_te->" ++ cVarName fv ++ " = " ++
                maybe (cVarName fv) id (Map.lookup fv (ncgScope st)) ++ "; ") capturedFvs ++
              "(MiVal){.type = MI_THUNK, .as.native = {" ++ fnName ++ ", _te, " ++ show nCaptures ++ "}}; })"
 
@@ -1206,7 +1206,7 @@ emitFlatFnNew st topLevel name allParams innerBody cacheKey = do
   registered <- readIORef (ncgFlatFns st)
   let paramScope = Map.fromList (zip allParams paramCVars)
       captureScope = if null capturedNames then Map.empty
-                     else Map.fromList [(fv, "_env->" ++ sanitizeName fv) | fv <- capturedNames]
+                     else Map.fromList [(fv, "_env->" ++ cVarName fv) | fv <- capturedNames]
       scoped = keepFlat st registered (filter (`notElem` allParams) capturedNames)
                  (withScope st (Map.union paramScope captureScope))
       bodyScope = scoped
@@ -1222,7 +1222,7 @@ emitFlatFnNew st topLevel name allParams innerBody cacheKey = do
   when (not (null capturedNames)) $
     addTopDef st $ unlines
       [ "typedef struct {"
-      , unlines ["  MiVal " ++ sanitizeName fv ++ ";" | fv <- capturedNames]
+      , unlines ["  MiVal " ++ cVarName fv ++ ";" | fv <- capturedNames]
       , "} " ++ envTypeName ++ ";"
       , ""
       ]
