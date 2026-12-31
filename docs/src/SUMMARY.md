@@ -1,6 +1,7 @@
 # Summary
 
 [Introduction](./introduction.md)
+[Try milang](./try.md)
 
 # Getting Started
 

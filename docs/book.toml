@@ -10,6 +10,9 @@ build-dir = "../docs-out"
 [output.html]
 default-theme = "light"
 preferred-dark-theme = "ayu"
+# (the examples' run buttons: see milang-run.js)
+additional-js = ["milang-run.js"]
+additional-css = ["milang-run.css"]
 
 [preprocessor.milang]
 command = "python3 mdbook-milang.py"

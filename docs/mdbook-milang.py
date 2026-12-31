@@ -69,6 +69,13 @@ def process_chapter(content: str) -> str:
     return FENCE_RE.sub(replace_block, content)
 
 
+# For the html renderer, the code is marked runnable and its output as the
+# output (milang-run.js: a button runs the code in the page, which may be
+# edited first, and shows what it gives in the output's place)
+CODE_FENCE = "```milang"
+OUTPUT_FENCE = "```"
+
+
 def process_book(book: dict) -> dict:
     # Collect all (chapter, match) pairs for parallel execution
     tasks = []
@@ -102,7 +109,7 @@ def process_book(book: dict) -> dict:
                 def replace_block(m, _results=results):
                     code = m.group(1)
                     output = _results.get(code, "-- (no output)")
-                    return f"```milang\n{code}```\n```\n{output}\n```"
+                    return f"{CODE_FENCE}\n{code}```\n{OUTPUT_FENCE}\n{output}\n```"
                 ch["content"] = FENCE_RE.sub(replace_block, ch["content"])
                 if ch.get("sub_items"):
                     walk(ch["sub_items"])
@@ -118,6 +125,9 @@ def main():
 
     # Read context + book from stdin
     context, book = json.load(sys.stdin)
+    global CODE_FENCE, OUTPUT_FENCE
+    if context.get("renderer") == "html":
+        CODE_FENCE, OUTPUT_FENCE = "```milang,runnable", "```text,output"
     book = process_book(book)
     json.dump(book, sys.stdout)
 
