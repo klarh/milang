@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>milang REPL</title>
+<style>
+  :root {
+    --bg: #fbfaf7; --fg: #22201c; --muted: #77736a; --line: #e4e0d6;
+    --value: #1f5f8b; --err: #a8322d; --warn: #8a6a00; --accent: #3d6b4f;
+    --panel: #ffffff; --code: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #17181a; --fg: #e6e3dc; --muted: #8d8a83; --line: #2c2e31;
+      --value: #8cc4ec; --err: #f08b84; --warn: #e3c35a; --accent: #8fc7a2; --panel: #1e2022;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+         font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 52rem; margin: 0 auto; padding: 2rem 1.25rem 3rem; }
+  header h1 { font-size: 1.35rem; margin: 0 0 .25rem; letter-spacing: -.01em; }
+  header p { margin: 0 0 1.25rem; color: var(--muted); max-width: 40rem; }
+  .term { background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+          overflow: hidden; display: flex; flex-direction: column; min-height: 26rem; }
+  #out { flex: 1; padding: 1rem 1.1rem .25rem; font: 14px/1.55 var(--code);
+         white-space: pre-wrap; overflow-wrap: anywhere; overflow-y: auto; max-height: 60vh; }
+  #out .in { color: var(--muted); }
+  #out .in::before { content: "λ> "; color: var(--accent); }
+  #out .in.more::before { content: ".. "; }
+  #out .val { color: var(--value); }
+  #out .err { color: var(--err); }
+  #out .warn { color: var(--warn); }
+  #out .note { color: var(--muted); font-style: italic; }
+  .prompt { display: flex; align-items: flex-start; gap: .5rem; padding: .5rem 1.1rem .9rem;
+            border-top: 1px solid var(--line); }
+  .prompt span { font: 14px/1.55 var(--code); color: var(--accent); padding-top: .35rem; }
+  textarea { flex: 1; resize: none; border: 0; outline: none; background: transparent;
+             color: var(--fg); font: 14px/1.55 var(--code); padding: .35rem 0; min-height: 1.6em; }
+  textarea:disabled { opacity: .5; }
+  .examples { display: flex; flex-wrap: wrap; gap: .5rem; margin: 1rem 0 0; align-items: center; }
+  .examples span { color: var(--muted); font-size: .9rem; margin-right: .25rem; }
+  .examples button { font: 13px var(--code); color: var(--fg); background: var(--panel);
+                     border: 1px solid var(--line); border-radius: 6px; padding: .3rem .6rem; cursor: pointer; }
+  .examples button:hover { border-color: var(--accent); }
+  footer { margin-top: 1.25rem; color: var(--muted); font-size: .9rem; }
+  footer code { font-family: var(--code); font-size: .85em; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>milang REPL</h1>
+    <p>The milang compiler, running in your browser. Type an expression to see its
+    value, or definitions to keep them. <code>world</code> is here as it is to a
+    page's program: <code>world.io.println</code> prints.</p>
+  </header>
+  <div class="term">
+    <div id="out" aria-live="polite"></div>
+    <div class="prompt">
+      <span>λ&gt;</span>
+      <textarea id="in" rows="1" spellcheck="false" autocapitalize="off" autocomplete="off"
+                aria-label="milang input" disabled placeholder="loading the compiler…"></textarea>
+    </div>
+  </div>
+  <div class="examples" id="examples">
+    <span>Try:</span>
+  </div>
+  <footer>
+    Enter runs; Shift+Enter, or a line ending in <code>=</code>, <code>-&gt;</code> or an
+    open bracket, goes on to another line (an empty line then runs it).
+    ↑ and ↓ recall earlier inputs. <code>:env</code> lists the names defined,
+    <code>:reset</code> forgets them.
+  </footer>
+</main>
+<script type="module">
+import { createRepl } from './milang-repl.mjs';
+
+const out = document.getElementById('out');
+const input = document.getElementById('in');
+const examples = [
+  'map (\\x -> x * x) (range 1 11)',
+  'fact n = if (n <= 1) 1 (n * fact (n - 1))',
+  'fact 30',
+  'world.io.println "hello from milang"',
+  'm = import "std/math"',
+  'm.sqrt 2.0',
+  'area s = s ->\n  Circle = 3.14159 * s.r * s.r\n  Rect = s.w * s.h\n',
+  'Shape = {Circle r; Rect w h}',
+  '[area (Circle 1.0), area (Rect (w = 2.0; h = 3.0))]',
+];
+
+function show(text, cls) {
+  const div = document.createElement('div');
+  div.className = cls;
+  div.textContent = text;
+  out.appendChild(div);
+  out.scrollTop = out.scrollHeight;
+}
+function echo(text) {
+  text.split('\n').forEach((l, i) => show(l, i ? 'in more' : 'in'));
+}
+// (stdout: values and what the program prints; stderr: errors, warnings)
+let pending = { out: '', err: '' };
+const flush = () => {
+  if (pending.out) show(pending.out.replace(/\n$/, ''), 'val');
+  for (const l of pending.err.split('\n').filter(Boolean)) {
+    show(l, l.startsWith('warning') ? 'warn' : 'err');
+  }
+  pending = { out: '', err: '' };
+};
+
+const history = [];
+let hpos = 0;
+async function run(text, repl) {
+  echo(text.replace(/\n+$/, ''));
+  history.push(text); hpos = history.length;
+  input.disabled = true;
+  await repl.eval(text);
+  flush();
+  input.disabled = false;
+  input.focus();
+}
+// (a line that goes on, as the native REPL decides it)
+function continues(line) {
+  const t = line.trimEnd();
+  const opens = (t.match(/[([{]/g) || []).length, closes = (t.match(/[)\]}]/g) || []).length;
+  return !t.trim().startsWith(':') &&
+    (/(=|->|\\|\(|\[|\{|,|\+|-|\*|\/|\|>|&&|\|\|)$/.test(t) || opens > closes);
+}
+function resize() { input.style.height = 'auto'; input.style.height = input.scrollHeight + 'px'; }
+
+show('loading the compiler…', 'note');
+try {
+  const repl = await createRepl({
+    stdout: (s) => { pending.out += s; },
+    stderr: (s) => { pending.err += s; },
+  });
+  out.lastChild.textContent = 'milang REPL: :help for commands';
+  input.disabled = false;
+  input.placeholder = 'an expression or a definition';
+  input.focus();
+
+  for (const ex of examples) {
+    const b = document.createElement('button');
+    b.textContent = ex.split('\n')[0] + (ex.includes('\n') ? ' …' : '');
+    b.title = ex;
+    b.addEventListener('click', () => run(ex, repl));
+    document.getElementById('examples').appendChild(b);
+  }
+
+  input.addEventListener('input', resize);
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      const text = input.value;
+      const lines = text.split('\n');
+      const multi = lines.length > 1 || continues(lines[0]);
+      // (several lines: an empty last line runs them)
+      if (multi && lines[lines.length - 1].trim() !== '') return;
+      e.preventDefault();
+      if (!text.trim()) return;
+      input.value = ''; resize();
+      run(text, repl);
+    } else if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !input.value.includes('\n')) {
+      e.preventDefault();
+      hpos = Math.max(0, Math.min(history.length, hpos + (e.key === 'ArrowUp' ? -1 : 1)));
+      input.value = history[hpos] || ''; resize();
+    }
+  });
+} catch (e) {
+  out.lastChild.textContent = 'the compiler could not be loaded: ' + e;
+  out.lastChild.className = 'err';
+}
+</script>
+</body>
+</html>
