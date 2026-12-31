@@ -1,17 +1,23 @@
 # Installation
 
-Milang is built from source using the Haskell toolchain and compiles programs to C via `gcc`.
+Milang compiles programs to C and calls a C compiler (`gcc`, or `cc`,
+`clang`: `--cc` chooses) to build them. The compiler itself is a single
+executable.
 
 ## Pre-built Binaries
 
-Automated builds for Windows, macOS, and Linux (static) are available at:
-**<https://github.com/klarh/milang/actions/workflows/build.yml>**
+Each release has binaries for Linux (static, x86-64), macOS (arm64) and
+Windows (x86-64), with their SHA-256 sums:
+**<https://github.com/klarh/milang/releases/latest>**
 
-Download the artifact for your platform from any successful workflow run — no Haskell toolchain needed.
+Download the one for your platform, make it executable, and put it on your
+`PATH` as `milang`. No Haskell toolchain is needed; a C compiler is, to
+compile programs (`milang run --interpret` and `milang repl` run them
+without one).
 
-## Prerequisites
+## Building from Source
 
-You need three things installed:
+You need:
 
 | Tool | Minimum version | Purpose |
 |------|----------------|---------|
@@ -37,12 +43,10 @@ sudo pacman -S ghc cabal-install base-devel
 brew install ghc cabal-install gcc
 ```
 
-## Building from Source
-
 Clone the repository and build:
 
 ```bash
-git clone <repository>
+git clone https://github.com/klarh/milang.git
 cd milang
 make
 ```
@@ -88,4 +92,4 @@ Run the test suite to make sure the compiler is healthy:
 make test
 ```
 
-This compiles and runs every `.mi` file in the repository's test suite. A successful run prints something like `Passed: 60, Failed: 0`.
+This compiles and runs every `.mi` file in the repository's test suite, natively and in the interpreter, then this book's examples and the formatter, language server and REPL checks. A successful run ends with lines like `454 passed, 0 failed` and `repl: 0 failures`.

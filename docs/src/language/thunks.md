@@ -26,7 +26,7 @@ to prevent eager evaluation:
 
 ```milang
 -- Old style (still works, but no longer necessary):
-result = if (x > 5) (x * 2) (x * 3)
+result = if (x > 5) ~(x * 2) ~(x * 3)
 ```
 
 The `if` conditional quotes its branches implicitly; write conditionals like this: 

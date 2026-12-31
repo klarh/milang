@@ -170,7 +170,7 @@ v = {a = 1; b = a + 1}                     -- no final expression: (a = 1; b = 2
 
 IO uses capability-based design. `main` receives `world`:
 
-```milang,run
+```milang
 main world =
   world.io.println "hello"              -- print line
   world.io.print "no newline"           -- print without newline
@@ -194,7 +194,9 @@ main world =
   args = world.argv                     -- command-line args (list)
   val = world.getEnv "PATH"             -- Just value, or Nothing
   0
+```
 
+```milang,run
 -- Pass restricted capabilities to helpers
 greet io = io.println "hello"
 main world = greet world.io          -- only give IO, not process/fs
