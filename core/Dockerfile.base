@@ -5,7 +5,7 @@ FROM alpine:3.19 AS base
 # 1. Install system dependencies required by GHCup and for static linking
 RUN apk add --no-cache \
     curl gcc g++ git gmp-dev libc-dev libffi-dev make musl-dev \
-    ncurses-dev perl tar xz zlib-dev zlib-static
+    ncurses-dev ncurses-static perl tar xz zlib-dev zlib-static
 
 # 2. Install ONLY the GHCup management tool itself (non-interactive)
 ENV BOOTSTRAP_HASKELL_NONINTERACTIVE=1

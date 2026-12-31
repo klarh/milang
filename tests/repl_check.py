@@ -16,9 +16,10 @@ for inp in sorted(glob.glob('tests/repl/*.txt')):
     # (the prompts are written before each input is read: without a
     # terminal they run into what follows them)
     # (and where the locale has no λ, the prompt is ?>)
-    out = [l for l in re.sub(r'(?:λ|\?)> |\.\. ', '\n', r.stdout.decode('utf-8', 'replace')).split('\n')
+    out = [l for l in re.sub(r'(?:λ|\?)> |\.\. ', '\n', r.stdout.decode('utf-8', 'replace').replace('\r', '')).split('\n')
            if l.strip() and not l.startswith('milang REPL')]
-    err = [l for l in r.stderr.decode('utf-8', 'replace').split('\n') if l.strip()]
+    # (Windows ends lines with \r\n)
+    err = [l for l in r.stderr.decode('utf-8', 'replace').replace('\r', '').split('\n') if l.strip()]
     for name, got, path in [('stdout', out, base + '.out'), ('stderr', err, base + '.err')]:
         want = [l for l in open(path).read().split('\n') if l.strip()]
         if got != want:
