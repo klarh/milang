@@ -757,12 +757,22 @@ reflectErrors (Namespace bs) =
   [ (bindPos b, T.unpack (sourceName (bindName b)) ++ ": reflect needs a function known at compile time (a function defined by name, as at the top level, not a value computed at run time)")
   | b <- bs, bindDomain b `elem` [Value, Lazy]
   , maybe False (not . ("<" `isPrefixOf`) . srcFile) (bindPos b)
-  , unresolved Set.empty (foldr Lam (bindBody b) (bindParams b)) ]
+  , unresolved Set.empty (foldr Lam (bindBody b) (bindParams b)) ] ++
+  -- (reflectWith's own: its options, what its policy gave)
+  [ (bindPos b, T.unpack (sourceName (bindName b)) ++ ": " ++ T.unpack m)
+  | b <- bs, bindDomain b `elem` [Value, Lazy]
+  , maybe False (not . ("<" `isPrefixOf`) . srcFile) (bindPos b)
+  , m <- nub (withErrs (foldr Lam (bindBody b) (bindParams b))) ]
   where
+    withErrs e = case e of
+      Error m | "reflectWith:" `T.isPrefixOf` m -> [m]
+      _ -> concatMap withErrs (exprChildren e)
     unresolved ps e = case e of
       Error m -> "reflect needs" `T.isPrefixOf` m
       App (Builtin "reflect") (Name n) -> not (Set.member n ps)
       App (Builtin "reflect") _ -> True
+      App (App (Builtin "reflectWith") _) (Name n) -> not (Set.member n ps)
+      App (App (Builtin "reflectWith") _) _ -> True
       Lam p body -> unresolved (Set.insert p ps) body
       -- (a name a pattern binds comes from what is matched, as a
       -- parameter's does)

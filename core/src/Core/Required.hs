@@ -79,6 +79,8 @@ reflectsParam sc0 p = go sc0
     go sc e = case e of
       App (Builtin "reflect") (Name n) | n == p -> True
       App (Name r) (Name n) | n == p, r == "reflect", Map.notMember "reflect" sc -> True
+      App (App (Builtin "reflectWith") _) (Name n) | n == p -> True
+      App (App (Name r) _) (Name n) | n == p, r == "reflectWith", Map.notMember "reflectWith" sc -> True
       Lam q b | lamParamName q == p -> False
               | otherwise -> go (Map.insert (lamParamName q) Other sc) b
       With b bs | any ((== p) . bindName) bs -> False

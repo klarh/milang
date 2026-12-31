@@ -1,0 +1,6 @@
+g = import "lib/reflect_with_geom.mi"
+main world =
+  a = reflectWith (inline = \h -> 0; keep = 1) g.kernel
+  b = reflectWith (inline = \h -> h.name) g.kernel
+  c = reflectWith 3 g.kernel
+  world.io.println (toString [len (fieldNames a.defs), len (fieldNames b.defs), len (fieldNames c.defs)])

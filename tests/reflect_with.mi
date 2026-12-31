@@ -1,0 +1,42 @@
+-- reflectWith (inline = policy) f: reflect f, keeping as calls (their code
+-- in defs) the helpers the policy says not to inline
+g = import "lib/reflect_with_geom.mi"
+
+-- a helper's name without its module's prefix (_S<n>_M_rotate)
+short n = if (indexOf n "_M_" >= 0) (slice n (indexOf n "_M_" + 3) (len n)) n
+defsOf r = toString (map short (fieldNames r.defs))
+-- calls of a helper in a reflection's code
+callsIn r name = len (split (toString r.code) ("_M_" + name + ")")) - 1
+-- reflectWith on a parameter: resolved where it is given a function
+keptBy pol f = defsOf (reflectWith (inline = pol) f)
+
+main world =
+  out s = world.io.println s
+  all = reflectWith (inline = \h -> 0) g.kernel
+  out (defsOf all)
+  out (toString [callsIn all "rotate", callsIn all "faceOf"])
+  out (defsOf (reflectWith (inline = \h -> 1) g.kernel))
+  out (keptBy (\h -> h.calls < 3) g.kernel)
+  out (keptBy (\h -> h.name /= "faceOf") g.kernel)
+  out (keptBy (\h -> h.size <= 0) g.kernel)
+  out (keptBy (\h -> h.calls /= 6 || h.name /= "rotate") g.kernel)
+  out (keptBy (\h -> len h.def <= len h.name) g.kernel)
+  -- no inline option: reflect
+  out (toString (toString (reflectWith () g.kernel).code == toString (reflect g.kernel).code))
+  -- a function written here: reflected from what it is written as, so
+  -- twice is kept, small as it is (spin, given known values in it, is not)
+  out (keptBy (\h -> 0) (\p -> twice p))
+  -- at compile time, in the interpreter
+  out (toString (comptime (len (fieldNames (reflectWith (inline = \h -> 0) g.kernel).defs))))
+  -- given on through a library's options, in code the interpreter runs
+  out (toString (comptime (compileWith (policy = \h -> h.calls < 3) g.kernel)))
+  0
+
+-- (recursive: compile-time evaluation runs it in the interpreter)
+countDown n acc = if (n <= 0) acc (countDown (n - 1) (acc + 1))
+compileWith opts f = countDown 3 (len (fieldNames (reflectWith (inline = opts.policy) f).defs) * 100)
+
+spin p a =
+  c = a * a - 1.0
+  (x = p.x * c - p.y * a + p.x * p.y * c * a - p.y * p.y * 0.25 + 1.0; y = p.y * c + p.x * a - p.x * p.x * c * a + p.y * 0.75 - 2.0)
+twice p = spin (spin p 1.0) 2.0

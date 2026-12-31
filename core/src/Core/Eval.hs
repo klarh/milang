@@ -322,7 +322,7 @@ compileName cx sc n
           -- reducer: (+) given as a function, an extension's fallback)
           | n `elem` binopNames -> \_ -> pure (primOp lbl n)
           -- (reflect left to run time: in a function that was not inlined)
-          | n == "reflect" -> \_ -> throwIn lbl "reflect needs a function known at compile time (a function defined by name, as at the top level, not a value computed at run time)"
+          | n `elem` ["reflect", "reflectWith"] -> \_ -> throwIn lbl "reflect needs a function known at compile time (a function defined by name, as at the top level, not a value computed at run time)"
           | otherwise -> \_ -> throwIn lbl ("unbound variable: " <> n)
   where lbl = cxLabel cx
 
@@ -1254,17 +1254,20 @@ budgetedThreads = unsafePerformIO (newIORef Set.empty)
 -- (the result; the allocation used; whether the budget ran out; and the
 -- program's error, an error call's message, when it failed with one; and
 -- what stopped it, whatever it was, when it failed)
-evalClosed :: Int64 -> (Value -> IO (Maybe Value)) -> Expr -> IO (Maybe Value, Int64, Bool, Maybe Text, Text)
+evalClosed :: Int64 -> (Maybe Value -> Value -> IO (Maybe Value)) -> Expr -> IO (Maybe Value, Int64, Bool, Maybe Text, Text)
 evalClosed budget reflectV e = do
   cache <- newIORef Map.empty
   let prims' = Map.fromList [(primName p, primValue p) | p <- prims]
       noGc = VBuiltin "gc_manage" (\_ -> pure (VBuiltin "gc_manage" (\_ -> failV "gc_manage is not available at compile time")))
       -- (reflect, by the reducer: a function's code, from the code it was
       -- made from)
-      reflectB = VBuiltin "reflect" (\f -> forceV f >>= reflectV >>= maybe (failV "reflect needs a function known at compile time (a function defined by name, as at the top level, not a value computed at run time)") pure)
+      reflectB = VBuiltin "reflect" (\f -> forceV f >>= reflectV Nothing >>= maybe (failV "reflect needs a function known at compile time (a function defined by name, as at the top level, not a value computed at run time)") pure)
+      reflectWithB = VBuiltin "reflectWith" (\o -> pure (VBuiltin "reflectWith" (\f -> do
+        o' <- forceV o
+        forceV f >>= reflectV (Just o') >>= maybe (failV "reflectWith needs a function known at compile time, and its options (a function defined by name, as at the top level, not a value computed at run time)") pure)))
       -- (runtime x: known only when the program runs, so not here)
       runtimeB = VBuiltin "runtime" (\_ -> failV "runtime: a value known only when the program runs")
-      cx = Ctx "<compile time>" (Map.insert "runtime" runtimeB (Map.insert "reflect" reflectB (Map.insert "gc_manage" noGc prims'))) noFFI cache
+      cx = Ctx "<compile time>" (Map.insert "runtime" runtimeB (Map.insert "reflect" reflectB (Map.insert "reflectWith" reflectWithB (Map.insert "gc_manage" noGc prims')))) noFFI cache
   writeIORef lastErrorCall Nothing
   -- (an evaluation within another, as reflect's reduction can run: within
   -- what the outer one has left, and the outer one, its allocation counted,

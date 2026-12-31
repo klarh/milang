@@ -191,6 +191,56 @@ k = codeOf (\x -> x + 1)    -- Lam (param = x; body = Op ...)
 
 Since `code` is an ordinary quoted function, `$r.code` splices it back.
 
+### Keeping helpers as calls: `reflectWith`
+
+Inlining every helper suits a target that has no functions of its own. One
+that has them (a GPU, another language) can do better with a large helper
+called in many places: one definition, called, rather than a copy at each
+call. `reflectWith (inline = policy) f` is `reflect f`, but asks `policy`,
+at compile time, about each helper `f` still calls by name: `1` inlines it
+(as `reflect` does), `0` keeps its calls as calls, its reduced definition in
+`defs`. The policy is given a record for each helper:
+
+| Field | What it holds |
+|---|---|
+| `name` | The helper's name, as written in its module (`rotate`) |
+| `def` | Its name in `defs` (a module's helper has a longer one there) |
+| `size` | The size of its reduced code, in nodes |
+| `calls` | How many calls of it there would be were every helper inlined: those in `code`, and those in each helper times as often as that one is called |
+
+```milang,run
+spin p a =
+  c = a * a - 1.0
+  s = a * 2.0 + p.x * 0.5
+  (x = p.x * c - p.y * s + p.x * p.y * c * s - p.y * p.y * 0.25
+   y = p.y * c + p.x * s - p.x * p.x * c * s + p.y * 0.75)
+norm p = p.x * p.x + p.y * p.y
+kernel p a = norm (spin p a) + norm (spin (spin p a) a)
+
+main world =
+  keepShared = \h -> h.calls < 2
+  r = reflectWith (inline = keepShared) kernel
+  world.io.println (toString (fieldNames r.defs))
+  world.io.println (toString (fieldNames (reflect kernel).defs))
+```
+
+`spin` is called three times, so it stays a call, with its code in `defs`;
+`norm` is small and inlined (as below). Each helper is asked about once, and
+its answer holds for every call of it. Calls that do not stay calls:
+
+- a call given only values known at compile time, which folds;
+- a call given a function, which is inlined so that it can be specialised;
+- a call the compiler had already inlined before reflection: a small helper,
+  or one given values known there, in a function defined by name, and a
+  module's function called from outside it (`m.helper x`). A lambda written
+  in place (`reflectWith opts (\x -> ...)`) is reflected from its source, so
+  all its own calls are asked about.
+
+Recursive helpers are kept as calls, as with `reflect`, without asking. With
+no `inline` option, `reflectWith ()` is `reflect`. An option other than
+`inline`, options not known at compile time, or a policy that does not give
+`1` or `0` is a compile error.
+
 ## Inspection commands
 
 Two CLI commands help you understand what the compiler sees:

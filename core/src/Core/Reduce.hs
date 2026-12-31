@@ -87,6 +87,9 @@ data Env = Env
   , envReflect :: !Bool                 -- reducing a function for reflect:
                                         -- every helper it calls is inlined,
                                         -- whatever its size
+  , envKeep :: !KeepFns                -- reducing for reflectWith: the
+                                        -- helpers whose calls stay calls
+                                        -- (their code in defs)
   , envPreReduced :: !(Set.Set Text)   -- functions hoisted out of a module
                                         -- reduced when it was loaded (see
                                         -- hoistModules): kept as they are
@@ -101,6 +104,12 @@ data Env = Env
                                         -- it, twice at each level)
   } deriving (Show)
 
+-- | Which named helpers a reflection keeps as calls, rather than inlining
+-- them: none (reflect), all of them (reflectWith's first look, to count
+-- them), or those its policy chose
+data KeepFns = KeepNone | KeepAll | KeepOnly !(Set.Set Text)
+  deriving (Show)
+
 data Warning
   = TypeWarning (Maybe SrcPos) Text Text  -- pos, name, message
   | TraitWarning (Maybe SrcPos) Text Text
@@ -109,7 +118,7 @@ data Warning
 
 emptyEnv :: Env
 emptyEnv = Env Map.empty Set.empty Set.empty Set.empty Map.empty Map.empty [] Map.empty Map.empty False Nothing Set.empty Set.empty
-               (map fst worldCapabilities) False "" [] False Set.empty Map.empty
+               (map fst worldCapabilities) False "" [] False KeepNone Set.empty Map.empty
 
 -- | Initial env with Builtin entries for all builtin names.
 -- When the prelude is evaluated, its definitions override these entries.
@@ -364,7 +373,7 @@ comptimeBlockers env e = nub (go e)
     blocks v = v == "world" || envIsImpure v env || case envLookup v env of
       Just (Name m) -> m == v
       Nothing -> isNothing (lookupPrim (stripShadowPrefix v)) && not (isUpperName v)
-                 && stripShadowPrefix v `notElem` ["reflect", "runtime", "comptime", "comptimeWith"]
+                 && stripShadowPrefix v `notElem` ["reflect", "reflectWith", "runtime", "comptime", "comptimeWith"]
                  && not (isBuiltinRef env v)
       _ -> False
     isUpperName v = case T.uncons v of
@@ -451,9 +460,9 @@ takeExplain = reverse <$> atomicModifyIORef' explainLog (\l -> ([], l))
 comptimeEval :: Env -> Double -> Expr -> Either Text Expr
 comptimeEval env effort e = unsafePerformIO $ do
   let budget = round (fromIntegral (16 * gib :: Int64) * max 1 evalEffort * effort) :: Int64
-      reflectHook f = pure $ do
+      reflectHook mo f = pure $ do
         code <- valueToCode f
-        case reflectFn maxDepth env code of
+        case reflectHere maxDepth env mo code of
           r@(Record "Reflected" _) -> exprToValue r
           _ -> Nothing
   (r, used, exhausted, failure, stopped) <- evalClosed budget reflectHook e
@@ -810,13 +819,23 @@ reduceD d env (App f x)
 -- inlined, recursive ones, with those they call in turn). f must be a
 -- function known at compile time.
 reduceD d env (App f x)
-  | isReflectRef f = reflectFn d env (forceThunk d env (reduceD d env x))
+  | isReflectRef f = reflectFn d env { envKeep = KeepNone } (forceThunk d env (reduceD d env x))
+  -- (a module's function reflected for reflectWith: as it chose, see
+  -- reflectFn)
+  | Builtin "_reflectKeeping" <- f = reflectFn d env (forceThunk d env (reduceD d env x))
   where
     isReflectRef g = case g of
       Name n -> stripShadowPrefix n == "reflect"
                 && (isBuiltinRef env n || envLookup n env == Nothing)
       Builtin "reflect" -> True
       _ -> False
+
+-- reflectWith opts f: reflect f, with options: inline, a function given a
+-- summary of each helper f calls (not recursive ones, kept in defs as
+-- with reflect), saying whether to inline it (1) or keep its calls as
+-- calls, its code in defs (0). See reflectWithFn.
+reduceD d env (App (App g opts) x)
+  | isReflectWithRef env g = reflectWithFn d env (reduceD d env opts) (forceThunk d env (reduceD d env x))
 
 -- runtime x: x, taken as not known at compile time: the reducer does not
 -- look into it (no folding, unrolling or inlining on what it is), nor does
@@ -1032,6 +1051,12 @@ reduceD d env0 (App f x) =
           -- (Not a function that reflects one given after, as a kernel
           -- does (kernel ins f, ins not known): reflect needs the function
           -- at compile time.)
+          -- (reflectWith: a helper its policy keeps stays a call, its code
+          -- in defs; unless given all its arguments known, to fold, or a
+          -- function, to specialise on)
+          Lam _ _ | envReflect env, Name n <- f, keptHelper env n, isNamedFn env f, not (withFn xr)
+                  , reflectKeepsCall f' (reducedArgKind xr : later) ->
+            App f xr
           Lam _ _ | not (envReflect env), isNamedFn env f, not (withFn xr), sizeExceeds maxInlineSize f'
                   , keepCall env f' (reducedArgKind xr : later) ->
             App f xr
@@ -1763,7 +1788,7 @@ reflectFn :: Int -> Env -> Expr -> Expr
 -- (The reflection names what it uses in env, as code; the module's other
 -- bindings, which its quoted code mentions only as data, are not kept
 -- around it: they would hide that it is a known value.)
-reflectFn d env0 (With body bs) = case reduceD d env0 (With (App (Builtin "reflect") body) bs) of
+reflectFn d env0 (With body bs) = case reduceD d env0 (With (App (Builtin "_reflectKeeping") body) bs) of
   With r@(Record "Reflected" _) bs' ->
     let names = Set.fromList (map bindName bs')
         need = closureNsDeps bs' (Set.intersection names (exprFreeVars r)) names
@@ -1861,6 +1886,140 @@ reflectFn d env0 v = case known v of
       Record t bs | not (T.null t) -> Set.insert t (Set.unions (map (recordTags . bindBody) bs))
       _ -> Set.unions (map recordTags (exprChildren e))
 
+-- | reflect (no options) or reflectWith (its options, as a value), for
+-- the interpreter running code at compile time
+reflectHere :: Int -> Env -> Maybe Value -> Expr -> Expr
+reflectHere d env mo code = case mo of
+  Nothing -> reflectFn d env { envKeep = KeepNone } code
+  Just o -> case valueToCode o of
+    Just opts -> reflectWithFn d env opts code
+    Nothing -> Error "reflectWith: its options must be known at compile time"
+
+-- | Whether g names reflectWith (the builtin, not a binding of the name)
+isReflectWithRef :: Env -> Expr -> Bool
+isReflectWithRef env g = case g of
+  Name n -> stripShadowPrefix n == "reflectWith" && (isBuiltinRef env n || envLookup n env == Nothing)
+  Builtin "reflectWith" -> True
+  _ -> False
+
+-- | reflectWith's result: f reflected with every named helper kept as a
+-- call, to count how often each is called; then each that is not
+-- recursive given to the policy (inline) once; then f reflected again,
+-- keeping those it said not to inline. Options with no inline: reflect.
+reflectWithFn :: Int -> Env -> Expr -> Expr -> Expr
+reflectWithFn d env opts v = case opts of
+  Record "" bs
+    | (b : _) <- [ b | b <- bs, bindName b `notElem` ["inline"] ] ->
+        Error ("reflectWith: no option " <> bindName b <> " (it has inline)")
+    | Just pol <- lookup "inline" [ (bindName b, bindBody b) | b <- bs ] ->
+        let first = reflectAs KeepAll
+        in case reflectedParts first of
+             Nothing -> residual first
+             Just (code, defs) -> case mapM (decide pol) (helperSummaries code defs) of
+               Left err -> Error err
+               Right verdicts -> residual (reflectAs (KeepOnly (Set.fromList [ n | (n, False) <- verdicts ])))
+    | otherwise -> residual (reflectAs KeepNone)
+  _ | isConcrete opts -> Error "reflectWith: its options are a record, as (inline = \\h -> 1)"
+    | otherwise -> App (App (Builtin "reflectWith") opts) v
+  where
+    reflectAs k = reflectFn d env { envKeep = k } v
+    -- (a function not known yet: the call stays, as reflect's does)
+    residual r = case r of
+      App (Builtin "reflect") v' -> App (App (Builtin "reflectWith") opts) v'
+      With r' rbs -> With (residual r') rbs
+      _ -> r
+    -- (what the reducer does not fold, the interpreter runs)
+    decide pol (n, summary) =
+      let call = App pol summary
+          r = case reduceD d env call of
+                v | isConcrete v -> v
+                v -> fromMaybe v (evalConstCall d env call)
+      in case r of
+           IntLit 0 -> Right (n, False)
+           IntLit _ -> Right (n, True)
+           Record "False" [] -> Right (n, False)
+           Record "True" [] -> Right (n, True)
+           Error m -> Left m
+           _ -> Left ("reflectWith: inline must give 1 or 0 at compile time, for " <> helperDisplayName n)
+
+-- | A reflection's code and defs, unquoted (Nothing: not a reflection, as
+-- reflect left for a function known later)
+reflectedParts :: Expr -> Maybe (Expr, [(Text, Expr)])
+reflectedParts r = case r of
+  With r' _ -> reflectedParts r'
+  Record "Reflected" bs -> do
+    code <- spliceExprM =<< field "code" bs
+    Record _ ds <- field "defs" bs
+    defs <- mapM (\b -> (,) (bindName b) <$> spliceExprM (bindBody b)) ds
+    pure (code, defs)
+  _ -> Nothing
+  where field k bs = lookup k [ (bindName b, bindBody b) | b <- bs ]
+
+-- | A helper's name as written: a module's hoisted copy is _S<n>_M_name
+helperDisplayName :: Text -> Text
+helperDisplayName n
+  | Just rest <- T.stripPrefix "_S" n
+  , (digits, after) <- T.span isDigit rest
+  , not (T.null digits)
+  , Just name <- T.stripPrefix "_M_" after
+  = name
+  | otherwise = stripShadowPrefix n
+
+-- | What reflectWith's policy is told of each helper in defs that is not
+-- recursive: (name = as written; def = its name in defs; size = the
+-- nodes of its code; calls = its calls were every helper inlined: those
+-- in the code, and in each helper by as often as that one is called).
+-- (A function the code binds itself is counted through as a helper is.)
+helperSummaries :: Expr -> [(Text, Expr)] -> [(Text, Expr)]
+helperSummaries code defs =
+  [ (n, Record "" [ mkBind "name" (StringLit (helperDisplayName n))
+                  , mkBind "def" (StringLit n)
+                  , mkBind "size" (IntLit (fromIntegral (exprSize body)))
+                  , mkBind "calls" (IntLit (fromIntegral (Map.findWithDefault 0 n calls))) ])
+  | (n, body) <- defs, not (Set.member n recursive) ]
+  where
+    locals = concatMap localFns (code : map snd defs)
+    nodes = defs ++ [ l | l@(n, _) <- locals, n `notElem` map fst defs ]
+    targets = Set.fromList (map fst nodes)
+    sitesOf = Map.fromList [ (n, siteCounts targets body) | (n, body) <- nodes ]
+    rootSites = siteCounts targets code
+    sccs = stronglyConnComp [ (n, n, Map.keys (Map.findWithDefault Map.empty n sitesOf)) | (n, _) <- nodes ]
+    recursive = Set.fromList (concat [ ns | CyclicSCC ns <- sccs ])
+    sccId = Map.fromList [ (n, i) | (i, c) <- zip [0 :: Int ..] sccs, n <- flattenSCC' c ]
+    flattenSCC' c = case c of
+      AcyclicSCC n -> [n]
+      CyclicSCC ns -> ns
+    -- (callers first: stronglyConnComp gives the called before callers)
+    calls = foldl' addScc Map.empty (reverse sccs)
+    addScc acc c = foldl' (\m n -> Map.insert n (callsOf m n) m) acc (flattenSCC' c)
+    callsOf m b = Map.findWithDefault 0 b rootSites
+      + sum [ k * Map.findWithDefault 0 a m
+            | (a, sa) <- Map.toList sitesOf, Map.lookup a sccId /= Map.lookup b sccId
+            , Just k <- [Map.lookup b sa] ]
+
+-- | How often each of the names is used in code (not under a binder of
+-- the name, nor within a function a block binds: a helper of its own)
+siteCounts :: Set.Set Text -> Expr -> Map.Map Text Int
+siteCounts targets0 = go targets0 Map.empty
+  where
+    go ts acc e = case e of
+      Name n | Set.member n ts -> Map.insertWith (+) n 1 acc
+      Lam p b -> go (Set.delete (lamParamName p) ts) acc b
+      With b bs ->
+        let ts' = ts `Set.difference` Set.fromList [ bindName x | x <- bs, not (isLamValue (bindBody x)) ]
+            acc' = foldl' (go ts') acc [ bindBody x | x <- bs, not (isLamValue (bindBody x)) ]
+        in go ts' acc' b
+      Quote _ -> acc
+      _ -> foldl' (go ts) acc (exprChildren e)
+
+-- | The functions code's blocks bind, anywhere in it
+localFns :: Expr -> [(Text, Expr)]
+localFns e = case e of
+  With b bs -> [ (bindName x, bindBody x) | x <- bs, isLamValue (bindBody x) ]
+               ++ concatMap localFns (b : map bindBody bs)
+  Quote _ -> []
+  _ -> concatMap localFns (exprChildren e)
+
 -- | The definitions of builtin operators (+, ==, ...) bound in an
 -- expression's blocks, each with the block's bindings it uses, taken out
 -- of the expression: what reflect gives as defs, the operator staying its
@@ -1910,7 +2069,7 @@ builtinNames = Set.fromList (map primName prims) <> Set.fromList
   , "replace", "slice", "indexOf", "split", "join"
   , "concat"
   , "error", "byteAt", "fromByte", "pack", "unpack", "unpackAt", "bitAnd", "bitOr", "bitXor"
-  , "compiles", "reflect", "runtime", "comptime", "comptimeWith"
+  , "compiles", "reflect", "reflectWith", "runtime", "comptime", "comptimeWith"
   ]
 
 -- | Builtins implemented by the C runtime (see Core.Builtins).
@@ -4750,6 +4909,22 @@ reducedArgKind x
   | isConcrete x || recordLike x = ArgKnown
   | otherwise = ArgUnknown
 
+-- | Whether reflectWith keeps calls of the helper n as calls
+keptHelper :: Env -> Text -> Bool
+keptHelper env n = case envKeep env of
+  KeepNone -> False
+  KeepAll -> not (envIsRec n env)
+  KeepOnly ns -> n `Set.member` ns
+
+-- | Whether a call of a helper reflectWith keeps, given arguments of these
+-- kinds (the call's own, then those after it), stays a call: given all
+-- its arguments, not a function among them (specialised on, inlined),
+-- nor all of them known (folded)
+reflectKeepsCall :: Expr -> [ArgKind] -> Bool
+reflectKeepsCall fn kinds =
+  let ks = take (fnArity fn) kinds
+  in length ks == fnArity fn && ArgFn `notElem` ks && any (== ArgUnknown) ks
+
 -- | Whether a call of a large named function fn, given arguments of these
 -- kinds (the first the call's own, then those after it), stays a call
 -- rather than having fn inlined. Inlined when an argument known at the
@@ -4840,7 +5015,8 @@ reflectsIn env e0 = go Set.empty [e0]
           in go (foldr (Set.insert . fst) seen refs) (map snd refs ++ rest)
     direct e = case e of
       Builtin "reflect" -> True
-      Name n -> stripShadowPrefix n == "reflect" && (isBuiltinRef env n || envLookup n env == Nothing)
+      Builtin "reflectWith" -> True
+      Name n -> stripShadowPrefix n `elem` ["reflect", "reflectWith"] && (isBuiltinRef env n || envLookup n env == Nothing)
       _ -> any direct (exprChildren e)
     -- (what code uses from env: a name's value, a module's field)
     uses e = [ (n, v) | n <- Set.toList (exprFreeVars e), Just v <- [envLookup n env], not (recordLike v) ]
@@ -4891,9 +5067,9 @@ largeFnMemo = unsafePerformIO (newIORef IntMap.empty)
 evalConstCallAs :: Bool -> Text -> Int -> Int -> Env -> Expr -> Maybe Expr
 evalConstCallAs recursive key callSize d env call = do
   let -- (reflect, in the interpreter: the function's code, reflected here)
-      reflectHook f = pure $ do
+      reflectHook mo f = pure $ do
         code <- valueToCode f
-        case reflectFn d env code of
+        case reflectHere d env mo code of
           r@(Record "Reflected" _) -> exprToValue r
           _ -> Nothing
   deps <- closedDeps env call
@@ -5037,7 +5213,7 @@ closedDeps env e0
             | Just _ <- lookupPrim (stripShadowPrefix v) -> go rest (Set.insert v seen) acc
             | isConstructor v -> go rest (Set.insert v seen) acc
             -- (reflect: the interpreter asks the reducer)
-            | stripShadowPrefix v == "reflect" -> go rest (Set.insert v seen) acc
+            | stripShadowPrefix v `elem` ["reflect", "reflectWith"] -> go rest (Set.insert v seen) acc
             | otherwise -> Nothing
           Just (Name m) | m == v -> Nothing           -- a runtime variable
           Just (Builtin b)
@@ -5134,7 +5310,7 @@ data Short = ShortCall | ShortBinding | ShortTotal
   deriving (Eq)
 
 {-# NOINLINE evalBudgeted #-}
-evalBudgeted :: Bool -> Bool -> Text -> (Value -> IO (Maybe Value)) -> Text -> Expr -> [Binding] -> Maybe Value
+evalBudgeted :: Bool -> Bool -> Text -> (Maybe Value -> Value -> IO (Maybe Value)) -> Text -> Expr -> [Binding] -> Maybe Value
 evalBudgeted recursive note owner hook key call deps
   -- (printing a large expression can cost far more than evaluating it:
   -- reduced expressions share subtrees, which show expands)
@@ -5164,7 +5340,7 @@ evalBudgeted recursive note owner hook key call deps
 -- reducer's unrolling meets again with nearly the same arguments: one that
 -- ran out of budget is not tried again in that binding)
 -- (owner: the binding whose reduction made the call)
-evalFresh :: Bool -> Bool -> Text -> (Value -> IO (Maybe Value)) -> Text -> Expr -> IO (Maybe Value, Maybe Short)
+evalFresh :: Bool -> Bool -> Text -> (Maybe Value -> Value -> IO (Maybe Value)) -> Text -> Expr -> IO (Maybe Value, Maybe Short)
 evalFresh recursive note owner hook key e = do
   (spent, total) <- readIORef evalSpent
   tooBig <- readIORef evalTooBig
