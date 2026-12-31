@@ -1,0 +1,11 @@
+-- Captured names whose C form, with _ doubled, would be a GNU C keyword
+-- (__signed, __inline, __const, ...) are closure fields like any other.
+make k =
+  _signed v width = if (v >= width / 2) (v - width + k) v
+  _inline x = x + k
+  _const = 6 + k
+  (s = \v -> _signed v 256; i = \v -> _inline (v * _const))
+
+main world =
+  fs = make (len world.argv - 1)
+  world.io.println (toString [fs.s 200, fs.s 10, fs.i 2, fs.i 3])
