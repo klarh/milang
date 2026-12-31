@@ -1,0 +1,4 @@
+w: not kept: its value is not plain data (or too large to keep), and it was made with world, whose effects are not run again
+error: undefined name: nosuch
+warning: g: this replaces the g defined earlier in the same block (a second definition extends the first only when it is a -> match without a catch-all): the two are easy to mix up, so give one of them another name
+error: undefined name: nums

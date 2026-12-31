@@ -16,6 +16,7 @@ module Core.Eval
   , FFIHooks(..), noFFI
   , applyValue, reportError
   , evalClosed
+  , runMainValue, showValue, deepForce
   ) where
 
 import Control.Exception
@@ -1162,6 +1163,63 @@ runInterpreted ffi hidden argv prog = do
   where
     code n = let c = exitCodeOf n in if c == 0 then ExitSuccess else ExitFailure c
 
+-- | Run a program's main with the world, as runInterpreted does, and give
+-- back what main returned (forced), or what it failed with. For the REPL:
+-- output is flushed, and an exit (world.process.exit) is passed on.
+runMainValue :: FFIHooks -> [String] -> Expr -> IO (Either SomeException Value)
+runMainValue ffi argv prog = do
+  cache <- newIORef Map.empty
+  let world = buildWorld argv
+      prims' = Map.fromList [(primName p, primValue p) | p <- prims]
+      noGc = VBuiltin "gc_manage" (\_ -> pure (VBuiltin "gc_manage" (\_ -> failV "gc_manage: the C FFI is not available")))
+      globals = Map.insert "runtime" (VBuiltin "runtime" pure)
+                  (Map.insert "gc_manage" (maybe noGc id (ffiGcManage ffi)) prims')
+  result <- try $ case prog of
+    Namespace bs -> do
+      let rbs = runtimeBindings bs
+          cx = Ctx "<top level>" globals ffi cache
+          slotOf = lastIndex rbs
+          code = compileBlock cx [] rbs $ \_ -> \_ slots -> case Map.lookup "main" slotOf of
+            Just i -> do
+              mainV <- unsafeReadIOArray slots i
+              applyIn "main" mainV world >>= deepForce
+            Nothing -> failV "the REPL's program has no main"
+      code Top
+    _ -> failV "the REPL's program is not a block"
+  hFlush stdout
+  case result of
+    Left ex | Just (_ :: ExitCode) <- fromException ex -> ffiFinish ffi >> throwIO ex
+    _ -> pure result
+
+-- | A value as the REPL shows it: as toString writes it, but with strings
+-- quoted (so "1" and 1 differ), in lists and records too
+showValue :: Value -> IO Text
+showValue v0 = do
+  v <- forceV v0
+  case v of
+    VStr b -> pure (T.pack (show (TE.decodeUtf8With (\_ _ -> Just '\xFFFD') b)))
+    VRec tag fs -> do
+      items <- listItems v
+      case items of
+        Just xs -> (\ss -> "[" <> T.intercalate ", " ss <> "]") <$> mapM showValue xs
+        Nothing
+          | not (T.null tag) && null fs -> pure tag
+          | otherwise -> do
+              let tuple = and [n == T.pack ('_' : show i) | (i, (n, _)) <- zip [0 :: Int ..] fs]
+              parts <- mapM (\(n, fv) -> (\t -> if tuple then t else n <> " = " <> t) <$> showValue fv) fs
+              let open = if T.null tag then "(" else tag <> " ("
+                  close = if tuple && length fs == 1 then ",)" else ")"
+              pure (open <> T.intercalate (if tuple then ", " else "; ") parts <> close)
+    _ -> TE.decodeUtf8With (\_ _ -> Just '\xFFFD') <$> formatValue v
+  where
+    -- (a proper list: Cons cells ending in Nil)
+    listItems v = case v of
+      VRec "Nil" [] -> pure (Just [])
+      VRec "Cons" [("head", h), ("tail", t)] -> do
+        t' <- forceV t
+        fmap (h :) <$> listItems t'
+      _ -> pure Nothing
+
 isMainBinding :: Binding -> Bool
 isMainBinding b = bindName b == "main" && (not (null (bindParams b)) || isLam (bindBody b))
   where isLam (Lam _ _) = True
@@ -1250,8 +1308,11 @@ evalClosed budget reflectV e = do
         Just StackOverflow -> True
         Just HeapOverflow -> True
         _ -> False
-    deepForce v0 = do
-      v <- forceV v0
-      case v of
-        VRec t fs -> VRec t <$> mapM (\(n, x) -> (,) n <$> deepForce x) fs
-        _ -> pure v
+
+-- | A value with its record fields (and list cells) forced
+deepForce :: Value -> IO Value
+deepForce v0 = do
+  v <- forceV v0
+  case v of
+    VRec t fs -> VRec t <$> mapM (\(n, x) -> (,) n <$> deepForce x) fs
+    _ -> pure v

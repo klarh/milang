@@ -9,7 +9,7 @@ module Core.Reduce
   , nativeBuiltinNames
   , builtinNames
   , worldCapabilities, Target(..), Threads(..), targetWorld, builtinEnvFor
-  , markReduced
+  , markReduced, valueToExpr
   ) where
 
 import Core.Capabilities (CapContext(..), CapIssue(..), capabilityIssues)

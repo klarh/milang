@@ -130,13 +130,15 @@ Start the REPL for interactive experimentation:
 Example session:
 
 ```text
-> 2 + 3
+λ> 2 + 3
 5
-> f x = x * x
-> f 8
+λ> f x = x * x
+λ> f 8
 64
-> map f [1, 2, 3, 4]
+λ> map f [1, 2, 3, 4]
 [1, 4, 9, 16]
+λ> world.io.println "hello"
+hello
 ```
 
 Bindings persist across lines; you may rethink and refine definitions live. Many common functions like `map`, `filter`, and `fold` are available automatically because they are part of the prelude.

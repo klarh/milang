@@ -158,7 +158,7 @@ This ensures that the imported code hasn't changed since you last pinned it. If 
 milang repl
 ```
 
-Starts an interactive REPL where you can evaluate expressions and define bindings. See the [REPL](./repl.md) chapter for details.
+Starts an interactive REPL where you can evaluate expressions, define bindings and run effects with `world`. See the [REPL](./repl.md) chapter for details.
 
 ## Script Mode
 

@@ -1,0 +1,34 @@
+1 + 2
+"hi" + "!"
+x = 3
+f y = y * x
+f 5
+x = x + 1
+x
+f 5
+say s = world.io.println ("> " + s)
+r = say "once"
+r
+line = world.io.readLine ""
+first input line
+line
+area s = s ->
+  Circle = 3 * s.r * s.r
+  Rect = s.w * s.h
+
+Shape = {Circle r; Rect w h}
+area (Rect (w = 2; h = 5))
+p = (g = \v -> v + 1)
+p.g 2
+w = (out = world.io.println)
+nosuch + 1
+g x = 1
+g x = 2
+l = import "std/list"
+nums = map (\i -> i * i) (range 1 6)
+nums = filter (\n -> n > 5) nums
+nums
+(1, "a")
+:env
+:reset
+nums
