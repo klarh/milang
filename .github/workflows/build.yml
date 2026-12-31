@@ -213,12 +213,134 @@ jobs:
         python tests/run.py -m out/milang --mode native --cc cc
 
   # ==========================================
-  # RELEASE (A TAG): the three binaries, attached to the tag's release
+  # WEBASSEMBLY: the compiler for a page (web-repl/), built with GHC's wasm
+  # backend from ghc-wasm-meta, at a fixed commit
+  # ==========================================
+  wasm:
+    name: WebAssembly build (the REPL in a page)
+    runs-on: ubuntu-latest
+    env:
+      GHC_WASM_META: f82e579926cf0933eeaa094787b6a7a6cfc3c369
+      GHC_WASM_FLAVOUR: '9.14'
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+
+    # (the toolchain and the Hackage dependencies built with it, ~/.ghc-wasm)
+    - name: Cache the toolchain and dependencies
+      uses: actions/cache@v4
+      with:
+        path: ~/.ghc-wasm
+        key: ghc-wasm-${{ env.GHC_WASM_META }}-${{ env.GHC_WASM_FLAVOUR }}-${{ hashFiles('core/milang-core.cabal') }}
+        restore-keys: |
+          ghc-wasm-${{ env.GHC_WASM_META }}-${{ env.GHC_WASM_FLAVOUR }}-
+
+    - name: Install the toolchain
+      run: |
+        if [ ! -f ~/.ghc-wasm/env ]; then
+          curl -fsSL "https://gitlab.haskell.org/haskell-wasm/ghc-wasm-meta/-/archive/$GHC_WASM_META/ghc-wasm-meta-$GHC_WASM_META.tar.gz" | tar xz
+          (cd "ghc-wasm-meta-$GHC_WASM_META" && FLAVOUR=$GHC_WASM_FLAVOUR PREFIX=$HOME/.ghc-wasm ./setup.sh)
+          rm -rf "ghc-wasm-meta-$GHC_WASM_META"
+        fi
+
+    - name: Build
+      run: GHC_WASM=$HOME/.ghc-wasm sh web-repl/build.sh
+
+    - name: Test (in node)
+      run: . ~/.ghc-wasm/env && node web-repl/test.mjs
+
+    - name: Upload Artifacts
+      uses: actions/upload-artifact@v4
+      with:
+        name: milang-wasm
+        path: |
+          web-repl/milang.wasm
+          web-repl/ghc_wasm_jsffi.js
+          web-repl/milang-repl.mjs
+          web-repl/wasi.mjs
+          web-repl/index.html
+          web-repl/README.md
+        if-no-files-found: error
+
+  # ==========================================
+  # THE BOOK (docs/): built with the release binary running its examples
+  # and the WebAssembly for their run buttons; on a release tag, deployed
+  # to GitHub Pages (the gh-pages branch)
+  # ==========================================
+  docs:
+    name: The book (deployed on a release tag)
+    needs: [static-linux, wasm]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      MDBOOK_VERSION: v0.5.4
+      MDBOOK_PANDOC_VERSION: v0.11.0
+      PANDOC_VERSION: '3.11'
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+
+    - name: Download the Linux binary
+      uses: actions/download-artifact@v4
+      with:
+        name: milang-Linux
+        path: out
+
+    - name: Download the WebAssembly
+      uses: actions/download-artifact@v4
+      with:
+        name: milang-wasm
+        path: web-repl
+
+    - name: Install mdBook, mdbook-pandoc, pandoc and XeLaTeX
+      run: |
+        mkdir -p ~/bin
+        curl -fsSL "https://github.com/rust-lang/mdBook/releases/download/$MDBOOK_VERSION/mdbook-$MDBOOK_VERSION-x86_64-unknown-linux-gnu.tar.gz" | tar xz -C ~/bin
+        curl -fsSL "https://github.com/max-heller/mdbook-pandoc/releases/download/$MDBOOK_PANDOC_VERSION/mdbook-pandoc-x86_64-unknown-linux-gnu.tar.xz" | tar xJ --strip-components=1 -C ~/bin
+        curl -fsSL "https://github.com/jgm/pandoc/releases/download/$PANDOC_VERSION/pandoc-$PANDOC_VERSION-linux-amd64.tar.gz" | tar xz --strip-components=2 -C ~/bin "pandoc-$PANDOC_VERSION/bin/pandoc"
+        echo "$HOME/bin" >> "$GITHUB_PATH"
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends texlive-xetex texlive-fonts-recommended texlive-latex-recommended lmodern fonts-dejavu-core
+
+    # (the PDF in DejaVu here, which has every character the book uses;
+    # book.toml names Droid, for a local build)
+    - name: Build
+      env:
+        MILANG_BIN: ${{ github.workspace }}/out/milang
+        MDBOOK_OUTPUT__PANDOC__PROFILE__PDF__VARIABLES__MAINFONT: DejaVu Serif
+        MDBOOK_OUTPUT__PANDOC__PROFILE__PDF__VARIABLES__SANSFONT: DejaVu Sans
+        MDBOOK_OUTPUT__PANDOC__PROFILE__PDF__VARIABLES__MONOFONT: DejaVu Sans Mono
+      run: |
+        chmod +x out/milang
+        make docs
+        test -f docs-out/html/repl/milang.wasm
+        test -f docs-out/pandoc/pdf/The-Milang-Programming-Language.pdf
+
+    - name: Deploy to GitHub Pages
+      if: startsWith(github.ref, 'refs/tags/v')
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ github.ref_name }}
+      run: |
+        cd docs-out
+        touch .nojekyll
+        git init -q -b gh-pages
+        git add -A
+        git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+          commit -q -m "Deploy docs for $TAG"
+        git push -f "https://x-access-token:$GH_TOKEN@github.com/${{ github.repository }}.git" HEAD:gh-pages
+
+  # ==========================================
+  # RELEASE (A TAG): the three binaries and the WebAssembly, attached to
+  # the tag's release
   # ==========================================
   release:
     name: Attach binaries to the release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-and-test, static-linux]
+    needs: [build-and-test, static-linux, wasm]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -237,6 +359,7 @@ jobs:
         cp artifacts/milang-Linux/milang release/milang-linux-x86_64
         cp artifacts/milang-macOS/milang release/milang-macos-arm64
         cp artifacts/milang-Windows/milang.exe release/milang-windows-x86_64.exe
+        tar czf release/milang-wasm.tar.gz -C artifacts/milang-wasm .
         (cd release && sha256sum * > SHA256SUMS)
         gh release create "$TAG" release/* --repo "${{ github.repository }}" --title "milang ${TAG#v}" \
-          --notes "Binaries of milang ${TAG#v}: Linux (static), macOS (Apple silicon) and Windows. What the release adds is in core/features/${TAG#v}.txt."
+          --notes "Binaries of milang ${TAG#v}: Linux (static), macOS (Apple silicon) and Windows, and the compiler as WebAssembly with its REPL page (milang-wasm.tar.gz, web-repl/README.md). What the release adds is in core/features/${TAG#v}.txt."
