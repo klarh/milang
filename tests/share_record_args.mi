@@ -1,0 +1,26 @@
+-- A record argument whose fields are computations (what an inlined
+-- function made), given to a function that reads them several times: each
+-- field is computed once, not copied into every read (rotate as two
+-- quaternion products: the outer reads each of the inner's fields 4 times)
+qmul a b = (x = a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y
+            y = a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x
+            z = a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w
+            w = a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z)
+conj q = (x = 0.0 - q.x; y = 0.0 - q.y; z = 0.0 - q.z; w = q.w)
+v4 v w = (x = v.x; y = v.y; z = v.z; w = w)
+xyz q = (x = q.x; y = q.y; z = q.z)
+rotate q v = xyz (qmul (qmul q (v4 v 0.0)) (conj q))
+
+-- reads of v.x in code: once in each of the inner product's 4 fields
+readsOf code = len (split (toString code) "Access (expr = Var (name = v); field = x)") - 1
+
+main world =
+  k = float (len world.argv)
+  q = (x = 0.0; y = 0.0; z = 0.6 * k; w = 0.8)
+  r = rotate q (x = 1.0; y = 0.0; z = 0.0)
+  world.io.println (toString [round (r.x * 100.0), round (r.y * 100.0), round (r.z * 100.0)])
+  world.io.println (toString (readsOf (reflect (\v -> rotate q v)).code))
+  -- the same, twice over: the inner rotation's result is shared in turn
+  r2 = rotate q (rotate q (x = 1.0; y = 0.0; z = 0.0))
+  world.io.println (toString [round (r2.x * 100.0), round (r2.y * 100.0), round (r2.z * 100.0)])
+  world.io.println (toString (readsOf (reflect (\v -> rotate q (rotate q v))).code))

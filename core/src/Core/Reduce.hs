@@ -4698,6 +4698,49 @@ reduceLamArg d env p body arg ar0 _
       -- (a field of one: (f x).a computes f x as much as f x does)
       FieldAccess i _ -> isSharedComputation i
       _             -> False
+-- A parameter used more than once given a record whose fields are
+-- computations (what an inlined function made: qmul's product): each such
+-- field bound once, the parameter the record of their names. Its fields'
+-- reads fold to the names, its tag stays known; substituted, the record
+-- would copy a field's whole expression into each read (rotate q v =
+-- xyz (qmul (qmul q v) (conj q)), each of the outer product's 16 reads of
+-- the inner one's fields a copy of a field).
+reduceLamArg d env p body arg ar0 _
+  | sharesFields arg
+  , length (take 2 (occurrences p body)) >= 2
+  -- (an effect in a field is still made once, as the call made it: no
+  -- copy of it is made, as substituting would)
+  , Just (rec, outer) <- recordOf ar0
+  , (shared, bs) <- shareFields (readsOf p body) used0 p rec
+  , not (null bs && null outer) =
+    let env' = foldl (\e b -> (envInsert (bindName b) (Name (bindName b)) e)
+                                 { envLetBound = Set.insert (bindName b) (envLetBound e) }) env (outer ++ bs)
+        result = reduceAppLam d env' p body shared
+        -- (those the result uses, and those they use in turn)
+        need = closureNsDeps (outer ++ bs) (exprFreeVars result) (Set.fromList (map bindName (outer ++ bs)))
+        wrap bs' r = case [ b | b <- bs', bindName b `Set.member` need ] of
+          [] -> r
+          kept -> With r kept
+    in wrap outer (wrap bs result)
+  where
+    -- (a record, or one an inlined function made with bindings of its
+    -- own around it: those bound outside the call, when their names are
+    -- not the body's)
+    recordOf e = case e of
+      Record _ _ -> Just (e, [])
+      With b wbs
+        | all (\x -> bindDomain x == Value && null (bindParams x)) wbs
+        , not (any ((`Set.member` bodyNames) . bindName) wbs)
+        , Just (r, o) <- recordOf b -> Just (r, wbs ++ o)
+      _ -> Nothing
+    bodyNames = Set.unions [ exprAllVars body, Map.keysSet (envMap env), envFVCache env ]
+    sharesFields e = case e of
+      App _ _ -> not (isCFunctionCall e)
+      FieldAccess _ _ -> True
+      _ -> False
+    occurrences v (Name n) | n == v = [()]
+    occurrences v e = concatMap (occurrences v) (exprChildren e)
+    used0 = Set.unions [ exprAllVars body, exprAllVars arg, Map.keysSet (envMap env), envFVCache env ]
 -- A parameter used more than once whose argument is not shared above (a
 -- constructor application, a record, ...): reduce the argument once rather
 -- than once per use. Nested calls such as  f (g (f x))  with f using its
@@ -4732,6 +4775,59 @@ reduceLamArg d env p body arg ar0 _
 reduceLamArg d env p body arg ar0 done
   | done, ar0 /= arg, not (isWorldTainted env ar0) = reduceAppLam d env p body ar0
 reduceLamArg d env p body arg _ _ = reduceAppLam d env p body arg
+
+-- | How a parameter is used in a body: each use's path of fields read
+-- (p.a.b: [a, b]; p itself, given on whole: [])
+readsOf :: Text -> Expr -> [[Text]]
+readsOf p = go
+  where
+    go e = case e of
+      FieldAccess _ _ | Just path <- pathOf e -> [path]
+      Name n | n == p -> [[]]
+      Lam q _ | lamParamName q == p -> []
+      Quote _ -> []
+      _ -> concatMap go (exprChildren e)
+    pathOf e = case e of
+      Name n | n == p -> Just []
+      FieldAccess x f -> (++ [f]) <$> pathOf x
+      _ -> Nothing
+
+-- | A record argument with each field that is a computation worth sharing
+-- bound to a fresh name (named for the parameter and field: q_x), a
+-- record's field that is itself a record in turn: the record of the names,
+-- and the bindings (none: nothing to share). Worth sharing: read more than
+-- once (or the record given on whole, its reads not known), and more than
+-- a few nodes: a small one copied costs less than a binding.
+shareFields :: [[Text]] -> Set.Set Text -> Text -> Expr -> (Expr, [Binding])
+shareFields reads used0 p e0 = let (e, (_, bs)) = go [] p e0 (used0, []) in (e, reverse bs)
+  where
+    -- (the reads of the field at path: one reading it or within it, or
+    -- many, when a use takes a record it is in whole)
+    readsAt path
+      | any (\r -> length r < length path && r `isPrefixOf` path) reads = 2 :: Int
+      | otherwise = length (filter (path `isPrefixOf`) reads)
+    go path pre e st = case e of
+      Record t fbs ->
+        let step (acc, st') fb =
+              let (v, st'') = go (path ++ [bindName fb]) (pre <> "_" <> bindName fb) (bindBody fb) st'
+              in (fb { bindBody = v } : acc, st'')
+            (fbs', st1) = foldl step ([], st) fbs
+        in (Record t (reverse fbs'), st1)
+      _ | trivial e || readsAt path < 2 || exprSize e <= minShared -> (e, st)
+        | otherwise ->
+            let (used, bs) = st
+                n = freshName pre (Set.union used (exprAllVars e))
+                b = Binding { bindName = n, bindParams = [], bindBody = e
+                            , bindDomain = Value, bindPos = Nothing }
+            in (Name n, (Set.insert n used, b : bs))
+    minShared = 6
+    -- (nothing to share: a name, a literal, a function, a field of a name)
+    trivial e = case e of
+      Name _ -> True
+      FieldAccess (Name _) _ -> True
+      Lam _ _ -> True
+      Builtin _ -> True
+      _ -> isConcrete e
 
 -- | Apply a lambda by binding its parameter to the argument (the general
 -- case of reduceApp).
