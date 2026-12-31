@@ -1,6 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TemplateHaskell #-}
+{-# LANGUAGE CPP #-}
 module Main where
 
 import System.Exit (exitFailure, exitWith, ExitCode(..))
@@ -42,6 +43,9 @@ import Core.Reduce (stripRuntime, orderProgram, ExplainEvent(..), setExplain, va
 import Core.Eval (runInterpreted, runMainValue, showValue, deepForce, reportError)
 import Core.Value (Value(..))
 import qualified System.Console.Haskeline as HL
+#if defined(wasm32_HOST_ARCH)
+import GHC.Wasm.Prim (JSString(..), fromJSString)
+#endif
 import Control.Monad.IO.Class (liftIO)
 import Core.Required (reflectLeftErrors)
 import Core.Stats (programStats, statsHeader)
@@ -2765,6 +2769,41 @@ replHelp = unlines
   , "  :load FILE    add a file's definitions (not its main)"
   , "  :reset        forget them all"
   , "  :q            quit" ]
+
+#if defined(wasm32_HOST_ARCH)
+-- ── The REPL in a page ──────────────────────────────────────────
+-- Built for WebAssembly, the compiler is a module a page calls: replEval
+-- runs one input (its lines; a command) in the session the calls before
+-- built, writing what it shows to stdout and its errors to stderr, which
+-- the page displays. (main is not run: see the cabal file.)
+
+foreign export javascript "replEval" webReplEval :: JSString -> IO ()
+
+{-# NOINLINE webSession #-}
+webSession :: IORef Repl
+webSession = unsafePerformIO (newIORef (Repl [] [] 0))
+
+webReplEval :: JSString -> IO ()
+webReplEval js = do
+  -- (a page's world: what milang programs compiled for the web have, so
+  -- world.fs is an error here as there; set before the first compile,
+  -- which reads it once)
+  writeIORef targetRef (Web ThreadsNone)
+  let input = T.lines (T.pack (fromJSString js))
+      cmd = T.strip (T.unlines input)
+  st <- readIORef webSession
+  st' <- case cmd of
+    ":reset" -> pure (Repl [] [] 0)
+    ":env" -> putStr (unlines (sessionNames st)) >> pure st
+    _ | cmd `elem` [":help", ":h"] -> putStr replHelp >> pure st
+      | ":" `T.isPrefixOf` cmd -> hPutStrLn stderr ("unknown command " ++ T.unpack cmd) >> pure st
+      | T.null cmd -> pure st
+      | otherwise -> replInput "cc" True st input
+                       `catch` \(e :: ExitCode) -> hPutStrLn stderr ("the program exited (" ++ show e ++ ")") >> pure st
+  writeIORef webSession st'
+  hFlush stdout
+  hFlush stderr
+#endif
 
 -- | The names the session defines, as written
 sessionNames :: Repl -> [String]
