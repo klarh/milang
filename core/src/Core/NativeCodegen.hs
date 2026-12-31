@@ -339,7 +339,7 @@ nExprToC0 st (Name n) =
       | not (T.null n) && let c = T.head n in c >= 'A' && c <= 'Z' ->
         pure $ "mi_auto_ctor(" ++ cStringLit (T.unpack n) ++ ")"
       -- (reflect left to run time: in a function that was not inlined)
-      | n == "reflect" ->
+      | n `elem` ["reflect", "reflectWith"] ->
         pure "(mi_error(NULL, \"reflect needs a function known at compile time (a function defined by name, as at the top level, not a value computed at run time)\"), mi_int(0))"
       | otherwise ->
         -- Variable not in scope — should have been captured.

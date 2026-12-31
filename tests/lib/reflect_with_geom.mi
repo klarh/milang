@@ -1,0 +1,16 @@
+-- Helpers for tests/reflect_with.mi: rotate and faceOf are large enough
+-- to be left as calls; _edge is small, inlined; fact is recursive.
+rotate p a =
+  c = a * a - 1.0
+  s = a * 2.0 + p.x * 0.5
+  (x = p.x * c - p.y * s + p.x * p.y * c * s - p.y * p.y * 0.25 + 1.0; y = p.y * c + p.x * s - p.x * p.x * c * s + p.y * 0.75 - 2.0; z = p.x * p.x + p.y * p.y + c * s * a - 3.0)
+_edge p = p.x * p.x + p.y * p.y + p.z * p.z
+faceOf p = if (_edge p > 1.0) (_edge (rotate p 0.5)) (_edge (rotate p 1.5))
+fact n = if (n <= 1) 1 (n * fact (n - 1))
+-- rotate: 2 calls here and 2 in each of faceOf's 2 calls (6); one more,
+-- given only known values, folds
+kernel p a =
+  q = rotate p a
+  r = rotate q a
+  fixed = rotate (x = 1.0; y = 0.0; z = 0.0) 2.0
+  faceOf r + faceOf q + fixed.x + fact (len (toString p.x))
