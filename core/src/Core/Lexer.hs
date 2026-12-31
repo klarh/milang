@@ -1,6 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 module Core.Lexer
   ( Parser, Assoc(..), OpTable
+  , decimal, float
   , PEnv(..), withFold
   , sc, scn
   , lexeme, lexemeN
@@ -120,11 +121,34 @@ operator = lexeme $ do
 
 -- | Integer literal
 intLiteral :: Parser Integer
-intLiteral = lexeme L.decimal
+intLiteral = lexeme decimal
 
 -- | Float literal
 floatLiteral :: Parser Double
-floatLiteral = lexeme L.float
+floatLiteral = lexeme float
+
+-- | Digits as an Integer. (Not L.decimal: megaparsec 9's number lexers
+-- build their result through Word, which on wasm32 has 32 bits, and give
+-- wrong numbers there.)
+decimal :: Parser Integer
+decimal = foldl (\a c -> a * 10 + toInteger (fromEnum c - fromEnum '0')) 0 <$> some digitChar <?> "integer"
+
+-- | A float as L.float reads one: digits, then a fraction, an exponent or
+-- both (1.5, 1.5e3, 1e3), as the nearest Double
+float :: Parser Double
+float = (do
+  ds <- some digitChar
+  frac <- optional (try (char '.' *> some digitChar))
+  ex <- optional (try expo)
+  case (frac, ex) of
+    (Nothing, Nothing) -> fail "a float needs a fraction or an exponent"
+    _ -> pure (read (ds ++ "." ++ maybe "0" id frac ++ maybe "" ('e' :) ex))) <?> "floating point number"
+  where
+    expo = do
+      _ <- char' 'e'
+      sign <- optional (oneOf ("+-" :: String))
+      e <- some digitChar
+      pure (maybe "" (\c -> if c == '-' then "-" else "") sign ++ e)
 
 -- | String literal with escape sequences
 stringLiteral :: Parser Text
