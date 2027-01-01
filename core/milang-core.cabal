@@ -56,6 +56,7 @@ executable milang-core
                    -- (the module cache's files: Core.ModuleCache)
                    , binary >= 0.8
                    , array >= 0.5
+                   , ghc-compact >= 0.1
                    , cryptohash-sha256 >= 0.11
                    , base16-bytestring >= 1.0
                    , containers >= 0.6
