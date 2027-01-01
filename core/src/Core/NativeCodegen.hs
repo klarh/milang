@@ -15,7 +15,7 @@ import Numeric (showHex)
 import Data.List (intercalate, nub, partition, isPrefixOf, isInfixOf, zip4, foldl')
 import Text.Read (readMaybe)
 import Control.Monad (when, unless, forM, foldM, foldM_, zipWithM)
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Core.Syntax
 import Core.CDedup (dedupeC, Item(..), Kind(..), splitItems)
 import Core.Builtins (runtimeBuiltins, runtimeDirect)
@@ -1321,35 +1321,76 @@ emitFlatFnNew st topLevel name allParams innerBody cacheKey = do
 
 -- | A worker value's type; WBot: not known yet (a call whose callee's
 -- result is still being worked out), compatible with any. WRec: a record
--- of such values (its tag and its fields, in order), a C struct passed by
--- value: no MiVal, fields array or arena either.
-data WT = WInt | WFloat | WBot | WRec Text [(Text, WT)] deriving (Eq, Show)
+-- of such values, or one of several (a tagged union: Just or Nothing, a
+-- shape's variants): its variants in order of tag, each with its fields in
+-- order. A C struct passed by value (with a tag when there are several
+-- variants): no MiVal, fields array or arena either.
+data WT = WInt | WFloat | WBot | WRec [WVariant] deriving (Eq, Show)
+
+type WVariant = (Text, [(Text, WT)])
 
 type WSig = ([WT], WT)
 
+-- | The type of values of either type (Nothing: none). Records of several
+-- tags make a union; one past eight variants or records nested four deep
+-- is not made (a list built in a loop would otherwise grow a level each
+-- round).
 joinWT :: WT -> WT -> Maybe WT
 joinWT WBot t = Just t
 joinWT t WBot = Just t
-joinWT (WRec t fs) (WRec u gs)
-  | t == u, map fst fs == map fst gs =
-      WRec t . zip (map fst fs) <$> zipWithM joinWT (map snd fs) (map snd gs)
+joinWT (WRec vs) (WRec ws) = do
+  let tags = Set.toAscList (Set.fromList (map fst vs ++ map fst ws))
+  us <- mapM (\t -> case (lookup t vs, lookup t ws) of
+                 (Just fs, Just gs)
+                   | map fst fs == map fst gs ->
+                       (,) t . zip (map fst fs) <$> zipWithM joinWT (map snd fs) (map snd gs)
+                   | otherwise -> Nothing
+                 (Just fs, Nothing) -> Just (t, fs)
+                 (Nothing, Just gs) -> Just (t, gs)
+                 (Nothing, Nothing) -> Nothing) tags
+  wLimit (WRec us)
 joinWT a b = if a == b then Just a else Nothing
+
+wLimit :: WT -> Maybe WT
+wLimit t = if wDepth t > 4 || wWidth t > 8 then Nothing else Just t
+  where
+    wDepth (WRec vs) = 1 + maximum (0 : [wDepth ft | (_, fs) <- vs, (_, ft) <- fs])
+    wDepth _ = 0 :: Int
+    wWidth (WRec vs) = maximum (length vs : [wWidth ft | (_, fs) <- vs, (_, ft) <- fs])
+    wWidth _ = 0 :: Int
+
+-- | Whether a value of type a can be used where one of type p is expected
+-- (converted, when a has fewer variants)
+wSub :: WT -> WT -> Bool
+wSub WBot _ = True
+wSub _ WBot = True
+wSub (WRec vs) (WRec ws) =
+  and [ maybe False (\gs -> map fst fs == map fst gs && and (zipWith wSub (map snd fs) (map snd gs))) (lookup t ws)
+      | (t, fs) <- vs ]
+wSub a b = a == b
 
 -- | A type with nothing unknown in it (WBot anywhere: not yet)
 wKnown :: WT -> Bool
 wKnown WBot = False
-wKnown (WRec _ fs) = all (wKnown . snd) fs
+wKnown (WRec vs) = all (all (wKnown . snd) . snd) vs
 wKnown _ = True
 
 -- | A number's type (not a record's)
 wScalar :: WT -> Bool
 wScalar t = case t of
-  WRec _ _ -> False
+  WRec _ -> False
   _ -> True
+
+-- | A type with what is not known taken to be an integer
+wDefault :: WT -> WT
+wDefault t = case t of
+  WBot -> WInt
+  WRec vs -> WRec [ (tg, [ (f, wDefault ft) | (f, ft) <- fs ]) | (tg, fs) <- vs ]
+  _ -> t
 
 wCType :: WT -> String
 wCType WFloat = "double"
-wCType r@(WRec _ _) = wStructName r
+wCType r@(WRec _) = wStructName r
 wCType _ = "int64_t"
 
 -- | A record type's C struct: named by its shape (so each program has one
@@ -1358,12 +1399,13 @@ wStructName :: WT -> String
 wStructName t = "_wrec_" ++ showHex (fnv (show t)) ""
   where fnv = foldl' (\h c -> ((h `xor` fromIntegral (ord c)) * 1099511628211) `mod` (2 ^ (64 :: Int))) (14695981039346656037 :: Integer)
 
-wFieldC :: Text -> String
-wFieldC f = "f_" ++ sanitizeName f
+-- | The C member holding field f of variant i
+wFieldC :: Int -> Text -> String
+wFieldC i f = "v" ++ show i ++ "_" ++ sanitizeName f
 
 -- | A value of the type, for the paths that give up (never used)
 wZero :: WT -> String
-wZero t@(WRec _ _) = "(" ++ wCType t ++ "){0}"
+wZero t@(WRec _) = "(" ++ wCType t ++ "){0}"
 wZero t = "(" ++ wCType t ++ ")0"
 
 -- | The C defining a record type's struct (and those of records in it):
@@ -1373,40 +1415,53 @@ wZero t = "(" ++ wCType t ++ ")0"
 -- (Laid out as CDedup's splitItems reads C: a struct's closing line on a
 -- line of its own, a function's body on lines of its own.)
 wStructDefs :: NCGState -> WT -> IO String
-wStructDefs st t@(WRec tag fs) = do
+wStructDefs st t@(WRec vs) = do
   done <- Set.member (wStructName t) <$> readIORef (ncgWStructs st)
-  if done then pure "" else wStructDefs1 st t tag fs
+  if done then pure "" else wStructDefs1 st t vs
 wStructDefs _ _ = pure ""
 
-wStructDefs1 :: NCGState -> WT -> Text -> [(Text, WT)] -> IO String
-wStructDefs1 st t tag fs = do
+wStructDefs1 :: NCGState -> WT -> [WVariant] -> IO String
+wStructDefs1 st t vs = do
   modifyIORef (ncgWStructs st) (Set.insert (wStructName t))
-  inner <- concat <$> mapM (wStructDefs st . snd) fs
-  tagVar <- internTag st (T.unpack tag)
-  shape <- internShape st [T.unpack f | (f, _) <- fs]
+  inner <- concat <$> mapM (wStructDefs st . snd) (concatMap snd vs)
+  tagVars <- mapM (internTag st . T.unpack . fst) vs
+  shapes <- mapM (\(_, fs) -> if null fs then pure "NULL" else internShape st [T.unpack f | (f, _) <- fs]) vs
   let nm = wStructName t
-      n = length fs
-      fromField i (f, ft) =
-        "  { MiVal _f = _v.as.rec.fields[" ++ show i ++ "];" ++
-        " if (strcmp(_v.as.rec.names[" ++ show i ++ "], " ++ cStringLit (T.unpack f) ++ ") != 0) return 0;" ++
+      tagged = length vs > 1
+      members = [ "  " ++ wCType ft ++ " " ++ wFieldC i f ++ ";" | (i, (_, fs)) <- zip [0 ..] vs, (f, ft) <- fs ]
+      fromField i k (f, ft) =
+        "    { MiVal _f = _v.as.rec.fields[" ++ show k ++ "];" ++
+        " if (strcmp(_v.as.rec.names[" ++ show k ++ "], " ++ cStringLit (T.unpack f) ++ ") != 0) return 0;" ++
         (case ft of
-           WFloat -> " if (_f.type != MI_FLOAT) return 0; _o->" ++ wFieldC f ++ " = _f.as.f; }\n"
-           WRec _ _ -> " if (!" ++ wStructName ft ++ "_from(_f, &_o->" ++ wFieldC f ++ ")) return 0; }\n"
-           _ -> " if (_f.type != MI_INT) return 0; _o->" ++ wFieldC f ++ " = _f.as.i; }\n")
-      boxField (f, ft) = case ft of
-        WFloat -> "mi_float(_s." ++ wFieldC f ++ ")"
-        WRec _ _ -> wStructName ft ++ "_box(_s." ++ wFieldC f ++ ")"
-        _ -> "mi_int(_s." ++ wFieldC f ++ ")"
+           WFloat -> " if (_f.type != MI_FLOAT) return 0; _o->" ++ wFieldC i f ++ " = _f.as.f; }\n"
+           WRec _ -> " if (!" ++ wStructName ft ++ "_from(_f, &_o->" ++ wFieldC i f ++ ")) return 0; }\n"
+           _ -> " if (_f.type != MI_INT) return 0; _o->" ++ wFieldC i f ++ " = _f.as.i; }\n")
+      fromVariant (i, ((_, fs), tv)) =
+        "  if (strcmp(_v.as.rec.tag, " ++ tv ++ ") == 0) {\n" ++
+        "    if (_v.as.rec.nfields != " ++ show (length fs) ++ ") return 0;\n" ++
+        (if tagged then "    _o->tag = " ++ show i ++ ";\n" else "") ++
+        concat (zipWith (fromField i) [0 :: Int ..] fs) ++ "    return 1;\n  }\n"
+      boxField i (f, ft) = case ft of
+        WFloat -> "mi_float(_s." ++ wFieldC i f ++ ")"
+        WRec _ -> wStructName ft ++ "_box(_s." ++ wFieldC i f ++ ")"
+        _ -> "mi_int(_s." ++ wFieldC i f ++ ")"
+      boxVariant (i, ((_, fs), tv, sh)) =
+        (if tagged then "  if (_s.tag == " ++ show i ++ ") " else "  ") ++
+        (if null fs then "return mi_make_rec(" ++ tv ++ ", 0, NULL, NULL);\n"
+         else "return mi_make_rec_s(" ++ tv ++ ", " ++ show (length fs) ++ ", " ++ sh ++
+              ", (MiVal[]){" ++ intercalate ", " (map (boxField i) fs) ++ "});\n")
   pure $ inner ++ unlines
     ([ "typedef struct {" ] ++
-     [ "  " ++ wCType ft ++ " " ++ wFieldC f ++ ";" | (f, ft) <- fs ] ++
+     [ "  int32_t tag;" | tagged ] ++ members ++
+     [ "  char _empty;" | not tagged, null members ] ++
      [ "} " ++ nm ++ ";"
      , "static __attribute__((unused)) int " ++ nm ++ "_from(MiVal _v, " ++ nm ++ " *_o) {"
-     , "  if (_v.type != MI_RECORD || _v.as.rec.nfields != " ++ show n ++ " || strcmp(_v.as.rec.tag, " ++ tagVar ++ ") != 0) return 0;"
-     , concat (zipWith fromField [0 :: Int ..] fs) ++ "  return 1;"
+     , "  if (_v.type != MI_RECORD) return 0;"
+     , concatMap fromVariant (zip [0 :: Int ..] (zip vs tagVars)) ++ "  return 0;"
      , "}"
      , "static __attribute__((unused)) MiVal " ++ nm ++ "_box(" ++ nm ++ " _s) {"
-     , "  return mi_make_rec_s(" ++ tagVar ++ ", " ++ show n ++ ", " ++ shape ++ ", (MiVal[]){" ++ intercalate ", " (map boxField fs) ++ "});"
+     , concatMap boxVariant (zip [0 :: Int ..] (zip3 vs tagVars shapes)) ++
+       (if tagged then "  return mi_make_rec(" ++ head tagVars ++ ", 0, NULL, NULL);" else "")
      , "}"
      ])
 
@@ -1423,12 +1478,13 @@ workerType sig = go
       if wScalar lt && wScalar rt then binopType op lt rt else Nothing
     go env (Record tag bs)
       | let fs = filter (not . skipBinding) bs
-      , not (null fs), all (\b -> bindDomain b == Value && null (bindParams b)) fs =
-          WRec tag <$> mapM (\b -> (,) (bindName b) <$> go env (bindBody b)) fs
+      , all (\b -> bindDomain b == Value && null (bindParams b)) fs = do
+          fts <- mapM (\b -> (,) (bindName b) <$> go env (bindBody b)) fs
+          wLimit (WRec [(tag, fts)])
     go env (FieldAccess e f) = do
       t <- go env e
       case t of
-        WRec _ fs -> lookup f fs
+        WRec [(_, fs)] -> lookup f fs
         -- (a field of a call whose result is still being worked out)
         WBot -> Just WBot
         _ -> Nothing
@@ -1441,14 +1497,37 @@ workerType sig = go
             joinWT tt et
       | otherwise = do
           st <- go env scrut
-          if st == WFloat || not (wScalar st) || null alts || not (all simpleAlt alts) then Nothing
-            else do
-              ts <- mapM (\(Alt _ _ b) -> go env b) alts
+          case st of
+            WRec _ -> do
+              -- (alternatives that cannot match are left out)
+              arms <- mapM (\(Alt pat g b) -> do
+                        m <- patTypes st pat
+                        case m of
+                          Nothing -> Just Nothing
+                          Just binds -> do
+                            let env' = foldr (uncurry Map.insert) env binds
+                            case g of
+                              Nothing -> pure ()
+                              Just ge -> do
+                                gt <- go env' ge
+                                if gt == WInt || gt == WBot then pure () else Nothing
+                            Just <$> go env' b) alts
+              case [t | Just t <- arms] of
+                [] -> Nothing
+                ts -> foldM joinWT WBot ts
+            -- (a call whose result is still being worked out: what the
+            -- patterns bind is not known yet either)
+            WBot | any (\(Alt p _ _) -> isRecPat p) alts -> do
+              ts <- mapM (\(Alt pat _ b) -> go (foldr (\v -> Map.insert v WBot) env (patVars pat)) b) alts
               foldM joinWT WBot ts
+            _ | st == WFloat || null alts || not (all simpleAlt alts) -> Nothing
+              | otherwise -> do
+                  ts <- mapM (\(Alt _ _ b) -> go env b) alts
+                  foldM joinWT WBot ts
     go env e
-      | Just (ln, ps, inits, lb) <- matchNativeTailLoop e = do
-          its <- mapM (go env) inits
-          let env' = foldr (uncurry Map.insert) env (zip ps its)
+      | Just lp@(ln, ps, _, lb) <- matchNativeTailLoop e = do
+          its <- loopVarTypes sig env lp
+          let env' = foldr (uncurry Map.insert) (Map.delete ln env) (zip ps its)
               sig' f = if f == ln then Just (its, WBot) else sig f
           workerType sig' env' lb
     go env (With body bs) = do
@@ -1466,9 +1545,56 @@ workerType sig = go
           t <- go env (bindBody b)
           Just (Map.insert (bindName b) t env)
       | otherwise = Nothing
+    isRecPat p = case p of
+      PRec _ _ -> True
+      _ -> False
+    patVars p = case p of
+      PVar v -> [v]
+      PRec _ fps -> concatMap (patVars . snd) fps
+      _ -> []
     simpleAlt (Alt (PLit (IntLit _)) Nothing _) = True
     simpleAlt (Alt PWild Nothing _) = True
     simpleAlt _ = False
+
+-- | The types of a loop's variables: what it starts with, joined with what
+-- it passes to itself (a variable starting as Nothing may become Just),
+-- until they settle
+loopVarTypes :: (Text -> Maybe WSig) -> Map.Map Text WT -> (Text, [Text], [Expr], Expr) -> Maybe [WT]
+loopVarTypes sig env (ln, ps, inits, lb) = do
+  its0 <- mapM (workerType sig env) inits
+  let iter k its =
+        let env' = foldr (uncurry Map.insert) (Map.delete ln env) (zip ps its)
+            sig' f = if f == ln then Just (its, WBot) else sig f
+            sites = [ ts | (f, ts) <- callSiteTypes sig' (Set.singleton ln) env' lb, f == ln, length ts == length ps ]
+        in case foldM (zipWithM joinWT) its sites of
+             Nothing -> Nothing
+             Just its'
+               | its' == its || k > (10 :: Int) -> Just its'
+               | otherwise -> iter (k + 1) its'
+  iter 0 its0
+
+-- | What a pattern binds, matched against a value of a record type in a
+-- worker: Nothing when it cannot be compiled there, Just Nothing when it
+-- never matches (a tag the type has not got, a field its variant lacks).
+patTypes :: WT -> Pat -> Maybe (Maybe [(Text, WT)])
+patTypes t pat = case pat of
+  PWild -> Just (Just [])
+  PVar v -> Just (Just [(v, t)])
+  PLit (IntLit _) | t == WInt -> Just (Just [])
+  PRec tag fps | WRec vs <- t -> case lookup tag vs of
+    Nothing -> Just Nothing
+    Just fs -> do
+      subs <- mapM (\(f, p) -> case patField fs f of
+                      Nothing -> Just Nothing
+                      Just (_, ft) -> patTypes ft p) fps
+      pure (concat <$> sequence subs)
+  _ -> Nothing
+
+-- | A pattern's field of a variant: by name, or _0, _1, ... by position
+patField :: [(Text, WT)] -> Text -> Maybe (Int, WT)
+patField fs f = case T.stripPrefix "_" f >>= (readMaybe . T.unpack) of
+  Just i | i >= 0, i < length fs, isNothing (lookup f fs) -> Just (i, snd (fs !! i))
+  _ -> lookup f (zip (map fst fs) (zip [0 ..] (map snd fs)))
 
 inInt64 :: Integer -> Bool
 inInt64 n = n >= toInteger (minBound :: Int64) && n <= toInteger (maxBound :: Int64)
@@ -1505,13 +1631,40 @@ callSiteTypes sig cands env0 = go env0
           fromMaybe WBot (binopType op lt rt)
         Record tag bs
           | let fs = filter (not . skipBinding) bs
-          , not (null fs), all (\b -> bindDomain b == Value && null (bindParams b)) fs ->
-              WRec tag [ (bindName b, ty env (bindBody b)) | b <- fs ]
+          , all (\b -> bindDomain b == Value && null (bindParams b)) fs ->
+              fromMaybe WBot (wLimit (WRec [(tag, [ (bindName b, ty env (bindBody b)) | b <- fs ])]))
         _ -> WBot
+    -- (following the names bound on the way: a call's arguments are often
+    -- computed from them)
     go env e = case appSpine e of
       (Name f, args@(_ : _)) | Set.member f cands, not (Map.member f env) ->
         (f, map (ty env) args) : concatMap (go env) args
-      _ -> concatMap (go env) (exprChildren e)
+      _ | Just lp@(ln, ps, inits, lb) <- matchNativeTailLoop e ->
+          -- (a loop: its variables have the loop's types)
+          let its = fromMaybe (map (ty env) inits) (loopVarTypes sig env lp)
+          in concatMap (go env) inits ++ go (foldr (uncurry Map.insert) (Map.delete ln env) (zip ps its)) lb
+      _ -> case e of
+        With b bs ->
+          let env' = foldl' (\en bd -> if bindDomain bd == Value && null (bindParams bd)
+                                         then Map.insert (bindName bd) (ty en (bindBody bd)) en
+                                         else Map.delete (bindName bd) en)
+                            env (filter (not . skipBinding) bs)
+          in go env' b ++ concatMap (go env' . bindBody) bs
+        Case scrut alts ->
+          let sty = ty env scrut
+          in go env scrut ++ concat
+               [ maybe [] (go env') (altGuard a) ++ go env' (altBody a)
+               | a <- alts
+               , let env' = case patTypes sty (altPat a) of
+                       Just (Just binds) -> foldr (uncurry Map.insert) env binds
+                       _ -> foldr Map.delete env (patNames (altPat a)) ]
+        Lam p b -> go (Map.delete (lamParamName p) env) b
+        _ -> concatMap (go env) (exprChildren e)
+    patNames p = case p of
+      PVar v -> [v]
+      PRec _ fps -> concatMap (patNames . snd) fps
+      PList ps r -> concatMap patNames ps ++ maybe [] pure r
+      _ -> []
 
 -- | Which of a group of functions get workers, and their signatures. outer:
 -- workers already planned that these may call. code: where to look for
@@ -1554,11 +1707,7 @@ planWorkers st outer cands0 code = do
       (cands2, sigs2) = infer 0 cands1 Map.empty
       -- parameters nothing says anything about are taken to be integers;
       -- then the signatures must check with concrete types everywhere
-      concrete = Map.map (\(pts, rt) -> (map intDefault pts, rt)) sigs2
-      intDefault t = case t of
-        WBot -> WInt
-        WRec tg fs -> WRec tg [ (f, intDefault ft) | (f, ft) <- fs ]
-        _ -> t
+      concrete = Map.map (\(pts, rt) -> (map wDefault pts, rt)) sigs2
       -- result types again with the concrete parameters, until they settle;
       -- a function whose result is still unknown (it never returns a value
       -- of its own) has no worker
@@ -1606,6 +1755,35 @@ emitWorker st wname self params paramCVars workers body = do
       callW f args = fst (workers Map.! f) ++ "(" ++ intercalate ", " args ++ ")"
       dbl (c, WFloat) = c
       dbl (c, _) = "((double)(" ++ c ++ "))"
+      noteType t = case t of
+        WRec _ -> modifyIORef usedTypes (t :)
+        _ -> pure ()
+      -- a value of type `from` as one of type `to` (a record as a union
+      -- with more variants, its fields likewise); when it cannot be, the
+      -- worker gives up there (the boxed code runs the call)
+      coerce (c, from) to
+        | from == to || to == WBot = pure c
+        | WRec vs <- from, WRec ws <- to = do
+            noteType from
+            noteType to
+            cid <- freshId st
+            let sv = "_cs" ++ show cid
+                tv = "_ct" ++ show cid
+                fromTagged = length vs > 1
+                toTagged = length ws > 1
+            arms <- mapM (\(i, (tag, fs)) -> case lookup tag (zip (map fst ws) (zip [0 :: Int ..] (map snd ws))) of
+                      Just (j, gs) | map fst fs == map fst gs -> do
+                        sets <- mapM (\((f, ft), (_, gt)) -> do
+                                  fc <- coerce (sv ++ "." ++ wFieldC i f, ft) gt
+                                  pure (tv ++ "." ++ wFieldC j f ++ " = " ++ fc ++ "; ")) (zip fs gs)
+                        pure ((if fromTagged then "if (" ++ sv ++ ".tag == " ++ show i ++ ") " else "") ++
+                              "{ " ++ (if toTagged then tv ++ ".tag = " ++ show j ++ "; " else "") ++ concat sets ++ "} ")
+                      _ -> pure ((if fromTagged then "if (" ++ sv ++ ".tag == " ++ show i ++ ") " else "") ++
+                                 "{ " ++ failC ++ "; } ")) (zip [0 :: Int ..] vs)
+            pure ("({ " ++ wCType from ++ " " ++ sv ++ " = " ++ c ++ "; " ++ wCType to ++ " " ++ tv ++
+                  " = " ++ wZero to ++ "; " ++ concat (if fromTagged then arms else take 1 arms) ++ tv ++ "; })")
+        | from == WBot = pure c
+        | otherwise = pure ("({ " ++ failC ++ "; " ++ wZero to ++ "; })")
       -- an expression and its type
       ex _ (IntLit n) = pure (cIntLit n, WInt)
       ex _ (FloatLit d) = pure ("((double)" ++ cDoubleLit d ++ ")", WFloat)
@@ -1634,22 +1812,24 @@ emitWorker st wname self params paramCVars workers body = do
                     " == -1) " ++ failC ++ "; (" ++ lc ++ ") " ++ intCOp op ++ " " ++ dv ++ "; })", WInt)
       ex ls e@(Case scrut alts)
         | Just (c, t, f) <- matchTruthiness scrut alts = do
+            let ty = resultType ls e
             (cc, _) <- ex ls c
-            (tc, _) <- ex ls t
-            (fc, _) <- ex ls f
-            pure ("(" ++ cc ++ " ? " ++ tc ++ " : " ++ fc ++ ")", resultType ls e)
+            tc <- ex ls t >>= \v -> coerce v ty
+            fc <- ex ls f >>= \v -> coerce v ty
+            pure ("(" ++ cc ++ " ? " ++ tc ++ " : " ++ fc ++ ")", ty)
         | otherwise = do
+            -- (as statements, each alternative that matches setting the
+            -- result and leaving)
             cid <- freshId st
-            let sv = "_ws" ++ show cid
-                ty = resultType ls e
-            (sc, _) <- ex ls scrut
-            arms <- mapM (\(Alt pat _ b) -> do
-                      (bc, _) <- ex ls b
-                      pure (case pat of
-                              PLit (IntLit n) -> "(" ++ sv ++ " == " ++ cIntLit n ++ ") ? " ++ bc ++ " : "
-                              _ -> "1 ? " ++ bc ++ " : ")) alts
-            pure ("({ int64_t " ++ sv ++ " = " ++ sc ++ "; " ++ concat arms ++
-                  "({ " ++ failC ++ "; " ++ wZero ty ++ "; }); })", ty)
+            let ty = resultType ls e
+                res = "_wcr" ++ show cid
+                done = "_wcd" ++ show cid
+            noteType ty
+            stmts <- caseStmts ls scrut alts (\ls' b -> do
+                       v <- ex ls' b
+                       c <- coerce v ty
+                       pure ("{ " ++ res ++ " = " ++ c ++ "; goto " ++ done ++ "; }"))
+            pure ("({ " ++ wCType ty ++ " " ++ res ++ "; " ++ stmts ++ " " ++ done ++ ": ; " ++ res ++ "; })", ty)
       ex ls e
         | Just (ln, ps, inits, lb) <- matchNativeTailLoop e = do
             cid <- freshId st
@@ -1658,9 +1838,13 @@ emitWorker st wname self params paramCVars workers body = do
                 done = "_wdone" ++ show cid
                 res = "_wres" ++ show cid
                 ty = resultType ls e
-            ivs <- mapM (ex ls) inits
-            let ls' = foldr (uncurry Map.insert) (Map.delete ln ls) (zip ps (zip vars (map snd ivs)))
-            bodyS <- tl (ln, vars, top, \c -> "{ " ++ res ++ " = " ++ c ++ "; goto " ++ done ++ "; }") ls' lb
+            noteType ty
+            let vtys = maybe (error "worker: untyped loop") (map wDefault)
+                         (loopVarTypes sigOf (tyEnv ls) (ln, ps, inits, lb))
+            mapM_ noteType vtys
+            ivs <- mapM (\(a, vt) -> ex ls a >>= \v -> (\c -> (c, vt)) <$> coerce v vt) (zip inits vtys)
+            let ls' = foldr (uncurry Map.insert) (Map.delete ln ls) (zip ps (zip vars vtys))
+            bodyS <- tl (ln, vars, vtys, top, ty, \c -> "{ " ++ res ++ " = " ++ c ++ "; goto " ++ done ++ "; }") ls' lb
             pure ("({ " ++ concat [wCType t ++ " " ++ v ++ " = " ++ c ++ "; " | (v, (c, t)) <- zip vars ivs] ++
                   wCType ty ++ " " ++ res ++ "; " ++ top ++ ": " ++ cancelCheck ++ bodyS ++ " " ++ done ++ ": ; " ++ res ++ "; })", ty)
       ex ls (With b bs) = do
@@ -1669,41 +1853,79 @@ emitWorker st wname self params paramCVars workers body = do
         pure ("({ " ++ decls ++ bc ++ "; })", bt)
       ex ls (Record tag bs) = do
         fcs <- mapM (\b -> (,) (bindName b) <$> ex ls (bindBody b)) (filter (not . skipBinding) bs)
-        let ty = WRec tag [ (f, t) | (f, (_, t)) <- fcs ]
+        let ty = WRec [(tag, [ (f, t) | (f, (_, t)) <- fcs ])]
         noteType ty
-        pure ("((" ++ wCType ty ++ "){ " ++ intercalate ", " [ "." ++ wFieldC f ++ " = " ++ c | (f, (c, _)) <- fcs ] ++ " })", ty)
+        pure (if null fcs then "(" ++ wZero ty ++ ")"
+              else "((" ++ wCType ty ++ "){ " ++ intercalate ", " [ "." ++ wFieldC 0 f ++ " = " ++ c | (f, (c, _)) <- fcs ] ++ " })", ty)
       ex ls (FieldAccess e f) = do
         (c, t) <- ex ls e
         case t of
-          WRec _ fs | Just ft <- lookup f fs -> pure ("(" ++ c ++ ")." ++ wFieldC f, ft)
+          WRec [(_, fs)] | Just ft <- lookup f fs -> pure ("(" ++ c ++ ")." ++ wFieldC 0 f, ft)
           _ -> error "worker: field of a non-record"
       ex ls e
-        | (Name f, args@(_ : _)) <- appSpine e, not (Map.member f ls), Just (_, rt) <- sigOf f = do
-            acs <- mapM (fmap fst . ex ls) args
+        | (Name f, args@(_ : _)) <- appSpine e, not (Map.member f ls), Just (fpts, rt) <- sigOf f = do
+            acs <- mapM (\(a, p) -> ex ls a >>= \v -> coerce v p) (zip args fpts)
             pure ("({ " ++ wCType rt ++ " _c = " ++ callW f acs ++ "; if (__builtin_expect(mi_int_fail, 0)) " ++
                   failC ++ "; _c; })", rt)
       ex _ _ = error "worker: unsupported expression"
       resultType ls e = case workerType sigOf (tyEnv ls) e of
-        Just t -> deflt t
+        Just t -> wDefault t
         Nothing -> error "worker: untyped expression"
-      deflt t = case t of
-        WBot -> WInt
-        WRec tg fs -> WRec tg [ (f, deflt ft) | (f, ft) <- fs ]
-        _ -> t
-      noteType t = modifyIORef usedTypes (t :)
       bindings ls [] = pure ("", ls)
       bindings ls (b:rest) = do
         cid <- freshId st
         let v = "_wl" ++ show cid
         (c, t) <- ex ls (bindBody b)
+        noteType t
         (more, ls') <- bindings (Map.insert (bindName b) (v, t) ls) rest
         pure (wCType t ++ " " ++ v ++ " = " ++ c ++ "; " ++ more, ls')
+      -- a case as statements: for each alternative, its test, then the
+      -- names it binds and `arm` of its body (which leaves: returns, jumps
+      -- to a loop or past the case); when none matches, the worker gives up
+      caseStmts ls scrut alts arm = do
+        cid <- freshId st
+        let sv = "_ws" ++ show cid
+        (sc, stTy) <- ex ls scrut
+        noteType stTy
+        alts' <- mapM (\(Alt pat g b) -> do
+                   m <- patC sv stTy pat
+                   case m of
+                     Nothing -> pure ""
+                     Just (conds, binds) -> do
+                       decls <- mapM (\(n, (c, t)) -> do
+                                  vid <- freshId st
+                                  let v = "_wp" ++ show vid
+                                  pure ((n, (v, t)), wCType t ++ " " ++ v ++ " = " ++ c ++ "; ")) binds
+                       let ls' = foldr (uncurry Map.insert) ls (map fst decls)
+                       bodyS <- arm ls' b
+                       guardS <- case g of
+                         Nothing -> pure bodyS
+                         Just ge -> do
+                           (gc, _) <- ex ls' ge
+                           pure ("if (" ++ gc ++ ") " ++ bodyS)
+                       pure ("if (" ++ (if null conds then "1" else intercalate " && " conds) ++ ") { " ++
+                             concatMap snd decls ++ guardS ++ " } ")) alts
+        pure ("{ " ++ wCType stTy ++ " " ++ sv ++ " = " ++ sc ++ "; " ++ concat alts' ++ failC ++ "; }")
+      -- a pattern's tests and bindings against C value v of type t
+      -- (Nothing: it never matches)
+      patC v t pat = case pat of
+        PWild -> pure (Just ([], []))
+        PVar n -> pure (Just ([], [(n, (v, t))]))
+        PLit (IntLit n) -> pure (Just (["(" ++ v ++ ") == " ++ cIntLit n], []))
+        PRec tag fps | WRec vs <- t, Just i <- lookup tag (zip (map fst vs) [0 :: Int ..]) -> do
+          let fs = snd (vs !! i)
+              tagC = [ "(" ++ v ++ ").tag == " ++ show i | length vs > 1 ]
+          subs <- mapM (\(f, p) -> case patField fs f of
+                          Nothing -> pure Nothing
+                          Just (k, ft) -> patC ("(" ++ v ++ ")." ++ wFieldC i (fst (fs !! k))) ft p) fps
+          pure (fmap (\rs -> (tagC ++ concatMap fst rs, concatMap snd rs)) (sequence subs))
+        _ -> pure Nothing
       -- statements for an expression in tail position: in the loop (name,
-      -- variables, label) whose own calls jump back to the label, ending with
-      -- `finish` of the result
-      tl (ln, vars, top, _) ls e
+      -- variables and their types, label) whose own calls jump back to the
+      -- label, ending with `finish` of the result (of type resTy)
+      tl (ln, vars, vtys, top, _, _) ls e
         | Just args <- matchCallChain ln e, length args == length vars, not (Map.member ln ls) = do
-            avs <- mapM (ex ls) args
+            avs <- mapM (\(a, vt) -> ex ls a >>= \v -> (\c -> (c, vt)) <$> coerce v vt) (zip args vtys)
             cid <- freshId st
             let tmps = ["_wt" ++ show cid ++ "_" ++ show i | i <- [0 .. length vars - 1]]
             pure ("{ " ++ concat [wCType t ++ " " ++ tv ++ " = " ++ a ++ "; " | (tv, (a, t)) <- zip tmps avs] ++
@@ -1714,6 +1936,8 @@ emitWorker st wname self params paramCVars workers body = do
             ts <- tl ctx ls t
             es <- tl ctx ls e
             pure ("if (" ++ cc ++ ") " ++ ts ++ " else " ++ es)
+        | Just (_, stTy) <- scrutTy ls scrut, WRec _ <- stTy =
+            caseStmts ls scrut alts (\ls' b -> tl ctx ls' b)
         | otherwise = do
             cid <- freshId st
             let sv = "_ws" ++ show cid
@@ -1734,8 +1958,11 @@ emitWorker st wname self params paramCVars workers body = do
             (decls, ls') <- bindings ls (filter (not . skipBinding) bs)
             bs' <- tl ctx ls' b
             pure ("{ " ++ decls ++ bs' ++ " }")
-      tl (_, _, _, finish) ls e = finish . fst <$> ex ls e
-  bodyS <- tl (self, wparams, "_w_top", \c -> "return " ++ c ++ ";") locals0 body
+      tl (_, _, _, _, resTy, finish) ls e = do
+        v <- ex ls e
+        finish <$> coerce v resTy
+      scrutTy ls scrut = (,) () . wDefault <$> workerType sigOf (tyEnv ls) scrut
+  bodyS <- tl (self, wparams, pts, "_w_top", rty, \c -> "return " ++ c ++ ";") locals0 body
   used <- readIORef usedTypes
   defs <- concat <$> mapM (wStructDefs st) (nub (rty : pts ++ used))
   addTopDef st $ defs ++ unlines
@@ -1749,9 +1976,9 @@ emitWorker st wname self params paramCVars workers body = do
     , "}"
     , ""
     ]
-  -- (a record argument is converted when it is one of the struct's shape,
+  -- (a record argument is converted when it is one of the struct's shapes,
   -- with its fields computed: the struct's _from)
-  let recArgs = [ (i, cv, t) | (i, cv, t@(WRec _ _)) <- zip3 [0 :: Int ..] paramCVars pts ]
+  let recArgs = [ (i, cv, t) | (i, cv, t@(WRec _)) <- zip3 [0 :: Int ..] paramCVars pts ]
       recVar i = "_wa" ++ show i
       guardC = intercalate " && " $
         [ cv ++ ".type == " ++ (if t == WFloat then "MI_FLOAT" else "MI_INT")
@@ -1759,12 +1986,12 @@ emitWorker st wname self params paramCVars workers body = do
         [ wStructName t ++ "_from(" ++ cv ++ ", &" ++ recVar i ++ ")" | (i, cv, t) <- recArgs ]
       argC = [ case t of
                  WFloat -> cv ++ ".as.f"
-                 WRec _ _ -> recVar i
+                 WRec _ -> recVar i
                  _ -> cv ++ ".as.i"
              | (i, cv, t) <- zip3 [0 :: Int ..] paramCVars pts ]
       boxC = case rty of
         WFloat -> "mi_float"
-        WRec _ _ -> wStructName rty ++ "_box"
+        WRec _ -> wStructName rty ++ "_box"
         _ -> "mi_int"
   pure $ "  if (!__atomic_load_n(&" ++ offVar ++ ", __ATOMIC_RELAXED)) {\n" ++
          concat [ "    " ++ wStructName t ++ " " ++ recVar i ++ ";\n" | (i, _, t) <- recArgs ] ++

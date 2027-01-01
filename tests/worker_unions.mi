@@ -1,0 +1,48 @@
+-- Numeric functions over tagged unions (Just/Nothing, a shape's variants)
+-- get unboxed workers too; every way out of one must still give the
+-- program's own result.
+isqrt n lo hi =
+  mid = (lo + hi) / 2
+  sq = mid * mid
+  if (lo > hi) Nothing (if (sq == n) (Just mid) (if (sq < n) (isqrt n (mid + 1) hi) (isqrt n lo (mid - 1))))
+squares i acc = if (i == 0) acc (squares (i - 1) (acc + (isqrt i 0 i -> Just v = v; Nothing = 0)))
+
+-- variants with different fields, matched with a guard and a literal
+Shape = {Circle r; Rect w h}
+area s = s ->
+  Circle r = 3 * r * r
+  Rect w h | w == h = w * w
+  Rect w 0 = 0 - w
+  Rect w h = w * h
+shapes i acc = if (i == 0) acc (shapes (i - 1) (acc + area (if (i % 3 == 0) (Circle i) (if (i % 3 == 1) (Rect i i) (Rect i (i % 2))))))
+
+-- a union given from boxed code, and returned to it
+bump m = m ->
+  Just v = Just (v + 1)
+  Nothing = Nothing
+
+-- a union inside a record
+step st = st.best ->
+  Nothing = (n = st.n + 1; best = Just st.n)
+  Just b = (n = st.n + 1; best = if (st.n % 7 == 3) (Just st.n) (Just b))
+walk k st = if (k == 0) st (walk (k - 1) (step st))
+
+-- a loop whose variable starts as Nothing and becomes Just: the worker
+-- gives up, the boxed code finishes
+firstOver lim =
+  go i found = if (i > 50) found (go (i + 1) (found -> Nothing = (if (i * i > lim) (Just i) Nothing); Just v = Just v))
+  go 0 Nothing
+
+-- overflow inside a union
+grow n m = if (n == 0) m (grow (n - 1) (m -> Just v = Just (v * 5); Nothing = Nothing))
+
+main world =
+  k = len world.argv - 1
+  world.io.println (toString (squares (1000 + k) 0))
+  world.io.println (toString (shapes (30 + k) 0))
+  world.io.println (toString [bump (Just (4 + k)), bump Nothing])
+  r = walk (20 + k) (n = 0; best = Nothing)
+  world.io.println (toString [r.n])
+  world.io.println (toString r.best)
+  world.io.println (toString (firstOver (200 + k)))
+  world.io.println (toString (grow (40 + k) (Just 1)))
