@@ -42,6 +42,26 @@ known end is run by the interpreter, below), and the depth is at most 16.
 An unrolling that does not reach the end is thrown away: the call is left
 as it was written.
 
+### Inlining
+
+A call of a function given arguments not known at compile time is inlined
+when the function is small: at most 60 nodes, plus a discount for each known
+argument its body folds on (a case on it, a field read of it, a call of it).
+A larger function stays a call, so its body is not copied into every call
+site. Whatever their size, these are always inlined: a function given a
+function (specialised on it); one that quotes its parameters, as `if`
+does, which only inlining can do; and one that splices. An argument that is
+a record of computed fields, read more than once, has each of those fields
+computed once and named, rather than copied into every read.
+
+`MILANG_INLINE=n` sets the 60. In milang-bits' tests, lower allowances give
+less C and compile faster, and higher ones more of both: 15 gives about 8%
+less C than 60, and 120 gives 10% more C and 2.5 times the reduction time.
+The default is where calls of small helpers, and the lambdas they are
+given, still fold. Below about 30, helpers like `reverse` stay calls, and
+what they are given stays a closure; below 20, `milang run --interpret` can
+use a program's own extension of an operator in a module's code.
+
 ### Evaluating constant calls
 
 A call to a recursive function whose arguments are all concrete (parsing a
