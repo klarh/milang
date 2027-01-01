@@ -656,14 +656,20 @@ MI_SHARED MI_TLS MiNenvNode *mi_nenv_list MI_INIT(NULL);
 // threads, so one heap's marks never look current to another's collection.
 MI_SHARED MI_TLS int mi_gc_epoch MI_INIT(0);
 MI_SHARED int mi_gc_epoch_counter MI_INIT(0);
+// An environment is one allocation: its node in mi_nenv_list, then the
+// header, then the fields. (Two, calloc'd and freed apart, cost a program
+// building many closures a sixth of its time. Free lists by size, reusing
+// the ones a collection frees, were faster still for some programs and
+// slower for others: they hand out memory scattered where fresh memory
+// comes in order.)
+#define MI_NENV_NODE ((sizeof(MiNenvNode) + 7) & ~(size_t)7)
 static void *mi_nenv_alloc(size_t size) {
-  void *raw = mi_safe_calloc(1, MI_NENV_HDR + size);
-  ((int*)raw)[1] = mi_heap_id;
-  void *env = (char*)raw + MI_NENV_HDR;
-  MiNenvNode *node = (MiNenvNode*)mi_safe_malloc(sizeof(MiNenvNode));
-  node->raw = raw; node->nfields = (int)(size / sizeof(MiVal));
+  MiNenvNode *node = (MiNenvNode*)mi_safe_calloc(1, MI_NENV_NODE + MI_NENV_HDR + size);
+  node->raw = (char*)node + MI_NENV_NODE;
+  ((int*)node->raw)[1] = mi_heap_id;
+  node->nfields = (int)(size / sizeof(MiVal));
   node->next = mi_nenv_list; mi_nenv_list = node;
-  return env;
+  return (char*)node->raw + MI_NENV_HDR;
 }
 static MiVal mi_native_env_n(MiVal (*fn)(MiVal, void*), void *env, int nfields) {
   MiVal r; r.type = MI_NATIVE; r.as.native.fn = fn; r.as.native.env = env; r.as.native.env_nfields = nfields; return r;
@@ -1152,7 +1158,7 @@ static void mi_gc_collect_arena(void) {
     while (*_np) {
       MiNenvNode *nn = *_np;
       if (*(int*)nn->raw == mi_gc_epoch) { _np = &nn->next; nenv_kept++; }
-      else { *_np = nn->next; free(nn->raw); free(nn); }
+      else { *_np = nn->next; free(nn); }
     }
   }
   if (mi_gc_stats) {
