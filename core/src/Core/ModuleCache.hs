@@ -44,6 +44,7 @@ import System.IO.Unsafe (unsafePerformIO)
 import System.Mem.StableName (StableName, makeStableName, hashStableName, eqStableName)
 import Data.Array (listArray, elems, (!))
 import GHC.Float (castDoubleToWord64, castWord64ToDouble)
+import GHC.Compact (compactWithSharing, getCompact)
 
 import Core.Syntax
 import Core.Reduce (ReduceLog(..), ExplainEvent(..), Short(..))
@@ -266,7 +267,11 @@ moduleCacheLookup key = do
     case decodeOrFail bytes of
       Right (_, _, (v, (rl, (nodes, root)))) | v == formatVersion -> do
         case unflatten nodes root of
-          Just e -> do
+          Just e0 -> do
+            -- (in a compact region: the garbage collector does not go
+            -- through it again, as it would go through a module at every
+            -- major collection of the compilation)
+            e <- getCompact <$> compactWithSharing e0
             -- (used: the last to go when the cache is trimmed)
             now <- getCurrentTime
             setModificationTime path now `catch` (\(_ :: IOException) -> pure ())
