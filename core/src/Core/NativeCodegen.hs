@@ -909,9 +909,11 @@ nExprToC0 st (Namespace bindings) = do
       -- The "body" is the last binding's name, or a record of all bindings
   (bindDecls, newScope, _) <- emitBindings st { ncgAfterGC = False } runtimeBs
   -- Return a record containing all the namespace's bindings
-  let n = length runtimeBs
-      namesArr = "(const char*[]){" ++ intercalate ", " [cStringLit (T.unpack (bindName b)) | b <- runtimeBs] ++ "}"
-      fieldsArr = "(MiVal[]){" ++ intercalate ", " [maybe "mi_int(0)" id (Map.lookup (bindName b) newScope) | b <- runtimeBs] ++ "}"
+  -- (not the compiler's copies of the prelude's, _S<n>_truthy)
+  let shown = [ b | b <- runtimeBs, stripShadowPrefix (bindName b) == bindName b ]
+      n = length shown
+      namesArr = "(const char*[]){" ++ intercalate ", " [cStringLit (T.unpack (bindName b)) | b <- shown] ++ "}"
+      fieldsArr = "(MiVal[]){" ++ intercalate ", " [maybe "mi_int(0)" id (Map.lookup (bindName b) newScope) | b <- shown] ++ "}"
   modTag <- internTag st "_module_"
   -- (the bindings' roots end with the block: the record holds their values)
   wid <- freshId st
