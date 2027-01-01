@@ -189,8 +189,14 @@ minRecDepth = 8
 -- site gains little there and makes the generated C (and the C compiler's
 -- time) grow with each copy; much lower, though, and helpers like reverse
 -- stop being inlined, leaving the lambdas they pass to fold as closures.
+-- MILANG_INLINE=n sets it (0: only where known arguments fold the body;
+-- higher: fewer calls, more code), to measure where between code size and
+-- calls a program is best placed.
+{-# NOINLINE maxInlineSize #-}
 maxInlineSize :: Int
-maxInlineSize = 60
+maxInlineSize = unsafePerformIO $ do
+  v <- lookupEnv "MILANG_INLINE"
+  pure (maybe 60 (\x -> maybe 60 (max 0) (readMaybe x)) v)
 
 
 -- | Maximum number of times a single recursive function may be unrolled
@@ -1057,7 +1063,11 @@ reduceD d env0 (App f x) =
           Lam _ _ | envReflect env, Name n <- f, keptHelper env n, isNamedFn env f, not (withFn xr)
                   , reflectKeepsCall f' (reducedArgKind xr : later) ->
             App f xr
+          -- (Never one with a quoted parameter, as if's #then: quoting is
+          -- done where it is inlined; a call would compute every branch.
+          -- Nor one that splices: splicing is done at compile time.)
           Lam _ _ | not (envReflect env), isNamedFn env f, not (withFn xr), sizeExceeds maxInlineSize f'
+                  , not (quotesParams f'), not (containsSplice f')
                   , keepCall env f' (reducedArgKind xr : later) ->
             App f xr
           -- (the argument reduced above is the one the rules that reduce
@@ -1293,7 +1303,15 @@ reduceD d env (Splice e) =
        Name _ -> Splice val  -- residual: name not yet resolved
        _ -> case spliceExprM val of
               Just expr -> reduceD d env expr
-              Nothing   -> Splice val  -- can't splice non-AST value
+              -- (a call of a function making code, left as a call, such
+              -- as a helper not inlined for its size: run, the code it
+              -- makes spliced. Only such a call, and only when it makes
+              -- quoted code: other code here is a splice's own, as if's
+              -- branches are)
+              Nothing | (Name _, _ : _) <- collectApp val
+                      , Just v@(Record t _) <- evalConstCall d env val
+                      , t `Set.member` quotedTags, Just expr <- spliceExprM v -> reduceD d env expr
+                      | otherwise -> Splice val  -- can't splice non-AST value
 
 -- CFunction is already fully concrete
 reduceD _ _ e@(CFunction {}) = e
@@ -5004,6 +5022,18 @@ reducedArgKind x
   | isLamValue x = ArgFn
   | isConcrete x || recordLike x = ArgKnown
   | otherwise = ArgUnknown
+
+-- | The tags of quoted code's records (see quoteExpr)
+quotedTags :: Set.Set Text
+quotedTags = Set.fromList
+  [ "Int", "Float", "SizedInt", "SizedFloat", "String", "Var", "Op", "App", "Lam", "Rec"
+  , "Case", "List", "Thunk", "Access", "With", "Let", "Quote", "Splice", "Builtin" ]
+
+-- | Whether a function quotes any of its parameters (#then)
+quotesParams :: Expr -> Bool
+quotesParams e = case e of
+  Lam p b -> isQuotedParam p || quotesParams b
+  _ -> False
 
 -- | Whether reflectWith keeps calls of the helper n as calls
 keptHelper :: Env -> Text -> Bool

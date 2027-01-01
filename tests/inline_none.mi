@@ -1,0 +1,9 @@
+-- With no inlining allowance (MILANG_INLINE=0, in inline_none.mi.env), a
+-- function that quotes its parameters (if's #then and #else) is still
+-- inlined: as a call, it would compute every branch, and fib would not end
+fib n = if (n < 2) n (fib (n - 1) + fib (n - 2))
+both a b = a && b
+main world =
+  k = len world.argv
+  world.io.println (toString (fib (14 + k)))
+  world.io.println (toString (both (k > 0) (fib (10 + k) > 50)))
