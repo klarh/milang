@@ -1,6 +1,8 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE DeriveGeneric #-}
 module Core.Syntax where
 
+import GHC.Generics (Generic)
 import Data.Char (isDigit)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -11,7 +13,7 @@ data SrcPos = SrcPos
   { srcFile :: !String
   , srcLine :: !Int
   , srcCol  :: !Int
-  } deriving (Show, Eq)
+  } deriving (Show, Eq, Ord, Generic)
 
 prettySrcPos :: SrcPos -> String
 prettySrcPos (SrcPos f l c) = f ++ ":" ++ show l ++ ":" ++ show c
@@ -26,7 +28,7 @@ data Domain
   | Trait       -- name :~ expr       (effect/capability annotation)
   | Doc         -- name :? expr       (documentation)
   | Parse       -- (op) :! expr       (operator precedence/associativity)
-  deriving (Show, Eq)
+  deriving (Show, Eq, Ord, Generic)
 
 -- | Core expression type — both AST and value representation.
 -- After partial evaluation, fully-reduced nodes are literals/records;
@@ -54,7 +56,7 @@ data Expr
   | CFunction !Text !Text CType [CType] !Bool  -- header, C name, return type, param types, standard import flag
   | Builtin !Text               -- resolved builtin reference (unshadowable)
   | Error !Text                 -- reduction error (type error, trait violation, etc.)
-  deriving (Show, Eq)
+  deriving (Show, Eq, Ord, Generic)
 
 -- | C type representation for FFI
 -- CInt/CUInt carry bit width (8, 16, 32, 64) for correct struct layout and casts
@@ -69,7 +71,7 @@ data CType = CInt !Int | CUInt !Int | CLong | CULong | CFloat | CFloat32 | CStri
            | CLenOut Text        -- out-parameter receiving a length (pointee type),
                                  -- not part of the result
            | CStrNonNull         -- returned char* as a Str (NULL becomes "")
-  deriving (Show, Eq)
+  deriving (Show, Eq, Ord, Generic)
 
 -- | A binding in any domain. The domain tag determines how the
 -- reducer processes it.
@@ -79,7 +81,7 @@ data Binding = Binding
   , bindParams :: ![Text]       -- f x y = ... → params = [x, y]
   , bindBody   :: Expr
   , bindPos    :: !(Maybe SrcPos)
-  } deriving (Show, Eq)
+  } deriving (Show, Eq, Ord, Generic)
 
 -- | Get the binding name of a lambda parameter (strips # for quoted params)
 lamParamName :: Text -> Text
@@ -106,14 +108,14 @@ data Pat
   | PRec !Text [(Text, Pat)] -- Tag { field = pat, ... }
   | PList [Pat] (Maybe Text) -- [a, b] or [a, ...rest]
   | PWild                    -- _ (match anything, don't bind)
-  deriving (Show, Eq)
+  deriving (Show, Eq, Ord, Generic)
 
 -- | Case alternative
 data Alt = Alt
   { altPat   :: Pat
   , altGuard :: Maybe Expr
   , altBody  :: Expr
-  } deriving (Show, Eq)
+  } deriving (Show, Eq, Ord, Generic)
 
 -- | Immediate subexpressions (binding bodies, case guards and bodies, ...).
 exprChildren :: Expr -> [Expr]

@@ -1,4 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE DeriveGeneric #-}
 module Core.Reduce
   ( reduce, reduceProgram, reduceWithEnv, Env, emptyEnv, builtinEnv
   , Warning(..), warnings, takeEvalFailures, takeEvalOverBudget
@@ -10,6 +11,7 @@ module Core.Reduce
   , builtinNames
   , worldCapabilities, Target(..), Threads(..), targetWorld, builtinEnvFor
   , markReduced, valueToExpr
+  , ReduceLog(..), Short(..), captureReduceLog, replayReduceLog
   ) where
 
 import Core.Capabilities (CapContext(..), CapIssue(..), capabilityIssues)
@@ -45,6 +47,7 @@ import qualified Data.IntMap.Strict as IntMap
 import qualified Data.Sequence as Seq
 import System.Environment (lookupEnv)
 import System.IO (hPutStrLn, stderr)
+import GHC.Generics (Generic)
 
 -- ── Environment ───────────────────────────────────────────────────
 
@@ -405,7 +408,10 @@ data ExplainEvent
   | ExplainStopped !Text !Text         -- unrolling stopped: the function, why
   | ExplainTime !Double                -- the binding's own reduction (CPU
                                        -- seconds, not its dependencies')
-  deriving (Show)
+  | ExplainCachedTime !Double          -- an ExplainTime of a module loaded
+                                       -- from the module cache: the time
+                                       -- reducing it took when it was cached
+  deriving (Show, Generic)
 
 -- | For --explain, a top-level binding's reduction forced and timed when
 -- its value is first needed: its own time, less that of the bindings it
@@ -456,6 +462,57 @@ noteExplain owner ev = do
 explained :: Text -> ExplainEvent -> a -> a
 explained owner ev x = unsafePerformIO (noteExplain owner ev >> pure x)
 {-# NOINLINE explained #-}
+
+-- | What reducing a module left in the reducer's logs and budgets, kept
+-- with it in the module cache: replayed when it is loaded from there, a
+-- compilation reports, warns and spends as it would reducing it again.
+-- (The evaluation memo is not kept: its entries name the module's
+-- functions as the module does, as the program's calls do not.)
+data ReduceLog = ReduceLog
+  { rlExplain    :: [(Text, ExplainEvent)]  -- newest first, as explainLog
+  , rlFailures   :: [(Text, Text)]          -- newest first, as evalFailures
+  , rlOverBudget :: [(Text, Short)]         -- newest first, as evalOverBudget
+  , rlSpent      :: Map.Map Text Int64      -- added to evalSpent, by binding
+  , rlSpentTotal :: !Int64
+  , rlTooBig     :: Set.Set (Text, Text)    -- added to evalTooBig
+  } deriving (Show, Generic)
+
+-- | Run act (which forces a module's reduction), and what it added to the
+-- logs and budgets. What --explain notes is noted whether or not it is on,
+-- for a compilation that explains to find it in the cache; the logs go on
+-- as they were, with what act added when it is noted.
+captureReduceLog :: IO a -> IO (a, ReduceLog)
+captureReduceLog act = do
+  on <- readIORef explainOn
+  ex0 <- atomicModifyIORef' explainLog (\l -> ([], l))
+  fa0 <- atomicModifyIORef' evalFailures (\l -> ([], l))
+  ob0 <- atomicModifyIORef' evalOverBudget (\l -> ([], l))
+  (m0, t0) <- readIORef evalSpent
+  tb0 <- readIORef evalTooBig
+  writeIORef explainOn True
+  r <- act
+  writeIORef explainOn on
+  ex <- atomicModifyIORef' explainLog (\l -> (if on then l ++ ex0 else ex0, l))
+  fa <- atomicModifyIORef' evalFailures (\l -> (l ++ fa0, l))
+  ob <- atomicModifyIORef' evalOverBudget (\l -> (l ++ ob0, l))
+  (m1, t1) <- readIORef evalSpent
+  tb1 <- readIORef evalTooBig
+  let spent = Map.filter (/= 0) (Map.unionWith (+) m1 (Map.map negate m0))
+  pure (r, ReduceLog ex fa ob spent (t1 - t0) (Set.difference tb1 tb0))
+
+-- | A cached module's log, as though it had been reduced here (its times
+-- marked as the cache's)
+replayReduceLog :: ReduceLog -> IO ()
+replayReduceLog rl = do
+  on <- readIORef explainOn
+  let cached (o, ev) = case ev of
+        ExplainTime t -> (o, ExplainCachedTime t)
+        _ -> (o, ev)
+  when on $ atomicModifyIORef' explainLog (\l -> (map cached (rlExplain rl) ++ l, ()))
+  atomicModifyIORef' evalFailures (\l -> (rlFailures rl ++ l, ()))
+  atomicModifyIORef' evalOverBudget (\l -> (rlOverBudget rl ++ l, ()))
+  atomicModifyIORef' evalSpent (\(m, t) -> ((Map.unionWith (+) m (rlSpent rl), t + rlSpentTotal rl), ()))
+  atomicModifyIORef' evalTooBig (\x -> (Set.union x (rlTooBig rl), ()))
 
 -- | What was noted, oldest first
 takeExplain :: IO [(Text, ExplainEvent)]
@@ -5447,7 +5504,7 @@ evalMemo = unsafePerformIO (newIORef Map.empty)
 
 -- | Why a call was not run to its end at compile time
 data Short = ShortCall | ShortBinding | ShortTotal
-  deriving (Eq)
+  deriving (Eq, Show, Generic)
 
 {-# NOINLINE evalBudgeted #-}
 evalBudgeted :: Bool -> Bool -> Text -> (Maybe Value -> Value -> IO (Maybe Value)) -> Text -> Expr -> [Binding] -> Maybe Value

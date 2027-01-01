@@ -102,7 +102,21 @@ compiler, flags, FFI sources and headers) starts the cached binary without
 compiling. The cache keeps the 256 programs used last. `--no-cache`, or
 `MILANG_NO_BIN_CACHE=1`, compiles afresh.
 
-It also notes the files each build read (the program, its imports, FFI
+Each imported module is reduced on its own when it is loaded, with its own
+prelude, and kept reduced in a second cache (`~/.cache/milang/modules` on
+Linux): a compilation importing a module reduced before, by the same
+milang, for the same target and with the same `MILANG_INLINE` and
+`MILANG_COMPILE_EFFORT`, loads it reduced rather than reducing it again. A
+module is cached with what reducing it noted, and that is replayed when it
+is loaded: `--explain` reports the work, the warnings for calls that
+failed or ran out of budget at compile time are the same, and the work
+counts against the compilation's budget as it did when it was reduced, so
+a program compiles the same way from the cache as without it. The cache
+keeps 1 GiB, the modules used last. `--no-cache`, or
+`MILANG_NO_MODULE_CACHE=1`, reduces every module afresh;
+`MILANG_DEBUG_MODULE_CACHE=1` prints what each module's loading took.
+
+`milang run` also notes the files each build read (the program, its imports, FFI
 headers and the C beside them). When none of them has changed since, and
 the same milang runs it the same way from the same directory, the cached
 binary starts at once, without reading or reducing the program. A build

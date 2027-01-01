@@ -1,0 +1,4 @@
+-- (module_floats: floats a module reduces to, kept exactly by the module cache)
+nz = 0.0 * (0.0 - 1.0)
+pz = 0.0 * 1.0
+nan = 0.0 / 0.0
