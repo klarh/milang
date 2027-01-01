@@ -72,12 +72,49 @@ The partial evaluator **is** the optimizer. There is no separate optimization pa
 
 The code generator takes the reduced AST and emits a single, self-contained C file. This file includes:
 
-- **An embedded runtime** — an arena allocator, a tagged union value type (`MiVal`), environment chains, a mark-sweep garbage collector, and built-in functions.
-- **Arena allocation** — init-time values (prelude, AST) are allocated from 1 MB arena blocks. Eval-time environments use a malloc-based pool with automatic garbage collection.
-- **Garbage collection** — a mark-sweep GC runs periodically during evaluation, reclaiming unreachable environment entries and calling finalizers on managed FFI pointers. This keeps memory bounded for long-running programs.
+- **An embedded runtime** — an arena allocator, a tagged union value type (`MiVal`), environment chains, a garbage collector, and built-in functions.
+- **Garbage collection** — values are allocated from an arena, and a copying collector moves what is still reachable to a fresh one when the heap has grown to four times what the last collection kept, calling finalizers on managed FFI pointers that are not (see [the standard library](../language/stdlib.md) for the settings).
 - **Tagged unions** — every runtime value is a `MiVal` with a `tag` (`MI_INT`, `MI_FLOAT`, `MI_STRING`, `MI_CLOSURE`, `MI_RECORD`, etc.) and a payload.
 - **Tail-call optimization** — `tail` calls are compiled to `goto` jumps, so recursive functions run in constant stack space. Tail calls through function values return a pending call to their caller, which makes it in a loop (a trampoline).
 - **Closures** — functions that capture variables are represented as a code pointer plus an environment chain of bindings.
+
+### Numeric code without the heap
+
+A function that only computes with numbers, and with records of numbers,
+also gets a copy (a *worker*) over plain C values: `int64_t`, `double`, and
+a C struct for a record, passed by value. A worker allocates nothing, so it
+neither makes garbage nor waits for the collector, and the C compiler can
+keep its values in registers. The function tries its worker first, whenever
+its arguments are of the worker's types, and runs its ordinary code when
+they are not or when the worker cannot finish: an integer that outgrows 64
+bits (the program's bignums), a division by zero, a case no alternative
+matches, `floor` of a float too large for an `Int`. The result is the same
+either way, only slower in the second case.
+
+What a worker can compute:
+
+- integers and floats, their arithmetic and comparisons, `if` and `case`
+  on them;
+- records of numbers (`(x = 1.0; y = 2.0)`, as a struct), reading their
+  fields, and tagged unions of them (`Just v` or `Nothing`, a type's
+  variants, as a struct with a tag), matched by `case` with constructor
+  patterns, literals and guards;
+- `float`, `floor`, `ceil`, `round`, `bitAnd`, `bitOr`, `bitXor` and
+  std/math's functions (`sqrt`, `sin`, `pow`, ...);
+- calls of other functions that have workers, and of itself, with loops
+  for tail calls.
+
+Parameter types are guessed from the calls the compiler sees, and the
+types of names a local function uses from around it from their values. A
+loop inside code that cannot have a worker as a whole (`main`, a function
+that also prints) gets one of its own. A recursive function passing a
+function on to itself unchanged (`sumRange f lo hi acc = ... sumRange f
+(lo + 1) hi (acc + f lo)`) is copied for each lambda it is called with, so
+that the loop calls no closure and can have a worker too.
+
+Strings, lists and closures stay on the heap. For numeric data in bulk,
+milang-bits' `ndarray` keeps it in C memory, outside the collector's heap,
+and `packed` in one string rather than a value for each number.
 
 The generated C compiles with `gcc` (or `clang`) and links against the standard C library:
 
