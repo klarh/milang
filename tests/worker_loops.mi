@@ -1,0 +1,15 @@
+-- A loop in code that cannot be a worker as a whole (main, here) is
+-- lifted into a function of the names it uses, which gets the worker;
+-- every way out of one must still give the program's own result.
+integrate f a b n =
+  h = (b - a) / float n
+  go i acc = if (i >= n) (acc * h) (go (i + 1) (acc + f (a + h * (float i + 0.5))))
+  go 0 0.0
+main world =
+  k = len world.argv - 1
+  -- captured floats and integers
+  world.io.println (toString (integrate (\x -> x * x) 0.0 3.0 (1000 + k)))
+  -- a loop overflowing into bignums: the fallback finishes it
+  base = 7 + k
+  pw i acc = if (i == 0) acc (pw (i - 1) (acc * base))
+  world.io.println (toString (pw 40 1))

@@ -1,0 +1,19 @@
+-- Numeric workers compute float, floor, ceil, round, the bit operations
+-- and std/math's functions themselves; where those would give a bignum or
+-- an error, the boxed code gives the program's own result.
+m = import "std/math"
+-- distance from the origin, summed over a grid
+dist i j acc = if (i == 0) acc (if (j == 0) (dist (i - 1) 50 acc) (dist i (j - 1) (acc + m.sqrt (float (i * i + j * j)))))
+-- rounding of halves and negatives
+rounds i acc = if (i > 20) acc (rounds (i + 1) (acc + round (float i / 2.0 - 5.0) * 1000 + floor (0.0 - float i / 3.0) * 10 + ceil (float i / 4.0)))
+-- a hash mixing bits
+mix i h = if (i == 0) h (mix (i - 1) (bitXor (h * 31 % 1000003) (bitAnd i 255) + bitOr i 1))
+-- floor of a float past Int64: a bignum
+big k = floor (1.0e30 * float k)
+main world =
+  k = len world.argv - 1
+  world.io.println (toString (dist (50 + k) 50 0.0))
+  world.io.println (toString (rounds k 0))
+  world.io.println (toString (mix (100000 + k) 7))
+  world.io.println (toString (big (3 + k)))
+  world.io.println (toString (m.pow (2.0 + float k) 10.0))
