@@ -7,7 +7,8 @@ import Core.Syntax
 import Core.Reduce (substExpr, exprFreeVars, exprSize)
 import qualified Data.Text as T
 import qualified Data.Set as Set
-import Data.List (nub)
+import Data.List (nub, foldl')
+import qualified Data.Map.Strict as Map
 
 -- | Apply all optimization passes to the top-level expression.
 optimize :: Expr -> Expr
@@ -15,6 +16,7 @@ optimize = wrapTailRecBindings
          . everywhere lastStmtResult
          . everywherePrelude specializeKnownCalls
          . everywhere betaReduce
+         . specializeStaticFns
          . everywherePrelude fuseFoldMap
 
 -- | A block whose result is its last statement (`{ ...; _stmt = e; _stmt }`,
@@ -227,6 +229,141 @@ specializeKnownCalls
 -- These are handled by fusion into fold, which IS specialized above.
 
 specializeKnownCalls e = e
+
+-- | Specialization on a function argument: a top-level function calling
+-- itself with one of its parameters passed on unchanged (sumRange f lo hi
+-- acc = ... sumRange f (lo + 1) hi (acc + f lo)), called with a lambda
+-- there that uses only top-level names, gets a copy with the lambda in
+-- place of the parameter, and the call calls the copy. betaReduce then
+-- applies the lambda where the copy called the parameter: the loop no
+-- longer calls a closure (and, on numbers, the code generator can make it
+-- a worker). At most eight copies of a function, of at most 400 nodes
+-- each; a function whose name is bound anywhere else is left alone.
+specializeStaticFns :: Expr -> Expr
+specializeStaticFns (Namespace bs0) =
+  let binders = allBinders (Namespace bs0)
+      tops = Set.fromList [ bindName b | b <- bs0 ]
+      -- (function name -> parameters, body, positions passed on unchanged)
+      cands = Map.fromList
+        [ (bindName b, (ps, body, st))
+        | b <- bs0, bindDomain b == Value
+        , let (ps, body) = lamsOf (foldr Lam (bindBody b) (bindParams b))
+        , length ps >= 2, exprSize body <= 400
+        , Map.findWithDefault (0 :: Int) (bindName b) binders == 1
+        , Set.member (bindName b) (exprFreeVars body)
+        , let st = staticPositions (bindName b) ps body
+        , not (null st) ]
+      -- the calls to specialize: (function, position, lambda); the
+      -- lambda's names are top-level ones bound nowhere else (not a local
+      -- of the same name where it is written, nor one inside the function)
+      onlyTop n = Set.member n tops && Map.findWithDefault (0 :: Int) n binders == 1
+      keyOf e = case spine e of
+        (Name f, args) | Just (ps, body, st) <- Map.lookup f cands, length args >= length ps ->
+          [ (f, i, a) | i <- st, let a = args !! i, isClosedLam onlyTop a
+                      , Set.null (Set.intersection (exprFreeVars a) (Map.keysSet (allBinders body))) ]
+        _ -> []
+      found = nub (collectAll keyOf (Namespace bs0))
+      perFn = Map.fromListWith (++) [ (f, [k]) | k@(f, _, _) <- found ]
+      chosen = concat [ take 8 ks | ks <- Map.elems perFn ]
+      -- (_S0_: a top-level name the optimizer adds, see Main's optimizerNames)
+      names = [ (k, "_S0_" <> f <> "__spec" <> T.pack (show n))
+              | (n, k@(f, _, _)) <- zip [(1 :: Int) ..] chosen ]
+      -- a copy: the parameter gone, the lambda in its place, its calls of
+      -- itself calling the copy without that argument
+      copyOf (k@(f, i, lam), nm) =
+        let (ps, body, _) = cands Map.! f
+            p = ps !! i
+            ps' = [ q | (j, q) <- zip [0 ..] ps, j /= i ]
+            body' = subst p lam (dropArg f i (length ps) nm body)
+        in Binding { bindName = nm, bindParams = [], bindBody = foldr Lam body' ps'
+                   , bindDomain = Value, bindPos = Nothing } <$ Just k
+      copies = [ b | Just b <- map copyOf names ]
+      rewrite e = case spine e of
+        (Name f, args) | Just (ps, _, st) <- Map.lookup f cands, length args >= length ps
+                       , (i, nm) : _ <- [ (i, nm) | i <- st, Just nm <- [lookup (f, i, args !! i) names] ] ->
+          foldl App (Name nm) [ a | (j, a) <- zip [0 ..] args, j /= i ]
+        _ -> e
+  in if null names then Namespace bs0
+     -- (the copies first: functions, defined before any value that calls
+     -- one is computed)
+     else Namespace (copies ++ map (\b -> b { bindBody = everywhere rewrite (bindBody b) }) bs0)
+specializeStaticFns e = e
+
+-- | A function's parameters (its lambdas) and body
+lamsOf :: Expr -> ([T.Text], Expr)
+lamsOf (Lam p b) | not (isQuotedParam p) = let (ps, body) = lamsOf b in (p : ps, body)
+lamsOf e = ([], e)
+
+spine :: Expr -> (Expr, [Expr])
+spine = go []
+  where go acc (App f x) = go (x : acc) f
+        go acc f = (f, acc)
+
+-- | The positions of f's parameters that every use of f in its body passes
+-- on unchanged (f only ever called with all its arguments; the parameter
+-- never bound again inside)
+staticPositions :: T.Text -> [T.Text] -> Expr -> [Int]
+staticPositions f ps body =
+  let n = length ps
+      inner = allBinders body
+      uses = collectAll (\e -> case spine e of
+                           (Name g, args@(_ : _)) | g == f -> [args]
+                           _ -> []) body
+      -- (every occurrence of f is the head of one of these calls)
+      occurrences = countName f body
+      saturated = all (\as -> length as >= n) uses && length uses == occurrences
+  in if not saturated then []
+     else [ i | (i, p) <- zip [0 ..] ps, Map.notMember p inner
+              , all (\as -> as !! i == Name p) uses ]
+
+-- | How many times each name is bound (bindings, lambdas, patterns)
+allBinders :: Expr -> Map.Map T.Text Int
+allBinders = foldl' (\m n -> Map.insertWith (+) n 1 m) Map.empty . go
+  where
+    go e = case e of
+      Lam p b -> lamParamName p : go b
+      With b bs -> concatMap goB bs ++ go b
+      Namespace bs -> concatMap goB bs
+      Record _ bs -> concatMap (go . bindBody) bs
+      Case sc alts -> go sc ++ concat [ patVars pat ++ maybe [] go g ++ go b | Alt pat g b <- alts ]
+      _ -> concatMap go (exprChildren e)
+    goB b = bindName b : bindParams b ++ go (bindBody b)
+    patVars p = case p of
+      PVar v -> [v]
+      PRec _ fs -> concatMap (patVars . snd) fs
+      PList qs r -> concatMap patVars qs ++ maybe [] pure r
+      _ -> []
+
+-- | Occurrences of a name
+countName :: T.Text -> Expr -> Int
+countName n e = case e of
+  Name m -> if m == n then 1 else 0
+  _ -> sum (map (countName n) (exprChildren e))
+
+-- | What f finds in every sub-expression, outermost first; a call is seen
+-- whole (its head and all its arguments), not also as the partial
+-- applications it is made of
+collectAll :: (Expr -> [a]) -> Expr -> [a]
+collectAll f e = f e ++ concatMap (collectAll f) (subExprs e)
+  where
+    subExprs x = case x of
+      App _ _ -> let (hd, args) = spine x in hd : args
+      _ -> exprChildren x
+
+-- | A lambda using no names but top-level ones (and its own)
+isClosedLam :: (T.Text -> Bool) -> Expr -> Bool
+isClosedLam onlyTop e = case e of
+  Lam _ _ -> all onlyTop (Set.toList (exprFreeVars e)) && exprSize e <= 200
+  _ -> False
+
+-- | f's calls of itself (with n arguments or more) as calls of nm without
+-- argument i
+dropArg :: T.Text -> Int -> Int -> T.Text -> Expr -> Expr
+dropArg f i n nm = everywhere go
+  where
+    go e = case spine e of
+      (Name g, args) | g == f, length args >= n -> foldl App (Name nm) [ a | (j, a) <- zip [0 ..] args, j /= i ]
+      _ -> e
 
 -- | Generate a unique specialization name by scanning sub-expressions for
 -- existing names with the same prefix. Prevents name collisions when
