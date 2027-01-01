@@ -1,0 +1,36 @@
+-- Functions over records of numbers get unboxed workers (C structs); every
+-- way out of one must still give the program's own result.
+add a b = (x = a.x + b.x; y = a.y + b.y)
+walk n p d = if (n == 0) p (walk (n - 1) (add p d) d)
+
+-- overflow inside a record: the boxed code finishes with bignums
+grow n p = if (n == 0) p (grow (n - 1) (x = p.x * 3; y = p.y + 1))
+
+-- floats and integers in one record
+mix n r = if (n == 0) r (mix (n - 1) (i = r.i + 1; f = r.f * 0.5))
+
+-- a record result read by a caller
+norm2 p = p.x * p.x + p.y * p.y
+
+-- constructor-like functions (a record worker each) used as values
+box n = (v = n)
+pair a b = (l = a; r = b)
+
+cmul a b = (re = a.re * b.re - a.im * b.im; im = a.re * b.im + a.im * b.re)
+pow z k = if (k == 0) (re = 1.0; im = 0.0) (cmul z (pow z (k - 1)))
+
+main world =
+  k = len world.argv - 1
+  r1 = walk (1000 + k) (x = 0; y = 0) (x = 2; y = 3)
+  r2 = grow (60 + k) (x = 1; y = 0)
+  r3 = mix (10 + k) (i = 0; f = 1.0)
+  r4 = walk (3 + k) (x = 1; y = 2) (x = 1; y = 1)
+  p = pow (re = 0.0; im = 1.0) (4 + k)
+  world.io.println (toString [r1.x, r1.y, norm2 r1])
+  world.io.println (toString [r2.x, r2.y])
+  world.io.println (toString [r3.i])
+  world.io.println (toString r3.f)
+  world.io.println (toString [r4.x, r4.y])
+  world.io.println (toString [p.re, p.im])
+  world.io.println (toString (map (\b -> b.v) (map box [1, 2, 3 + k])))
+  world.io.println (toString (map (\q -> q.l + q.r) (map (pair 1) [10, 20 + k])))
