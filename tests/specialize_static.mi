@@ -1,0 +1,18 @@
+-- A recursive function passing a parameter on unchanged, called with a
+-- lambda there, is copied with the lambda in place (see Optimize's
+-- specializeStaticFns): only when the lambda's names are the top-level
+-- ones wherever it goes.
+k = 100
+t = 1000
+sumR f lo hi acc = if (lo > hi) acc (sumR f (lo + 1) hi (acc + f lo))
+-- (a body binding t of its own)
+sumT f lo hi acc =
+  t = lo * 2
+  if (lo > hi) acc (sumT f (lo + 1) hi (acc + f t))
+-- k here is the parameter, not the top-level k
+scaled k = sumR (\i -> i * k) 0 10 0
+main world =
+  world.io.println (toString (sumR (\i -> i * i) 0 10 0))
+  world.io.println (toString (sumR (\i -> i + k) 0 10 0))
+  world.io.println (toString (scaled 2))
+  world.io.println (toString (sumT (\x -> x + t) 0 3 0))

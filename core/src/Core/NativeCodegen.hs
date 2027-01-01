@@ -1281,7 +1281,7 @@ emitFlatFnNew st topLevel name allParams innerBody cacheKey = do
           outerSig f = case Map.lookup f outerWorkers of
             Just (_, sg) -> Just sg
             Nothing -> builtinKey st f >>= builtinWSig
-          capEnv = guessCaptures outerSig (ncgLocalDefs st) caps
+          capEnv = guessNames st outerSig caps
           code = [ withCaps c | c <- ncgLocalCode st, not (Set.member name (shadowsIn c)) ]
           wbody = withCaps (opOrToBinOp innerBody)
       mine <- if any (\c -> Map.findWithDefault WBot c capEnv == WBot) caps then pure Map.empty
@@ -1831,19 +1831,9 @@ liftLoop st (ln, ps, inits, lb) = do
         Just (_, sg) -> Just sg
         Nothing -> builtinKey st f >>= builtinWSig
       initFvs = [ fv | fv <- Set.toList (Set.unions (map exprFreeVars inits)), Map.member fv (ncgScope st) ]
-      env = guessCaptures outerSig (ncgLocalDefs st) (nub (fvs ++ initFvs))
-      known v = case Map.lookup v env of
-        Just t | t /= WBot -> True
-        _ -> case inferType st (Name v) of
-          NInt -> True
-          NFloat -> True
-          _ -> False
-      envK = Map.union (Map.filter (/= WBot) env)
-                       (Map.fromList [ (v, t) | v <- fvs ++ initFvs, Map.notMember v env || env Map.! v == WBot
-                                     , Just t <- [case inferType st (Name v) of
-                                                    NInt -> Just WInt
-                                                    NFloat -> Just WFloat
-                                                    _ -> Nothing] ])
+      env = guessNames st outerSig (nub (fvs ++ initFvs))
+      known v = Map.findWithDefault WBot v env /= WBot
+      envK = Map.filter (/= WBot) env
   if not (all known fvs) || length ps + length fvs > 16 then pure Nothing else do
     cid <- freshId st
     let fname = T.pack ("_lift" ++ show cid)
@@ -1878,21 +1868,33 @@ shadowsIn x = case x of
   Lam p b -> Set.insert (lamParamName p) (shadowsIn b)
   _ -> Set.empty
 
--- | The types of captured names, from their values in the blocks around
--- (what these use in turn guessed likewise, a few levels deep)
-guessCaptures :: (Text -> Maybe WSig) -> Map.Map Text Expr -> [Text] -> Map.Map Text WT
-guessCaptures sig defs caps = Map.fromList [ (c, wDefaultNum (guess (3 :: Int) c)) | c <- caps ]
+-- | The types of names a worker is given from the code around it (a local
+-- function's captures, a lifted loop's names): from their values in the
+-- blocks around, what these use in turn guessed likewise a few levels
+-- deep, and the types the code generator knows. WBot: not known (no
+-- worker, rather than one guessing it is an integer).
+guessNames :: NCGState -> (Text -> Maybe WSig) -> [Text] -> Map.Map Text WT
+guessNames st sig names = Map.fromList [ (c, guess (3 :: Int) c) | c <- names ]
   where
-    guess 0 _ = WBot
-    guess k c = case Map.lookup c defs of
-      Nothing -> WBot
+    defs = ncgLocalDefs st
+    -- (builtins whose results are numbers, though not computed in a worker)
+    sig' f = case sig f of
+      Just s -> Just s
+      Nothing -> case builtinKey st f of
+        Just "len" -> Just ([WBot], WInt)
+        _ -> Nothing
+    guess k c = case (if k > 0 then Map.lookup c defs else Nothing) of
       Just e ->
         let fvs = Set.toList (exprFreeVars e)
             env = Map.fromList [ (v, t) | v <- fvs, let t = guess (k - 1) v, t /= WBot ]
-        in guessType sig env e
-    -- (a value nothing is known about stays unknown: no worker, rather
-    -- than one guessing it is an integer)
-    wDefaultNum t = t
+        in case guessType sig' env e of
+             WBot -> known c
+             t -> t
+      Nothing -> known c
+    known c = case inferType st (Name c) of
+      NInt -> WInt
+      NFloat -> WFloat
+      _ -> WBot
 
 -- | Emit the worker of a flat function; returns the code its boxed
 -- function starts with, to call it.
