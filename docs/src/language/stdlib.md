@@ -235,22 +235,33 @@ at once, see tasks (`world.task`) in [IO & the World](./io.md#tasks).
 |----------|-----------|-------------|
 | `gc_manage` | `Pointer : Native : Managed` | Wrap an FFI pointer with a finalizer for automatic GC cleanup. See [C FFI — Memory Management](./ffi.md#memory-management-for-ffi-pointers). |
 
-Compiled programs collect garbage with a copying collector. The first
-collection comes once 8 MiB has been allocated, and each later one once the
-heap is the larger of 8 MiB and four times what the last collection kept. A
-program that keeps little alive therefore stays at a few megabytes, and one
-that keeps a lot copies it once for every three times as much it allocates.
-Each half of a `par` collects on the same rule, on its own heap.
+Compiled programs collect garbage with a copying collector, by
+generations. What a collection finds alive is copied once, into the old
+part of the heap; later collections copy only what is alive among the
+values made since the one before (values do not change once made, so old
+ones cannot point to newer ones), and leave the old part where it is. A
+full collection, copying both, comes when the old part has grown to four
+times what the last full one kept.
+
+The first collection comes once 8 MiB has been allocated, and each later
+one once the new values take the larger of 8 MiB and three times what the
+last full collection kept. A program that keeps little alive therefore
+stays at a few megabytes, and one that builds a large structure as it goes
+(parsing a big input) copies each part of it about twice, rather than at
+every collection. Each half of a `par` collects on the same rule, on its
+own heap.
 
 `MILANG_GC_GROWTH=n` sets the four (at least 2): a larger `n` collects less
 often in more memory. At 2, programs that parse large inputs took a third
 longer than at 4 in half the memory; at 8, 5–10% less time than at 4 in
-twice the memory.
+twice the memory. `MILANG_GC_GENERATIONS=0` makes every collection a full
+one (generations made parsing JSON, CSV and msgpack 15–20% faster).
 
 Two more environment variables help when looking into memory use:
 
-- `MILANG_GC_STATS=1` reports each collection on stderr (memory before and
-  after, closure environments kept, roots).
+- `MILANG_GC_STATS=1` reports each collection on stderr (whether it is a
+  full one, memory before and after, the old part's size, closure
+  environments kept, roots).
 - `MILANG_GC_STRESS=n` collects after every `n` bytes allocated, in place of
   the rule above. With a small `n` it is slow, and that is its use:
   `make test-stress` runs the test suite this way under AddressSanitizer, so

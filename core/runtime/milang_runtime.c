@@ -62,9 +62,9 @@ MI_SHARED MI_TLS int mi_par_depth MI_INIT(0);
 // ── Arena allocator ──
 #define MI_ARENA_BLOCK_SIZE (1024 * 1024)
 // The first collection comes after 8 MiB has been allocated; each later one
-// after the larger of that and MI_GC_GROWTH times what the last one kept (a
-// small tool stays small, and one with much live data still collects
-// seldom)
+// after the larger of that and (MI_GC_GROWTH - 1) times what the last full
+// one kept (a small tool stays small, and one with much live data still
+// collects seldom; see mi_old_first)
 #ifndef MI_ARENA_GC_THRESHOLD
 #define MI_ARENA_GC_THRESHOLD (8 * 1024 * 1024)
 #endif
@@ -79,6 +79,20 @@ MI_SHARED MI_TLS MiArena mi_arena MI_INIT({0});
 MI_SHARED MI_TLS size_t mi_arena_total MI_INIT(0);
 MI_SHARED MI_TLS size_t mi_arena_gc_next MI_INIT(MI_ARENA_GC_THRESHOLD);
 MI_SHARED MI_TLS int mi_arena_gc_running MI_INIT(0);
+// Generations. A collection copies what is reached in the young part of
+// the heap to blocks that become old, and leaves the old part where it is
+// (as it does a waiting heap's): old data cannot point to young data, as
+// values do not change once made, but for a closure's environment, which
+// may be filled in after it is made and is looked through at every
+// collection. When the old part has grown to MI_GC_GROWTH times what the
+// last full collection kept, a collection copies both.
+// The heap's blocks, closure environments and managed pointers are each
+// one list, young first: these are where the old ones start (NULL: none)
+MI_SHARED MI_TLS MiArenaBlock *mi_old_first MI_INIT(NULL);
+MI_SHARED MI_TLS size_t mi_old_total MI_INIT(0);
+MI_SHARED MI_TLS size_t mi_old_next MI_INIT(0);
+// MILANG_GC_GENERATIONS=0: every collection copies all of the heap
+MI_SHARED int mi_gc_generations MI_INIT(1);
 // MILANG_GC_STRESS=n: collect after every n bytes allocated (for testing
 // that every live value is reachable from a root)
 MI_SHARED size_t mi_gc_stress MI_INIT(0);
@@ -102,6 +116,8 @@ __attribute__((constructor)) static void mi_gc_stress_init(void) {
     size_t n = (size_t)strtoull(g, NULL, 10);
     mi_gc_growth = n < 2 ? 2 : n;
   }
+  const char *gen = getenv("MILANG_GC_GENERATIONS");
+  if (gen && *gen == '0') mi_gc_generations = 0;
   const char *s = getenv("MILANG_GC_STRESS");
   if (s && *s) {
     mi_gc_stress = (size_t)strtoull(s, NULL, 10);
@@ -245,6 +261,7 @@ typedef struct MiGcManaged {
   struct MiGcManaged *gc_next;
 } MiGcManaged;
 MI_SHARED MI_TLS MiGcManaged *mi_gc_managed_list MI_INIT(NULL);
+MI_SHARED MI_TLS MiGcManaged *mi_managed_old MI_INIT(NULL);  // (see mi_old_first)
 
 // ── MiBignum: arbitrary-precision integer ──
 typedef struct MiBignum {
@@ -652,6 +669,7 @@ static MiVal mi_native_env(MiVal (*fn)(MiVal, void*), void *env) {
 #define MI_NENV_HDR 8
 typedef struct MiNenvNode { void *raw; int nfields; struct MiNenvNode *next; } MiNenvNode;
 MI_SHARED MI_TLS MiNenvNode *mi_nenv_list MI_INIT(NULL);
+MI_SHARED MI_TLS MiNenvNode *mi_nenv_old MI_INIT(NULL);  // (see mi_old_first)
 // The epoch of the heap's latest collection. Epochs are numbered across all
 // threads, so one heap's marks never look current to another's collection.
 MI_SHARED MI_TLS int mi_gc_epoch MI_INIT(0);
@@ -1117,11 +1135,20 @@ static void mi_gc_collect_arena(void) {
   if (mi_arena_gc_running) return;
   mi_arena_gc_running = 1;
   mi_gc_epoch = __atomic_add_fetch(&mi_gc_epoch_counter, 1, __ATOMIC_RELAXED);
-  MiArenaBlock *old = mi_arena.head;
+  // (a full collection: everything is young)
+  int major = !mi_gc_generations || !mi_old_first || mi_old_total >= mi_old_next;
+  if (major) { mi_old_first = NULL; mi_nenv_old = NULL; mi_managed_old = NULL; mi_old_total = 0; }
+  // The young blocks, taken off the old ones
+  MiArenaBlock *old = mi_arena.head, *oldgen = mi_old_first;
+  if (oldgen) {
+    if (old == oldgen) old = NULL;
+    else { MiArenaBlock *b = old; while (b->next != oldgen) b = b->next; b->next = NULL; }
+  }
   mi_arena.head = NULL;
   mi_arena_total = 0;
   mi_gc_old_count = 0;
   mi_gc_add_ranges(old, 1);
+  mi_gc_add_ranges(oldgen, 0);
   for (MiFrozen *fz = mi_frozen; fz; fz = fz->up) mi_gc_add_ranges(fz->blocks, 0);
   qsort(mi_gc_old, mi_gc_old_count, sizeof(MiGcRange), mi_gc_range_cmp);
   // Copy global and pinned roots (the main heap's: a `par` half only reads
@@ -1137,45 +1164,79 @@ static void mi_gc_collect_arena(void) {
     *mi_gc_roots[i] = mi_val_to_arena(*mi_gc_roots[i]);
   mi_tc_fn = mi_val_to_arena(mi_tc_fn);
   mi_tc_arg = mi_val_to_arena(mi_tc_arg);
+  // Old closure environments: one filled in after it was made may hold
+  // young values
+  for (MiNenvNode *nn = mi_nenv_old; nn; nn = nn->next) {
+    MiVal *f = (MiVal*)((char*)nn->raw + MI_NENV_HDR);
+    for (int i = 0; i < nn->nfields; i++) f[i] = mi_val_to_arena(f[i]);
+  }
   // Managed pointers: finalizers still to run need their free functions
   for (MiGcManaged *m = mi_gc_pending_final; m; m = m->gc_next)
     m->native_fn = mi_val_to_arena(m->native_fn);
-  // ...and so do the ones not reached now (which may in turn reach others)
+  // ...and so do the ones not reached now (which may in turn reach others),
+  // and the old ones (which are not looked for)
   for (MiGcManaged *m = mi_gc_managed_list; m; m = m->gc_next)
     if (m->gc_mark != mi_gc_epoch) m->native_fn = mi_val_to_arena(m->native_fn);
+  // (the young ones not reached are dead)
   { MiGcManaged **mp = &mi_gc_managed_list;
-    while (*mp) {
+    while (*mp && *mp != mi_managed_old) {
       MiGcManaged *m = *mp;
       if (m->gc_mark != mi_gc_epoch) {
         *mp = m->gc_next; m->gc_next = mi_gc_pending_final; mi_gc_pending_final = m;
       } else mp = &m->gc_next;
     }
   }
-  // Closure environments not reached are dead (their fields would point
-  // into the old arena): free them
+  mi_managed_old = mi_gc_managed_list;
+  // Young closure environments not reached are dead (their fields would
+  // point into the blocks freed below): free them
   size_t nenv_kept = 0;
   { MiNenvNode **_np = &mi_nenv_list;
-    while (*_np) {
+    while (*_np && *_np != mi_nenv_old) {
       MiNenvNode *nn = *_np;
       if (*(int*)nn->raw == mi_gc_epoch) { _np = &nn->next; nenv_kept++; }
       else { *_np = nn->next; free(nn); }
     }
   }
+  mi_nenv_old = mi_nenv_list;
+  size_t copied = mi_arena_total;
   if (mi_gc_stats) {
     size_t before = 0;
     for (MiArenaBlock *b = old; b; b = b->next) before += b->used;
-    fprintf(stderr, "[gc heap %d] %zu KB -> %zu KB live; %zu closure envs; %d roots\n",
-            mi_heap_id, before / 1024, mi_arena_total / 1024, nenv_kept,
-            mi_gc_root_count - mi_gc_root_base);
+    fprintf(stderr, "[gc heap %d%s] %zu KB -> %zu KB live; %zu KB old; %zu closure envs; %d roots\n",
+            mi_heap_id, major ? " full" : "", before / 1024, copied / 1024,
+            (mi_old_total + copied) / 1024, nenv_kept, mi_gc_root_count - mi_gc_root_base);
   }
-  // Free old arena blocks
+  // Free the young blocks
   mi_gc_old_count = 0;
   while (old) { MiArenaBlock *n = old->next; mi_block_free(old); old = n; }
-  // Dynamic threshold: next GC at max(base, growth times live data)
-  mi_arena_gc_next = mi_arena_total * mi_gc_growth;
+  // What was copied is old: its blocks go in front of the old ones, and
+  // allocation goes on in a fresh block in front of them
+  if (mi_arena.head) {
+    MiArenaBlock *t = mi_arena.head;
+    while (t->next) t = t->next;
+    t->next = oldgen;
+    mi_old_first = mi_arena.head;
+  } else mi_old_first = oldgen;
+  mi_old_total += copied;
+  mi_arena.head = NULL;
+  mi_arena_total = 0;
+  if (mi_old_first) {
+    MiArenaBlock *b = mi_block_get();
+    b->data = (char*)(b + 1); b->used = 0; b->cap = MI_ARENA_BLOCK_SIZE;
+    b->next = mi_old_first; mi_arena.head = b;
+  }
+  // The next collection: when the young part has grown to the larger of
+  // the base and (MI_GC_GROWTH - 1) times what the last full collection
+  // kept; a full one when the old part has grown to MI_GC_GROWTH times that
   { size_t base = mi_par_depth ? MI_PAR_GC_THRESHOLD : MI_ARENA_GC_THRESHOLD;
+    if (major) {
+      mi_old_next = mi_old_total * mi_gc_growth;
+      if (mi_old_next < base) mi_old_next = base;
+    }
+    size_t kept = mi_old_next / mi_gc_growth;
+    mi_arena_gc_next = kept * (mi_gc_growth - 1);
     if (mi_arena_gc_next < base) mi_arena_gc_next = base; }
-  if (mi_gc_stress) mi_arena_gc_next = mi_arena_total + mi_gc_stress;
+  if (mi_gc_stress) mi_arena_gc_next = mi_gc_stress;
   mi_arena_gc_running = 0;
   mi_gc_run_finalizers();
 }
@@ -1610,6 +1671,8 @@ typedef struct {
 // The state of the heap a thread leaves while it evaluates a half
 typedef struct {
   MiArena arena; size_t total, gc_next;
+  MiArenaBlock *old_first; size_t old_total, old_next;
+  MiNenvNode *nenv_old; MiGcManaged *managed_old;
   MiNenvNode *nenv_list;
   MiGcManaged *managed, *pending_final;
   int heap_id, is_main, root_base, epoch;
@@ -1618,6 +1681,9 @@ typedef struct {
 
 static void mi_heap_enter(MiHeapSave *sv) {
   sv->arena = mi_arena; sv->total = mi_arena_total; sv->gc_next = mi_arena_gc_next;
+  sv->old_first = mi_old_first; sv->old_total = mi_old_total; sv->old_next = mi_old_next;
+  sv->nenv_old = mi_nenv_old; sv->managed_old = mi_managed_old;
+  mi_old_first = NULL; mi_old_total = 0; mi_old_next = 0; mi_nenv_old = NULL; mi_managed_old = NULL;
   sv->nenv_list = mi_nenv_list;
   sv->managed = mi_gc_managed_list; sv->pending_final = mi_gc_pending_final;
   sv->heap_id = mi_heap_id; sv->is_main = mi_heap_is_main;
@@ -1632,10 +1698,12 @@ static void mi_heap_enter(MiHeapSave *sv) {
   mi_par_depth++;
 }
 static void mi_heap_leave(MiHeapSave *sv, MiHeapPkg *out) {
-  out->arena = mi_arena.head; out->arena_total = mi_arena_total;
+  out->arena = mi_arena.head; out->arena_total = mi_arena_total + mi_old_total;
   out->nenv_list = mi_nenv_list;
   out->managed = mi_gc_managed_list; out->pending_final = mi_gc_pending_final;
   mi_arena = sv->arena; mi_arena_total = sv->total; mi_arena_gc_next = sv->gc_next;
+  mi_old_first = sv->old_first; mi_old_total = sv->old_total; mi_old_next = sv->old_next;
+  mi_nenv_old = sv->nenv_old; mi_managed_old = sv->managed_old;
   mi_nenv_list = sv->nenv_list;
   mi_gc_managed_list = sv->managed; mi_gc_pending_final = sv->pending_final;
   mi_heap_id = sv->heap_id; mi_heap_is_main = sv->is_main;
@@ -1645,6 +1713,12 @@ static void mi_heap_leave(MiHeapSave *sv, MiHeapPkg *out) {
 // The current heap takes over a finished half's memory: its arena blocks,
 // closure environments and managed pointers become this heap's own.
 static void mi_heap_adopt(MiHeapPkg *p) {
+  if (p->arena && mi_arena.head && mi_arena.head == mi_old_first) {
+    // (what is adopted is young: it goes in front of the old blocks)
+    MiArenaBlock *b = mi_block_get();
+    b->data = (char*)(b + 1); b->used = 0; b->cap = MI_ARENA_BLOCK_SIZE;
+    b->next = mi_arena.head; mi_arena.head = b;
+  }
   if (p->arena) {
     // (behind this heap's current block, which allocation goes on filling;
     // counted whole, so that many small heaps adopted bring a collection
@@ -1872,7 +1946,7 @@ MI_SHARED pthread_mutex_t mi_tasks_mu MI_INIT(PTHREAD_MUTEX_INITIALIZER);
 // closure environments alone)
 static MiSeg *mi_heap_seal(void) {
   MiSeg *g = mi_safe_calloc(1, sizeof(MiSeg));
-  g->pkg.arena = mi_arena.head; g->pkg.arena_total = mi_arena_total;
+  g->pkg.arena = mi_arena.head; g->pkg.arena_total = mi_arena_total + mi_old_total;
   g->pkg.nenv_list = mi_nenv_list;
   g->pkg.managed = mi_gc_managed_list; g->pkg.pending_final = mi_gc_pending_final;
   g->heap_id = mi_heap_id;
@@ -1881,6 +1955,7 @@ static MiSeg *mi_heap_seal(void) {
   mi_own_segs = g; mi_frozen = &g->fz;
   mi_arena.head = NULL; mi_arena_total = 0;
   mi_nenv_list = NULL; mi_gc_managed_list = NULL; mi_gc_pending_final = NULL;
+  mi_old_first = NULL; mi_old_total = 0; mi_old_next = 0; mi_nenv_old = NULL; mi_managed_old = NULL;
   mi_heap_id = __atomic_add_fetch(&mi_heap_next_id, 1, __ATOMIC_RELAXED);
   return g;
 }
@@ -1897,12 +1972,17 @@ static void mi_heap_unseal(void) {
       while (b->next) b = b->next;
       b->next = g->pkg.arena;
     } else mi_arena.head = g->pkg.arena;
-    mi_arena_total += g->pkg.arena_total;
+    // (made before what this heap holds, it is old when there is an old part)
+    if (mi_old_first) mi_old_total += g->pkg.arena_total;
+    else mi_arena_total += g->pkg.arena_total;
     if (mi_nenv_list) {
       MiNenvNode *n = mi_nenv_list;
       for (;;) { ((int*)n->raw)[1] = id; if (!n->next) break; n = n->next; }
       n->next = g->pkg.nenv_list;
     } else mi_nenv_list = g->pkg.nenv_list;
+    // (its closure environments and managed pointers are old with its blocks)
+    if (mi_old_first && !mi_nenv_old) mi_nenv_old = g->pkg.nenv_list;
+    if (mi_old_first && !mi_managed_old) mi_managed_old = g->pkg.managed;
     MiGcManaged **lists[2] = { &mi_gc_managed_list, &mi_gc_pending_final };
     MiGcManaged *theirs[2] = { g->pkg.managed, g->pkg.pending_final };
     for (int k = 0; k < 2; k++) {
@@ -1979,6 +2059,8 @@ static void mi_task_body(MiTask *t) {
   X(MiArena, mi_arena) X(size_t, mi_arena_total) X(size_t, mi_arena_gc_next) \
   X(int, mi_arena_gc_running) X(int, mi_arena_small) X(MiFrozen*, mi_frozen) \
   X(MiGcManaged*, mi_gc_managed_list) X(MiNenvNode*, mi_nenv_list) X(int, mi_gc_epoch) \
+  X(MiArenaBlock*, mi_old_first) X(size_t, mi_old_total) X(size_t, mi_old_next) \
+  X(MiNenvNode*, mi_nenv_old) X(MiGcManaged*, mi_managed_old) \
   X(MiTry*, mi_try_top) X(MiGcRange*, mi_gc_old) X(int, mi_gc_old_count) X(int, mi_gc_old_cap) \
   X(MiVal**, mi_gc_roots) X(int, mi_gc_root_count) X(int, mi_gc_root_cap) X(int, mi_gc_root_base) \
   X(MiVal, mi_tc_fn) X(MiVal, mi_tc_arg) X(MiGcManaged*, mi_gc_pending_final) \

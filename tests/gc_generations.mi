@@ -1,0 +1,24 @@
+-- Collections by generation (MILANG_GC_STRESS in the .env: one every 64
+-- KiB): a table built early, holding closures, lives through many young
+-- collections and some full ones, while garbage is made around it; local
+-- functions calling each other (an environment filled in after it is made)
+build n acc = if (n == 0) acc (build (n - 1) ({k = n; f = \x -> x * n + 1} : acc))
+sumTable t acc = t ->
+  Nil = acc
+  Cons e rest = sumTable rest (acc + e.f e.k)
+churn n acc = if (n == 0) acc (churn (n - 1) (acc + sumTable (build 40 []) 0))
+parity n =
+  isEven k = if (k == 0) True (isOdd (k - 1))
+  isOdd k = if (k == 0) False (isEven (k - 1))
+  if (isEven n) "even" "odd"
+main world =
+  table = build 30000 []
+  a = churn 3000 0
+  s1 = sumTable table 0
+  more = build 30000 []
+  b = churn 3000 0
+  s2 = sumTable table 0 + sumTable more 0
+  world.io.println (toString s1)
+  world.io.println (toString (s2 - s1))
+  world.io.println (toString (a + b))
+  world.io.println (parity 1001)
