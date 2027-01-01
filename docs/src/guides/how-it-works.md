@@ -73,7 +73,7 @@ The partial evaluator **is** the optimizer. There is no separate optimization pa
 The code generator takes the reduced AST and emits a single, self-contained C file. This file includes:
 
 - **An embedded runtime** — an arena allocator, a tagged union value type (`MiVal`), environment chains, a garbage collector, and built-in functions.
-- **Garbage collection** — values are allocated from an arena, and a copying collector moves what is still reachable to a fresh one when the heap has grown to four times what the last collection kept, calling finalizers on managed FFI pointers that are not (see [the standard library](../language/stdlib.md) for the settings).
+- **Garbage collection** — values are allocated from an arena, and a copying collector moves what is still reachable to a fresh one, by generations: values that lived through a collection are old and stay where they are until the old part has grown to four times what the last full collection kept. It calls finalizers on managed FFI pointers no longer reachable (see [the standard library](../language/stdlib.md#memory-management) for the settings).
 - **Tagged unions** — every runtime value is a `MiVal` with a `tag` (`MI_INT`, `MI_FLOAT`, `MI_STRING`, `MI_CLOSURE`, `MI_RECORD`, etc.) and a payload.
 - **Tail-call optimization** — `tail` calls are compiled to `goto` jumps, so recursive functions run in constant stack space. Tail calls through function values return a pending call to their caller, which makes it in a loop (a trampoline).
 - **Closures** — functions that capture variables are represented as a code pointer plus an environment chain of bindings.
