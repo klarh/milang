@@ -237,12 +237,17 @@ at once, see tasks (`world.task`) in [IO & the World](./io.md#tasks).
 
 Compiled programs collect garbage with a copying collector. The first
 collection comes once 8 MiB has been allocated, and each later one once the
-program has allocated the larger of 8 MiB and twice what the last collection
-kept. A program that keeps little alive therefore stays at a few megabytes,
-and one that keeps a lot pays for a collection only as often as its live data
-doubles. Each half of a `par` collects on the same rule, on its own heap.
+heap is the larger of 8 MiB and four times what the last collection kept. A
+program that keeps little alive therefore stays at a few megabytes, and one
+that keeps a lot copies it once for every three times as much it allocates.
+Each half of a `par` collects on the same rule, on its own heap.
 
-Two environment variables help when looking into memory use:
+`MILANG_GC_GROWTH=n` sets the four (at least 2): a larger `n` collects less
+often in more memory. At 2, programs that parse large inputs took a third
+longer than at 4 in half the memory; at 8, 5–10% less time than at 4 in
+twice the memory.
+
+Two more environment variables help when looking into memory use:
 
 - `MILANG_GC_STATS=1` reports each collection on stderr (memory before and
   after, closure environments kept, roots).
