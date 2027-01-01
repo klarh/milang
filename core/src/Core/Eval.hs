@@ -224,8 +224,10 @@ compile cx sc expr = case expr of
     let rbs = runtimeBindings bs
         slotOf = lastIndex rbs
     in compileBlock cx sc rbs $ \_ -> \_ slots -> do
-         -- the module record: every binding's value (lazy ones as thunks)
-         fs <- mapM (\b -> (,) (bindName b) <$> unsafeReadIOArray slots (slotOf Map.! bindName b)) rbs
+         -- the module record: every binding's value (lazy ones as thunks),
+         -- not the compiler's copies of the prelude's (_S<n>_truthy)
+         fs <- mapM (\b -> (,) (bindName b) <$> unsafeReadIOArray slots (slotOf Map.! bindName b))
+                 [ b | b <- rbs, stripShadowPrefix (bindName b) == bindName b ]
          pure (VRec "_module_" fs)
 
   Record tag bs ->

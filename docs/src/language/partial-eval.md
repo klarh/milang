@@ -59,8 +59,7 @@ less C and compile faster, and higher ones more of both: 15 gives about 8%
 less C than 60, and 120 gives 10% more C and 2.5 times the reduction time.
 The default is where calls of small helpers, and the lambdas they are
 given, still fold. Below about 30, helpers like `reverse` stay calls, and
-what they are given stays a closure; below 20, `milang run --interpret` can
-use a program's own extension of an operator in a module's code.
+what they are given stays a closure.
 
 ### Evaluating constant calls
 

@@ -2977,8 +2977,22 @@ expandSpreads bs = concatMap expand bs
 -- builtin (a module's own trim, which may call the builtin trim) stay in
 -- the module, where that name means what it did.
 hoistModules :: [Binding] -> [Binding]
-hoistModules bs0 = go Set.empty bs0
+hoistModules bs0 = map pinModule (go Set.empty bs0)
   where
+    -- (what stays in an imported module, not moved, keeps the operators
+    -- it was written with too: inlined into the program, a + of its
+    -- would otherwise be the program's extension of +)
+    pinModule b = case bindBody b of
+      Namespace ns | bindDomain b == Value, fromElsewhere b ns ->
+        let ops = Set.difference extended (definedOperators ns)
+            pin d | bindDomain d `elem` [Value, Lazy] = d { bindBody = primOperatorsOutside ops (bindBody d) }
+                  | otherwise = d
+        in b { bindBody = Namespace (map pin ns) }
+      _ -> b
+    -- (a module written in another file: not a block of the program's own)
+    fromElsewhere b ns = case bindPos b of
+      Just p -> any (\d -> maybe False ((/= srcFile p) . srcFile) (bindPos d)) ns
+      Nothing -> False
     topNames = Set.fromList (map bindName bs0)
     extended = definedOperators bs0
     -- the prelude's copies, and its constructors (Just, Cons, ...)
