@@ -29,7 +29,7 @@ import Data.IORef
 import Data.Maybe (isJust, fromMaybe)
 import System.IO.Unsafe (unsafePerformIO, unsafeInterleaveIO)
 import Data.List (nub, isPrefixOf, isInfixOf, sort, sortOn, intercalate, stripPrefix)
-import Control.Exception (catch, IOException, throwIO, evaluate, AsyncException(..))
+import Control.Exception (catch, IOException, throwIO, evaluate, AsyncException(..), SomeException, try)
 import System.CPUTime (getCPUTime)
 import Numeric (showFFloat)
 import Data.Aeson.Encode.Pretty (encodePretty)
@@ -39,7 +39,7 @@ import Core.Syntax
 import Core.Parser (parseProgram, parseProgramWith, parseExpr)
 import Core.Lexer (Assoc(..), OpTable)
 import Text.Megaparsec (errorBundlePretty)
-import Core.Reduce (stripRuntime, orderProgram, ExplainEvent(..), setExplain, valueToExpr, takeExplain, takeEvalFailures, takeEvalOverBudget, exprSize, primOperatorsToBinOps, reduce, reduceProgram, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, patVars, substExpr, isPrivateName, chainOpen, worldCapabilities, Target(..), Threads(..), targetWorld, builtinEnvFor, markReduced)
+import Core.Reduce (stripRuntime, orderProgram, ExplainEvent(..), setExplain, valueToExpr, takeExplain, takeEvalFailures, takeEvalOverBudget, exprSize, primOperatorsToBinOps, reduce, reduceProgram, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, patVars, substExpr, isPrivateName, chainOpen, worldCapabilities, Target(..), Threads(..), targetWorld, builtinEnvFor, markReduced, captureReduceLog, replayReduceLog, ReduceLog(..))
 import Core.Eval (runInterpreted, runMainValue, showValue, deepForce, reportError)
 import Core.Value (Value(..))
 import qualified System.Console.Haskeline as HL
@@ -67,6 +67,7 @@ import Core.Api (ApiOpts(..), ApiEnv(..), cmdApi)
 import Core.Format (formatSource, sameProgram)
 import Core.LSP (Checker(..), runLsp)
 import Core.Explain (BindingCost(..), explainSummary, costHint)
+import Core.ModuleCache (moduleCacheLookup, moduleCacheStore, moduleCacheKey, registerModule, moduleTable)
 import Data.FileEmbed (embedFile)
 import System.IO.Temp (withSystemTempDirectory)
 import Core.WebFiles (webNodePre, webModulePost, webPage, webLibrary)
@@ -1712,10 +1713,72 @@ loadModuleSource ctx relPath src = do
       unless (null (sourceWarnings resolved)) noteWarned
       mapM_ (\(pos, msg) -> hPutStrLn stderr $ "warning: " ++ fmtLoc relPath pos ++ ": " ++ msg)
             (sourceWarnings resolved)
-      let stripped = preReduceModule (T.pack relPath) resolved
+      stripped <- cachedPreReduce ctx (T.pack relPath) resolved
       modifyIORef (rcCache ctx) (Map.insert relPath stripped)
       modifyIORef (rcInProgress ctx) (Set.delete relPath)
       pure stripped
+
+-- | preReduceModule, through the module cache (Core.ModuleCache): a module
+-- reduced in an earlier compilation is not reduced again, and what its
+-- reduction noted (--explain's events, calls that failed or ran out of
+-- budget) and spent is replayed, as though it had been. (Not with
+-- --no-cache, MILANG_NO_MODULE_CACHE=1, or MILANG_DEBUG_CONST_EVAL, which
+-- prints what reducing it does.)
+cachedPreReduce :: ResCtx -> T.Text -> Expr -> IO Expr
+cachedPreReduce ctx from resolved = do
+  off <- maybe False (`notElem` ["", "0"]) <$> lookupEnv "MILANG_NO_MODULE_CACHE"
+  debugging <- maybe False (`notElem` ["", "0"]) <$> lookupEnv "MILANG_DEBUG_CONST_EVAL"
+  if rcNoCache ctx || off || debugging then pure (preReduceModule from resolved) else do
+    dbg <- maybe False (`notElem` ["", "0"]) <$> lookupEnv "MILANG_DEBUG_MODULE_CACHE"
+    let timed what act = if not dbg then act else do
+          t0 <- getCPUTime
+          r <- act
+          t1 <- getCPUTime
+          hPutStrLn stderr ("module cache: " ++ what ++ " " ++ T.unpack from ++ ": "
+                            ++ showFFloat (Just 2) (fromIntegral (t1 - t0) / 1e12 :: Double) " s")
+          pure r
+    -- (no key where there is no executable or cache to go by, as in a
+    -- page: not looked up, nor kept)
+    mkey <- timed "key" (try (moduleKey from resolved))
+    hit <- case mkey of
+      Right key -> timed "lookup" (moduleCacheLookup key)
+      Left (_ :: SomeException) -> pure Nothing
+    e <- case hit of
+      Just (rl, e) -> do
+        when dbg $ hPutStrLn stderr ("module cache: hit " ++ T.unpack from ++ ": replays "
+          ++ show (length (rlExplain rl)) ++ " explain events, " ++ show (length (rlFailures rl))
+          ++ " failed calls, " ++ show (rlSpentTotal rl) ++ " bytes of compile-time work")
+        replayReduceLog rl >> pure e
+      Nothing -> do
+        -- (all of it reduced while its log is taken: its table, to write,
+        -- is all of it)
+        ((e, table), rl) <- timed "reduce" $ captureReduceLog $ do
+          let e = preReduceModule from resolved
+          table <- moduleTable e
+          pure (e, table)
+        -- (one too large, walked, is not kept: see moduleTable)
+        case mkey of
+          Right key -> mapM_ (timed "store" . moduleCacheStore key rl) table
+          Left _ -> pure ()
+        pure e
+    -- (a module importing it is hashed with its key: see Core.ModuleCache)
+    either (const (pure ())) (`registerModule` e) mkey
+    pure e
+
+-- | A module's key in the module cache: the compiler, the target, the
+-- settings the reducer reads, and the module as it is given to it (its
+-- imports in it, reduced)
+moduleKey :: T.Text -> Expr -> IO String
+moduleKey from resolved = do
+  self <- getExecutablePath
+  selfId <- (do t <- getModificationTime self
+                sz <- withFile self ReadMode hFileSize
+                pure (show t ++ " " ++ show sz)) `catch` (\(_ :: IOException) -> pure "?")
+  knobs <- mapM lookupEnv ["MILANG_INLINE", "MILANG_COMPILE_EFFORT", "MILANG_NO_CONST_EVAL"]
+  policy <- readIORef ffiPolicyRef
+  let policyName = case policy of FfiAllowed -> "ffi"; FfiLocalOnly -> "local-ffi"; FfiNone -> "no-ffi"
+      header = intercalate "\0" ([version, self, selfId, show currentTarget, policyName, T.unpack from] ++ map show knobs)
+  moduleCacheKey header resolved
 
 -- | A module's code reduced with its own prelude, the prelude's bindings
 -- then left out (as loadModuleSource and URL imports load a module).
@@ -1810,7 +1873,7 @@ resolveURLImport ctx coveredByParent url expectedHash _standardImport = do
               pure $ Left $ Error (T.pack err)
             Right resolved0 -> do
               -- (prepared as a local module is: reduced with its prelude)
-              let resolved = preReduceModule (T.pack url) resolved0
+              resolved <- cachedPreReduce ctx (T.pack url) resolved0
               frames <- readIORef (rcChildren ctx)
               let (subURLs, rest) = case frames of
                     (f:fs) -> (f, fs)
@@ -3023,11 +3086,15 @@ explainReport :: Expr -> IO ()
 explainReport reduced = do
   -- (the reduction, finished: each binding timed as it is)
   _ <- evaluate (exprSize reduced)
-  costs <- explainSummary <$> takeExplain
-  let total = sum (map bcSecs costs)
+  evs <- takeExplain
+  let costs = explainSummary evs
+      total = sum (map bcSecs costs)
+      cachedTotal = sum [ t | (_, ExplainCachedTime t) <- evs ]
       shown = take 15 [ c | c <- costs, bcSecs c >= 0.01 || not (null (bcLines c)) ]
   hPutStrLn stderr ("explain: reducing took " ++ showFFloat (Just 2) total " s"
-                    ++ " (loading, C generation and the C compiler are not counted); by binding, slowest first:")
+                    ++ (if cachedTotal > 0 then ", and modules loaded from the module cache took "
+                          ++ showFFloat (Just 2) cachedTotal " s when they were cached" else "")
+                    ++ " (reading files, C generation and the C compiler are not counted); by binding, slowest first:")
   forM_ shown $ \c -> do
     hPutStrLn stderr ("  " ++ T.unpack (bcName c) ++ "  " ++ showFFloat (Just 2) (bcSecs c) " s")
     forM_ (bcLines c) $ \l -> hPutStrLn stderr ("      " ++ l)

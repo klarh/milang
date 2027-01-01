@@ -25,12 +25,14 @@ data BindingCost = BindingCost
 -- | The bindings that took time or had work done, slowest first
 explainSummary :: [(Text, ExplainEvent)] -> [BindingCost]
 explainSummary evs =
-  sortOn (negate . bcSecs)
-    [ BindingCost o (Map.findWithDefault 0 o times) (alloc es) (describe es)
+  -- (one loaded from the module cache where its time, then, puts it)
+  map fst $ sortOn (\(c, k) -> negate (bcSecs c + k))
+    [ (BindingCost o (Map.findWithDefault 0 o times) (alloc es) (describe es), sum (cachedTimes es))
     | (o, es) <- Map.toList byOwner, not (T.null o) ]
   where
     byOwner = Map.fromListWith (flip (++)) [ (o, [e]) | (o, e) <- evs ]
     times = Map.fromListWith (+) [ (o, t) | (o, ExplainTime t) <- evs ]
+    cachedTimes es = [ t | ExplainCachedTime t <- es ]
     alloc es = sum ([ u | ExplainEval _ u _ <- es ] ++ [ u | ExplainComptime u _ <- es ])
     name = T.unpack . sourceNameOf
     describe es =
@@ -39,7 +41,9 @@ explainSummary evs =
           unr = Map.fromListWith max [ (name k, dpt) | ExplainUnroll k dpt <- es ]
           stops = Map.fromList [ (name k, why) | ExplainStopped k why <- es ]
       in filter (not . null)
-           [ if null runs then "" else
+           [ if null (cachedTimes es) then "" else
+               "from the module cache (reducing it took " ++ showFFloat (Just 2) (sum (cachedTimes es)) " s when it was cached)"
+           , if null runs then "" else
                "ran at compile time: " ++ show (length [ () | (_, _, True) <- runs ]) ++ " of "
                ++ show (length runs) ++ " calls (" ++ gibs (sum [ u | (_, u, _) <- runs ]) ++ " GiB allocated; "
                ++ intercalate ", " (take 4 (nub [ name k | (k, _, _) <- runs ])) ++ ")"

@@ -1,0 +1,7 @@
+-- Floats from a module are the same loaded from the module cache as reduced
+-- (-0.0 is not 0.0, a NaN stays one): each test runs twice, the second
+-- time from the cache
+m = import "lib/module_floats.mi"
+main world =
+  world.io.println (toString [1.0 / m.nz, 1.0 / m.pz])
+  world.io.println (toString (m.nan /= m.nan))
