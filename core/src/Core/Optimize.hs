@@ -545,7 +545,7 @@ wrapTailRecBindings :: Expr -> Expr
 wrapTailRecBindings = go
   where
     go (Namespace bs) = Namespace (wrapBindingGroup bs)
-    go (With body bs) = With (go body) (wrapBindingGroup bs)
+    go (With body bs) = callLoopHere (go body) (wrapBindingGroup bs)
     go (Lam p body) = Lam p (go body)
     go (App f x) = App (go f) (go x)
     go (Case scrut alts) = Case (go scrut) (map goAlt alts)
@@ -560,6 +560,36 @@ wrapTailRecBindings = go
 
     goAlt (Alt pat guard body) = Alt pat (fmap go guard) (go body)
     goB b = b { bindBody = go (bindBody b) }
+
+    -- A block giving a call, with all its arguments, of a local loop of its
+    -- own that nothing else in it names (mandel's go, of cx and cy bound
+    -- beside it): the loop is started there, in a block of its own, as
+    -- codegen's matchNativeTailLoop finds it (a loop in the C, a worker
+    -- over unboxed numbers), not made a closure of cx and cy first and
+    -- called.
+    callLoopHere body bs
+      | (Name f, args@(_ : _)) <- spine body []
+      , [b] <- filter ((== f) . bindName) bs
+      , bindDomain b == Value, null (bindParams b)
+      , (params, With loopCall [loopB]) <- unwrapLams' (bindBody b)
+      , length params == length args
+      , Just callArgs <- spineArgs (bindName loopB) loopCall
+      , callArgs == map (Name . bindName) params
+      , let others = filter ((/= f) . bindName) bs
+      , not (any (Set.member f . exprFreeVars . bindBody) others)
+      , not (any (Set.member f . exprFreeVars) args)
+      -- (the loop's parameters start as the arguments: none of them named
+      -- in an argument, nor the loop)
+      , let argFVs = Set.unions (map exprFreeVars args)
+      , not (any ((`Set.member` argFVs) . bindName) (loopB : params)) =
+          let started = With (foldl App (Name (bindName loopB)) args) [loopB]
+          in if null others then started else With started others
+      | otherwise = With body bs
+    spine (App g x) acc = spine g (x : acc)
+    spine g acc = (g, acc)
+    spineArgs n e = case spine e [] of
+      (Name m, as) | m == n -> Just as
+      _ -> Nothing
 
     -- Process a group of bindings: try mutual TCO, then individual self-TCO
     wrapBindingGroup bs =
