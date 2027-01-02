@@ -1960,6 +1960,9 @@ reflectFn d env0 v = case known v of
     -- a builtin or constructor, left as its name (Nothing)
     classify n
       | isBuiltinRef env n || Set.member n builtinNames = Nothing
+      -- (a function marked runtime, the code calling it by name, as a
+      -- builtin: not in env, whose values are then known at compile time)
+      | Just v <- envLookup n env, runtimeFn (8 :: Int) v = Nothing
       | otherwise = case envLookup n env of
           Just l@(Lam _ _) -> Just (Left (reduceD d env l))
           -- (a module's function, with the module's bindings it uses: an
@@ -1971,6 +1974,17 @@ reflectFn d env0 v = case known v of
           -- or not, is in env)
           Just (Record t []) | not (T.null t) -> Nothing
           _ -> Just (Right ())
+    -- (runtime f, f a function: through names for it, blocks around it and
+    -- a module's field, normalize = gpu.mgGpu_normalize)
+    runtimeFn k v = k > 0 && case v of
+      App (Builtin "runtime") f -> isLamValue f
+      With b _ -> runtimeFn (k - 1) b
+      Name m -> maybe False (runtimeFn (k - 1)) (envLookup m env)
+      FieldAccess (Name m) f -> case envLookup m env of
+        Just (Namespace bs) -> maybe False (runtimeFn (k - 1)) (lookup f [ (bindName b, bindBody b) | b <- bs ])
+        Just (Record _ bs) -> maybe False (runtimeFn (k - 1)) (lookup f [ (bindName b, bindBody b) | b <- bs ])
+        _ -> False
+      _ -> False
     -- (a constructor's definition makes a record tagged with its name, or
     -- with the end of it: a module's hoisted copy is _S<n>_M_V)
     isCtor n = case envLookup n env of

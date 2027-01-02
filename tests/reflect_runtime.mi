@@ -1,0 +1,12 @@
+-- reflect leaves a function marked runtime, which the code calls by name,
+-- out of env (as a builtin): what is left is known at compile time, so a
+-- compiler of the reflection (a shader's) runs then
+gpuSin = runtime (\x -> x)
+alias = gpuSin
+scale = 2.0
+f x = alias x * scale
+r = reflect f
+names = comptime (fieldNames r.env)
+main world =
+  world.io.println (toString names)
+  world.io.println (toString (f 1.5))
