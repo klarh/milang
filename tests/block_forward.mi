@@ -1,0 +1,15 @@
+-- a block's binding may use one written after it, compiled or interpreted;
+-- its statements still run in the order written
+f x =
+  a = "a" + b
+  b = "b" + toString (c + x)
+  c = 10
+  a
+main world =
+  world.io.println "one"
+  s = f (len world.argv)
+  world.io.println s
+  late = "two: " + t
+  world.io.println late
+  t = f 2
+  world.io.println "three"

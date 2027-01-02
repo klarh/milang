@@ -31,7 +31,9 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
 import Data.Char (isUpper)
 import Data.IORef
-import Data.List (foldl', nub)
+import Data.List (foldl', nub, sort)
+import Data.Graph (stronglyConnComp, flattenSCC)
+import qualified Data.IntMap.Strict as IntMap
 import System.IO.Unsafe (unsafePerformIO)
 import System.Timeout (timeout)
 import qualified Data.Map.Strict as Map
@@ -349,9 +351,12 @@ primOp lbl n = VBuiltin n (\a -> pure (VBuiltin n (\b -> inFn lbl (binop n a b))
 -- closures see every slot (recursion).
 compileBlock :: Ctx -> Scope -> [Binding]
              -> (Scope -> Env -> IOArray Int Value -> IO Value) -> Code
-compileBlock cx sc bs bodyK =
-  let slotMap = lastIndex bs
-      nslots = length bs
+compileBlock cx sc bs0 bodyK =
+  -- (slots where the bindings are written, as callers read them; run in
+  -- dependencyOrder)
+  let bs = dependencyOrder bs0
+      slotMap = lastIndex bs0
+      nslots = length bs0
       sc' = SN slotMap : sc
       steps = [ (slotMap Map.! bindName b, bindDomain b == Lazy, compile (withLabel cx b) sc' (bindingExpr b))
               | b <- bs ]
@@ -364,6 +369,59 @@ compileBlock cx sc bs bodyK =
         then do t <- newIORef (Pending (c env')); unsafeWriteIOArray slots i (VThunk t)
         else do v <- c env' >>= forceV; unsafeWriteIOArray slots i v
     bodyC env' slots   -- (a tail call: loops through blocks run in constant stack)
+
+-- | A block's bindings, each after those of the block it uses (as the
+-- compiled program has them: a binding may use one written after it), and
+-- otherwise in the order written, so statements' effects keep theirs. (A
+-- cycle, functions calling each other, keeps its order: closures read
+-- their slots when called.)
+dependencyOrder :: [Binding] -> [Binding]
+dependencyOrder bs
+  | not (any later ibs) = bs
+  -- (two bindings of one name share its slot, the later one's: kept in order)
+  | Set.size names /= length bs = bs
+  | otherwise = map snd (reverse (snd (foldl' place (Set.empty, []) (map fst ibs))))
+  where
+    ibs = zip [0 :: Int ..] bs
+    names = Set.fromList (map bindName bs)
+    -- (a name's binding: the last of that name, as the block's slots are)
+    pos = Map.fromList (zip (map bindName bs) [0 :: Int ..])
+    uses b = [ j | n <- Set.toList (Set.intersection names (exprNames (bindingExpr b))), Just j <- [Map.lookup n pos] ]
+    later (i, b) = any (> i) (uses b)
+    -- (each binding's component: a cycle's bindings, or one alone)
+    sccs = [ sort (flattenSCC c) | c <- stronglyConnComp [ (i, i, uses b) | (i, b) <- ibs ] ]
+    compOf = IntMap.fromList [ (i, c) | c <- sccs, i <- c ]
+    byIdx = IntMap.fromList ibs
+    -- (a component placed after those it uses, its bindings in order)
+    place st@(seen, _) i
+      | i `Set.member` seen = st
+      | otherwise =
+          let c = compOf IntMap.! i
+              ext = [ j | k <- c, j <- uses (byIdx IntMap.! k), j `notElem` c ]
+              (seen', acc') = foldl' place (foldr Set.insert seen c, snd st) ext
+          in (seen', reverse [ (k, byIdx IntMap.! k) | k <- c ] ++ acc')
+
+-- | The names an expression uses and does not bind
+exprNames :: Expr -> Set.Set Text
+exprNames e = case e of
+  Name n -> Set.singleton n
+  BinOp _ l r -> Set.union (exprNames l) (exprNames r)
+  App f x -> Set.union (exprNames f) (exprNames x)
+  Lam p b -> Set.delete p (exprNames b)
+  Record _ bs -> Set.unions (map (exprNames . bindingExpr) bs)
+  FieldAccess x _ -> exprNames x
+  Namespace bs -> block bs Set.empty
+  Case x alts -> Set.union (exprNames x) (Set.unions
+    [ Set.difference (Set.union (exprNames b) (maybe Set.empty exprNames g)) (Set.fromList (patVarsInOrder p))
+    | Alt p g b <- alts ])
+  Thunk x -> exprNames x
+  ListLit xs -> Set.unions (map exprNames xs)
+  With x bs -> block bs (exprNames x)
+  Quote x -> exprNames x
+  Splice x -> exprNames x
+  _ -> Set.empty
+  where
+    block bs inner = Set.difference (Set.unions (inner : map (exprNames . bindingExpr) bs)) (Set.fromList (map bindName bs))
 
 -- | A case alternative: match, then (guard and) body in a frame holding the
 -- pattern's variables.
