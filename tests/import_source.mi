@@ -1,0 +1,14 @@
+-- C++ given to import' as a string (source), compiled as a file of its own;
+-- code declares what the program calls
+hdr = "double vsum(long n);\n"
+src = """
+  #include <vector>
+  #include <numeric>
+  extern "C" double vsum(long n) { std::vector<double> v(n, 1.5); return std::accumulate(v.begin(), v.end(), 0.0); }
+  """
+csrc = "long twice(long x) { return 2 * x; }\n"
+m = import' "vsum" (code = hdr; source = src; source_lang = "c++")
+c = import' "twice" (code = "long twice(long x);\n"; source = csrc)
+main world =
+  world.io.println (toString (m.vsum 4))
+  world.io.println (toString (c.twice 21))
