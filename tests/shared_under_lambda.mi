@@ -1,0 +1,18 @@
+-- An argument given to a parameter used inside a function the body makes
+-- (fold's) is computed once, not once per call of that function: a C call
+-- (marked pure, as unannotated ones are) and a milang one
+counter = """
+  static long calls = 0;
+  long made(long n) { calls++; return n * 2; }
+  long ncalls(long x) { return calls + x * 0; }
+  """
+c = import' "counter" (code = "long made(long n);\nlong ncalls(long x);\n"; source = counter)
+sumOf v n = fold (\acc i -> acc + v + i) 0 (range 0 n)
+slow n = fold (\a i -> a + i % 7) 0 (range 0 n)
+main world =
+  n = len world.argv + 9
+  world.io.println (toString (sumOf (c.made n) n))
+  world.io.println ("calls: " + toString (c.ncalls 0))
+  -- (3000 copies of slow's 300000 steps would take minutes)
+  m = len world.argv + 2999
+  world.io.println (toString (sumOf (slow (m * 100)) m))

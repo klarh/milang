@@ -4811,9 +4811,15 @@ reduceLamArg d env p body arg ar0 _
   where
     usedTwice v e = length (take 2 (occ v e)) >= 2
     occ v (Name n) | n == v = [()]
+    -- (a use in a function made in the body counts as many: the function
+    -- may be called any number of times, as fold's is, each call redoing
+    -- the computation substituted into it)
+    occ v (Lam q b) | lamParamName q /= v = if null (occ v b) then [] else [(), ()]
+                    | otherwise = []
     occ v e = concatMap (occ v) (exprChildren e)
     isSharedComputation e = case e of
-      App _ _       -> not (isCFunctionCall e)  -- FFI calls have their own path
+      -- (a C call too: one marked pure is substituted otherwise)
+      App _ _       -> True
       BinOp _ _ _   -> True
       Case _ _      -> True
       -- (a module's function read from outside: a function, as a lambda
