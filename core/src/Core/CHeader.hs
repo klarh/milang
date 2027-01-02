@@ -8,7 +8,7 @@ import Data.List (isPrefixOf, foldl')
 import qualified Data.Map.Strict as Map
 import Data.Map.Strict (Map)
 import qualified Data.Set as Set
-import Data.Char (isAlpha, isAlphaNum, isSpace, isUpper, isLower, isDigit, isHexDigit, digitToInt)
+import Data.Char (isAlpha, isAlphaNum, isSpace, isUpper, isLower, isDigit, isHexDigit, digitToInt, toLower)
 import Data.Bits (shiftL, shiftR, (.|.), (.&.), xor, complement)
 import System.Process (readProcess)
 import Control.Exception (try, throwIO, SomeException)
@@ -861,9 +861,25 @@ ownLines path out = unlines (go True (lines out))
     go _ [] = []
     go ok (l:ls)
       | ('#':' ':rest) <- l, (_:_, ' ':'"':afterQ) <- span isDigit rest =
-          go (takeWhile (/= '"') afterQ == path) ls
+          go (samePath (markerPath afterQ) path) ls
       | ok = l : go ok ls
       | otherwise = go ok ls
+
+-- | A line marker's file name, a C string ending at its closing quote (on
+-- Windows C:\\dir\\f.h: each backslash escaped)
+markerPath :: String -> String
+markerPath ('\\' : c : cs) = c : markerPath cs
+markerPath ('"' : _) = []
+markerPath (c : cs) = c : markerPath cs
+markerPath [] = []
+
+-- | Whether two paths name one file as the system compares them: on
+-- Windows either slash, in any case
+samePath :: FilePath -> FilePath -> Bool
+samePath a b
+  | os == "mingw32" = norm a == norm b
+  | otherwise = a == b
+  where norm = map (\c -> if c == '\\' then '/' else toLower c)
 
 -- | The constants whose macros are defined in the preprocessed files, from
 -- `-dD -E` output (all of them when that failed): its line markers
