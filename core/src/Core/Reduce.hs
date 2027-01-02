@@ -615,6 +615,9 @@ isConcrete (Lam _ _)       = True
 -- tryBuiltin1 and normBuiltinApp in reduceApp instead.
 isConcrete (Record _ bs)   = all (isConcrete . bindBody) bs
 isConcrete (Namespace bs)  = all (isConcrete . bindBody) bs
+-- (data with the functions a function in it uses around it, as the
+-- interpreter gives a record holding a closure: a value, as a lambda is)
+isConcrete (With r ws)     = isConcrete r && not (null ws) && all (\w -> bindDomain w == Value && null (bindParams w) && isLamValue (bindBody w)) ws
 isConcrete (CFunction {})  = True
 isConcrete _               = False
 
@@ -804,6 +807,10 @@ reduceD d env (Name n) =
       -- This enables applying functions extracted from namespaces via
       -- FieldAccess (e.g. p.len from import "prelude").
       Just val@(With (Lam _ _) _) -> val
+      -- (and data with the functions a function in it uses around it, as
+      -- the interpreter gives a record holding a closure: a value, its
+      -- fields read where it is used)
+      Just val@(With r ws) | isConcrete r, all (isLamValue . bindBody) ws -> val
       Just val@(Namespace _) -> val
       Just val | isConcrete val -> if d <= 0 then val else reduceD (d - 1) env val
       -- Non-concrete value from a With/let binding: keep as Name so the
@@ -813,6 +820,11 @@ reduceD d env (Name n) =
       -- side-effectful C function calls (even from lambda parameters).
       -- Functions annotated :~ [pure] are exempt and may be freely inlined.
       Just val | isCFunctionCall val, not (isPureTrait n env) -> Name n
+      -- A function marked runtime: called by name, as a builtin is, not
+      -- inlined (code reflected later, by the interpreter, a library's
+      -- kernel made in a fold, calls gpu.mgGpu_read by name, as the
+      -- shader compiler knows it)
+      Just (App (Builtin "runtime") f) | isLamValue f -> Name n
       Just val | d <= 0 -> val  -- depth limit: return value without further reduction
       Just val -> reduceD (d - 1) env val
       Nothing
@@ -1866,8 +1878,11 @@ reduceApp _ _ (App (Name jn) (StringLit delim)) lst
 -- applies it to the namespace, processes descriptors, and returns a modified namespace.
 reduceApp d env (App (Name "__ffi_apply") annotateExpr) ns@(Namespace _) =
   let ffiObj = reduceD d env ffiNamespace
-      annotateWithFfi = reduceApp d env annotateExpr ffiObj
-      descriptors = reduceApp d env annotateWithFfi ns
+      -- (a function with the definitions it uses around it, as options
+      -- computed at compile time give one, is applied as reduceD applies it)
+      descriptors = case annotateExpr of
+        With _ _ -> reduceD d env (App (App annotateExpr ffiObj) ns)
+        _ -> reduceApp d env (reduceApp d env annotateExpr ffiObj) ns
   in ffiApply descriptors ns
 reduceApp _ _ f x = App f x
 
@@ -1911,9 +1926,17 @@ reflectFn d env0 v = case known v of
   -- (a name not known yet, as a parameter is, may be once its function
   -- is inlined: the call stays until then)
   Nothing | Name _ <- v -> App (Builtin "reflect") v
+          -- (and what is computed from one, st.arr.at of a parameter st)
+          | any unknownName (Set.toList (exprFreeVars v)) -> App (Builtin "reflect") v
           | otherwise -> Error "reflect needs a function known at compile time (a function defined by name, as at the top level, not a value computed at run time)"
   where
     env = env0 { envReflect = True }
+    -- (a parameter, or a name bound to what is not known yet: _arrOf e of
+    -- one, not a value or a function)
+    unknownName n = case envLookup n env0 of
+      Just (Name m) -> m == n
+      Nothing -> not (isBuiltinRef env0 n || Set.member n builtinNames)
+      Just e -> not (isConcrete e || isLamValue e)
     -- (a name of a known function, as a recursive one stays, is that function)
     known e = case e of
       Lam _ _ -> Just (reduceD d env e)
@@ -2449,6 +2472,19 @@ reduceFieldAccess (Namespace bs) field =
     [] | not (any ((== "...") . bindName) bs), not (null valueBs) ->
            Error (missingFieldPrefix <> field <> similarNames field (map bindName valueBs))
     []    -> FieldAccess (Namespace bs) field
+-- A field of a record with definitions bound around it (what the
+-- interpreter gave, a bundle's record with the helpers a function in it
+-- uses): the field, with the definitions it uses around it. The others are
+-- values and functions, so dropping them drops no effect.
+reduceFieldAccess (With r@(Record _ _) bs) field
+  | all (\b -> bindDomain b `elem` [Value, Lazy]) bs
+  , FieldAccess _ _ <- reduceFieldAccess r field = FieldAccess (With r bs) field
+  | all (\b -> bindDomain b `elem` [Value, Lazy]) bs =
+      let v = reduceFieldAccess r field
+          names = Set.fromList (map bindName bs)
+          need = closureNsDeps bs (exprFreeVars v) names
+          kept = [ b | b <- bs, bindName b `Set.member` need ]
+      in if null kept then v else With v kept
 -- A field of a record updated at run time (r <- {f = v} becomes
 -- setField r "f" v): f itself is v, another field is read from r. Field
 -- positions (_0, _1, ...) may shift, so those are left alone; and v is used
@@ -5347,6 +5383,9 @@ valueToCode v0 = unsafePerformIO $ do
               named <- mapM (\(n, cv) -> do
                 sn <- makeStableName cv
                 case [ f | (m, sn', f) <- outer, m == n, sn' == sn ] of
+                  -- (a value marked runtime, the interpreter's stub of
+                  -- one: its name, the binding the reducer knows it by)
+                  _ | VBuiltin "runtime" _ <- cv -> pure (n, cv, n, False)
                   f : _ -> pure (n, cv, f, False)
                   [] -> do
                     i <- atomicModifyIORef' counter (\c -> (c + 1, c))
@@ -5598,14 +5637,14 @@ evalFresh recursive note owner hook key e = do
   else if budget <= 0 then outOfBudget limit >> pure (Nothing, Just limit)
   else if recursive && (owner, key) `Set.member` tooBig then pure (Nothing, Just ShortCall)
   else do
-    (r, used, exhausted, failure, _) <- evalClosed budget hook e
+    (r, used, exhausted, failure, stopped) <- evalClosed budget hook e
     atomicModifyIORef' evalSpent (\(m, t) -> ((Map.insertWith (+) owner used m, t + used), ()))
     noteExplain owner (ExplainEval key used (isJust r))
     dbg <- lookupEnv "MILANG_DEBUG_CONST_EVAL"
     case dbg of
       Just v | v `notElem` ["", "0"] ->
         hPutStrLn stderr ("const eval " ++ T.unpack key ++ " (in " ++ T.unpack owner ++ "): "
-                          ++ maybe "failed" (const "ok") r
+                          ++ maybe ("failed (" ++ T.unpack stopped ++ ")") (const "ok") r
                           ++ ", " ++ show (used `div` 1024) ++ " KiB of " ++ show (budget `div` 1024))
       _ -> pure ()
     case r of
@@ -5707,6 +5746,14 @@ runImportHook at path opts = unsafePerformIO $ do
 importOptions :: Int -> Env -> Expr -> Maybe [Binding]
 importOptions d env o = case o of
   Record _ bs -> mapM opt bs
+  -- (with definitions around it, the helpers an annotate function uses:
+  -- each field with those it uses)
+  With (Record _ bs) ws | all (\b -> bindDomain b `elem` [Value, Lazy]) ws ->
+    let names = Set.fromList (map bindName ws)
+        around v = let need = closureNsDeps ws (exprFreeVars v) names
+                       kept = [ w | w <- ws, bindName w `Set.member` need ]
+                   in if null kept then v else With v kept
+    in mapM (\b -> opt (b { bindBody = around (bindBody b) })) bs
   _ -> Nothing
   where
     opt b | bindName b == "annotate" = Just b

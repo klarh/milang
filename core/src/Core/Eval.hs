@@ -1267,8 +1267,13 @@ evalClosed budget reflectV e = do
       reflectWithB = VBuiltin "reflectWith" (\o -> pure (VBuiltin "reflectWith" (\f -> do
         o' <- forceV o
         forceV f >>= reflectV (Just o') >>= maybe (failV "reflectWith needs a function known at compile time, and its options (a function defined by name, as at the top level, not a value computed at run time)") pure)))
-      -- (runtime x: known only when the program runs, so not here)
-      runtimeB = VBuiltin "runtime" (\_ -> failV "runtime: a value known only when the program runs")
+      -- (runtime x: known only when the program runs, so not here: a value
+      -- that fails if it is used. It can be bound and passed on, as a
+      -- library binds a function marked runtime (a gpu builtin) that code
+      -- it makes calls by name: made into code (Core.Reduce's
+      -- valueToCode), a capture of it is its name.)
+      runtimeB = VBuiltin "runtime" (\_ -> pure runtimeStub)
+      runtimeStub = VBuiltin "runtime" (\_ -> failV "runtime: a value known only when the program runs")
       cx = Ctx "<compile time>" (Map.insert "runtime" runtimeB (Map.insert "reflect" reflectB (Map.insert "reflectWith" reflectWithB (Map.insert "gc_manage" noGc prims')))) noFFI cache
   writeIORef lastErrorCall Nothing
   -- (an evaluation within another, as reflect's reduction can run: within
