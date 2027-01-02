@@ -1,9 +1,10 @@
--- A local tail-recursive loop of numbers bound beside it (mandel's go, of
--- cx and cy), started where the block calls it
+-- A local tail-recursive loop of numbers bound beside it (walk's go, of
+-- cx and cy), started where the block calls it. (Sums of quarters: exact,
+-- the same wherever the C compiler fuses a multiply and an add.)
 mandel i =
-  cx = float (i % 100) * 0.03 - 2.0
-  cy = float (i / 100) * 0.024 - 1.2
-  go x y k = if (k >= 50 || x * x + y * y > 4.0) k (go (x * x - y * y + cx) (2.0 * x * y + cy) (k + 1))
+  cx = float (i % 100) * 0.25 - 2.0
+  cy = float (i / 100) * 0.25 - 12.0
+  go x y k = if (k >= 50 || x + y > 20.0) k (go (x + cx) (y + cy) (k + 1))
   go 0.0 0.0 0
 -- (its arguments naming what the loop's parameters are named)
 shift x k =
