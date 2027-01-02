@@ -15,21 +15,23 @@ import System.Environment (lookupEnv, getEnvironment, getExecutablePath)
 import System.Info (os, arch)
 import System.FilePath (dropExtension, takeDirectory, takeExtension, takeBaseName, takeFileName, (</>), normalise, dropTrailingPathSeparator)
 import Control.Monad (unless, when, forM, forM_)
+import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy.Char8 as BSL
 import qualified Data.Text as T
-import Data.Char (isDigit, isSpace)
+import Data.Char (isDigit, isSpace, isAlphaNum)
 import Text.Read (readMaybe)
 import qualified Data.Text.IO as TIO
 import qualified Data.Text.Encoding as TE
 import Data.FileEmbed (embedDir)
 import qualified Data.Set as Set
 import qualified Data.Map.Strict as Map
+import qualified Data.Map.Lazy as MapL
 import Data.IORef
 import Data.Maybe (isJust, fromMaybe)
 import System.IO.Unsafe (unsafePerformIO, unsafeInterleaveIO)
 import Data.List (nub, isPrefixOf, isInfixOf, sort, sortOn, intercalate, stripPrefix)
-import Control.Exception (catch, IOException, throwIO, evaluate, AsyncException(..), SomeException, try)
+import Control.Exception (catch, IOException, throwIO, evaluate, AsyncException(..), SomeException, try, finally)
 import System.CPUTime (getCPUTime)
 import Numeric (showFFloat)
 import Data.Aeson.Encode.Pretty (encodePretty)
@@ -39,7 +41,7 @@ import Core.Syntax
 import Core.Parser (parseProgram, parseProgramWith, parseExpr)
 import Core.Lexer (Assoc(..), OpTable)
 import Text.Megaparsec (errorBundlePretty)
-import Core.Reduce (stripRuntime, orderProgram, ExplainEvent(..), setExplain, valueToExpr, takeExplain, takeEvalFailures, takeEvalOverBudget, exprSize, primOperatorsToBinOps, reduce, reduceProgram, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, patVars, substExpr, isPrivateName, chainOpen, worldCapabilities, Target(..), Threads(..), targetWorld, builtinEnvFor, markReduced, captureReduceLog, replayReduceLog, ReduceLog(..))
+import Core.Reduce (stripRuntime, orderProgram, ExplainEvent(..), setExplain, valueToExpr, takeExplain, takeEvalFailures, takeEvalOverBudget, exprSize, primOperatorsToBinOps, reduce, reduceProgram, reduceWithEnv, emptyEnv, builtinEnv, Env, Warning(..), envMap, nativeBuiltinNames, builtinNames, exprFreeVars, patVars, substExpr, isPrivateName, chainOpen, worldCapabilities, Target(..), Threads(..), targetWorld, builtinEnvFor, markReduced, captureReduceLog, replayReduceLog, ReduceLog(..), setImportHook)
 import Core.Eval (runInterpreted, runMainValue, showValue, deepForce, reportError)
 import Core.Value (Value(..))
 import qualified System.Console.Haskeline as HL
@@ -56,7 +58,7 @@ import Core.NativeCodegen (nativeCodegen, nativeCodegenParts, CParts(..), render
 import Core.Builtins (runtimeBuiltinNames)
 import Core.Prim (binopNames)
 import Core.Prelude (preludeBindings, preludeSrc, ffiNamespace)
-import Core.CHeader (parseCHeader, parseCHeaderInclude, CFunSig(..), CEnumConst(..))
+import Core.CHeader (parseCHeaderWith, parseCHeaderInclude, CFunSig(..), CEnumConst(..))
 import Core.Remote (fetchRemote, hashFile, hashBytes, isURL, urlDirName, resolveURL)
 import Core.Package (isGitSpec, parseGitSpec, fetchPackage, packageEntry, packageRootOf)
 import Core.Deps (AddOpts(..), UpdateOpts(..), cmdAdd, cmdUpdate, pinImport)
@@ -109,6 +111,7 @@ data ResCtx = ResCtx
   , rcNoCache    :: Bool                             -- disable disk cache for remote imports
   , rcAllowUnpinned :: Bool                          -- accept URL imports without sha256 (milang pin)
   , rcCC         :: String                           -- C compiler for header parsing and compilation
+  , rcFile       :: String                           -- the file (or URL) whose imports these are
   }
 
 -- ── CLI types ─────────────────────────────────────────────────────
@@ -393,6 +396,7 @@ resolveCC Nothing = tryFallbacks ["gcc", "clang", "cc"]
 main :: IO ()
 main = do
   gopts <- execParser cliParser
+  setImportHook importHook
   writeIORef ffiPolicyRef $
     if optNoFfi gopts then FfiNone
     else if optNoRemoteFfi gopts then FfiLocalOnly
@@ -697,11 +701,16 @@ loadAndReduce cc noCache file = do
                 | m <- nub (map errorOf failed) ]
   mapM_ (\(fn, msg) -> hPutStrLn stderr $ "warning: " ++ file ++ ": " ++ T.unpack (sourceName fn)
           ++ ", given arguments known at compile time, fails: " ++ T.unpack msg) firstOf
-  if not (null msgs)
+  -- (imports computed as the program was reduced: their errors, and what
+  -- they add to linking)
+  late <- nub . reverse <$> readIORef lateErrorsRef
+  mapM_ (\m -> hPutStrLn stderr $ "error: " ++ m) late
+  lateLi <- readIORef lateLinkRef
+  if not (null msgs && null late)
     then do
-      hPutStrLn stderr $ show (length msgs) ++ " error(s)"
+      hPutStrLn stderr $ show (length msgs + length late) ++ " error(s)"
       exitFailure
-    else pure (reduced, li)
+    else pure (reduced, mergeLinkInfo li lateLi)
 
 -- | Compile a program as far as its errors (for milang update): Left with
 -- them, if it has any.
@@ -744,7 +753,7 @@ checkResolved file resolved =
       msgs = dedupByLine (map fmtWarn userWarns ++ privateAccessErrors resolved
                           ++ (if null modErrs then unboundNameErrors resolved reduced else modErrs)
                           ++ targetWorldErrors resolved reduced ++ reflectErrors reduced
-                          ++ comptimeErrors reduced
+                          ++ comptimeErrors reduced ++ importErrors reduced
                           ++ reflectLeftErrors reduced
                           ++ topValueTwiceErrors resolved)
   in (msgs, dedupByLine (sourceWarnings resolved), reduced)
@@ -782,6 +791,40 @@ reflectErrors (Namespace bs) =
         in maybe False (unresolved ps') g || unresolved ps' body) alts
       _ -> any (unresolved ps) (exprChildren e)
 reflectErrors _ = []
+
+-- | Imports left in the program's own bindings whose path or options are
+-- not known at compile time (Core.Reduce's __import): an error at the
+-- binding, naming what they need. Only in what main reaches, or a value: a
+-- function importing what its parameter names (load name = import name)
+-- keeps the import in its own definition, resolved in each call inlined;
+-- reached by main, it is called when the program runs, too late.
+importErrors :: Expr -> [(Maybe SrcPos, String)]
+importErrors (Namespace bs) =
+  [ (bindPos b, T.unpack (sourceName (bindName b)) ++ ": import needs its path and options known at compile time"
+      ++ (if null needs then "" else "; they depend on " ++ intercalate ", " (map (T.unpack . sourceName) needs)))
+  | b <- bs, bindDomain b `elem` [Value, Lazy]
+  , maybe False (not . ("<" `isPrefixOf`) . srcFile) (bindPos b)
+  , Set.member (bindName b) reached || (null (bindParams b) && not (isLam (bindBody b)))
+  , (p, o) <- take 1 (left (bindBody b))
+  , let needs = nub (Set.toList (exprFreeVars p <> exprFreeVars o)) ]
+  where
+    left e = case e of
+      App (App (App (Builtin "__import") _) p) o -> [(p, o)]
+      _ -> concatMap left (exprChildren e)
+    isLam e = case e of { Lam _ _ -> True; _ -> False }
+    tops = Map.fromList [ (bindName b, b) | b <- bs, bindDomain b `elem` [Value, Lazy] ]
+    -- (a script, with no main, shows its values)
+    reached
+      | Map.member "main" tops = grow Set.empty ["main"]
+      | otherwise = grow Set.empty [ bindName b | b <- Map.elems tops, null (bindParams b), not (isLam (bindBody b)) ]
+    grow seen [] = seen
+    grow seen (n : rest)
+      | Set.member n seen = grow seen rest
+      | Just b <- Map.lookup n tops =
+          let fv = exprFreeVars (foldr Lam (bindBody b) (bindParams b))
+          in grow (Set.insert n seen) (filter (`Map.member` tops) (Set.toList fv) ++ rest)
+      | otherwise = grow seen rest
+importErrors _ = []
 
 -- | comptime that could not be done (see Core.Reduce's comptimeFn): an
 -- error at the binding, each once
@@ -1370,7 +1413,10 @@ resolveAndPin cc noCache allowUnpinned refix file expr = do
   otherErrs  <- newIORef []
   children   <- newIORef []
   let ctx = ResCtx cache inProgress circRefs linkRef merkle hashErrs otherErrs children
-                   noCache allowUnpinned cc
+                   noCache allowUnpinned cc file
+  -- (imports the program computes are resolved as it is reduced, with
+  -- this resolution's cache: see importHook)
+  writeIORef hookCtxRef (Just ctx)
   resolved0 <- resolveExpr ctx (takeDirectory file) expr
   refixed <- case refix of
     Just src | not (Map.null (importedFixities resolved0)) ->
@@ -1502,10 +1548,122 @@ scopeFixities bs =
       in (prec, assoc)
 
 resolveExpr :: ResCtx -> String -> Expr -> IO Expr
--- Handle import' "path" (opts) — 2-arg import with options
-resolveExpr ctx dir (App (App (Name "import'") (StringLit path)) (Record _ opts)) = do
-  let pathStr = T.unpack path
-      sha256  = extractSha256 opts
+-- Handle import' "path" (opts) — 2-arg import with options, all written
+-- as literals (annotate, a function, aside)
+resolveExpr ctx dir (App (App (Name "import'") (StringLit path)) (Record _ opts))
+  | all literalOption opts = do
+      annot <- case extractAnnotate opts of
+        Just f -> Just <$> resolveExpr ctx dir f
+        Nothing -> pure Nothing
+      result <- resolveRequest ctx dir (T.unpack path) [ b | b <- opts, bindName b /= "annotate" ]
+      -- If annotate option is present, wrap with __ffi_apply
+      pure $ case annot of
+        Just f' -> App (App (Name "__ffi_apply") f') result
+        Nothing -> result
+-- An import whose path or options are computed: resolved as the program is
+-- reduced, once they are known (Core.Reduce's __import, importHook)
+resolveExpr ctx dir (App (App (Name "import'") p) o) = computedImport ctx dir p o
+resolveExpr ctx dir (App (Name "import") (StringLit path)) = resolveExpr ctx dir (Import path)
+resolveExpr ctx dir (App (Name "import") p) = computedImport ctx dir p (Record "" [])
+-- (import and import' as values, as in map import paths)
+resolveExpr ctx dir (Name "import") =
+  Lam "__import_p" <$> computedImport ctx dir (Name "__import_p") (Record "" [])
+resolveExpr ctx dir (Name "import'") =
+  Lam "__import_p" . Lam "__import_o" <$> computedImport ctx dir (Name "__import_p") (Name "__import_o")
+-- Handle regular imports
+resolveExpr ctx dir (Import path) =
+  resolveImport ctx dir (T.unpack path) Nothing False Nothing
+resolveExpr ctx dir (Namespace bs) = do
+  bs' <- mapM (resolveBinding ctx dir) bs
+  computedOperators ctx bs'
+  pure (Namespace bs')
+resolveExpr ctx dir (App f x) =
+  App <$> resolveExpr ctx dir f <*> resolveExpr ctx dir x
+resolveExpr ctx dir (BinOp op l r) =
+  BinOp op <$> resolveExpr ctx dir l <*> resolveExpr ctx dir r
+resolveExpr ctx dir (Lam p b) =
+  Lam p <$> resolveExpr ctx dir b
+resolveExpr ctx dir (Record t bs) = do
+  bs' <- mapM (resolveBinding ctx dir) bs
+  computedOperators ctx bs'
+  pure (Record t bs')
+resolveExpr ctx dir (FieldAccess e f) =
+  (\e' -> FieldAccess e' f) <$> resolveExpr ctx dir e
+resolveExpr ctx dir (Case s alts) =
+  Case <$> resolveExpr ctx dir s <*> mapM (resolveAlt ctx dir) alts
+resolveExpr ctx dir (Thunk e) = Thunk <$> resolveExpr ctx dir e
+resolveExpr ctx dir (ListLit es) = ListLit <$> mapM (resolveExpr ctx dir) es
+resolveExpr ctx dir (With e bs) = do
+  bs' <- mapM (resolveBinding ctx dir) bs
+  computedOperators ctx bs'
+  (\e' -> With e' bs') <$> resolveExpr ctx dir e
+resolveExpr ctx dir (Quote e) = Quote <$> resolveExpr ctx dir e
+resolveExpr ctx dir (Splice e) = Splice <$> resolveExpr ctx dir e
+resolveExpr _ _ e = pure e  -- literals, names, errors
+
+-- | Unified import resolution: handles local files and URLs
+-- | An import option written as a literal: what the import resolver reads
+-- before the program is reduced (else the import is resolved as it is)
+literalOption :: Binding -> Bool
+literalOption b = bindName b == "annotate" || lit (bindBody b)
+  where
+    lit e = case e of
+      StringLit _ -> True
+      IntLit _ -> True
+      FloatLit _ -> True
+      ListLit es -> all lit es
+      _ -> False
+
+-- | An import computed by the program: left for the reducer, with the file
+-- it is written in (what a relative path is relative to). A module imported
+-- by URL, or a package, may only import what it names literally: what it
+-- fetches stays what its source (and its pin) says, and nothing computed
+-- at compile time leaves the machine in a URL.
+computedImport :: ResCtx -> String -> Expr -> Expr -> IO Expr
+computedImport ctx dir p o = do
+  p' <- resolveExpr ctx dir p
+  o' <- resolveExpr ctx dir o
+  absDir <- if isURL dir then pure dir else catch (makeAbsolute dir) (\(_ :: IOException) -> pure dir)
+  inPackage <- if isURL dir then pure Nothing else packageRootOf absDir
+  if isURL dir || inPackage /= Nothing
+    then do
+      let msg = "an import in " ++ rcFile ctx ++ " computes its path or options; "
+                ++ (if isURL dir then "a module imported by URL" else "a package")
+                ++ " may only import paths and options it writes as literals"
+      recordImportError ctx msg
+      pure (Error (T.pack msg))
+    else do
+      canonDir <- catch (canonicalizePath absDir) (\(_ :: IOException) -> pure absDir)
+      -- (the file it is written in: where its path is relative to, and
+      -- which files are computing their imports, see importHook)
+      let at = canonDir </> takeFileName (rcFile ctx)
+      pure (App (App (App (Builtin "__import") (StringLit (T.pack at))) p') o')
+
+-- | Operators picked out of a computed import, {(<+>)} = import path:
+-- their fixities are not known when the file is parsed, so they are refused
+-- rather than parsed at the default.
+computedOperators :: ResCtx -> [Binding] -> IO ()
+computedOperators ctx bs =
+  mapM_ (\(n, pos) -> recordImportError ctx $ fmtLoc (rcFile ctx) pos ++ ": operator " ++ T.unpack n
+          ++ " comes from an import whose path or options are computed; an operator needs"
+          ++ " an import written with a literal path, for its precedence")
+    [ (bindName b, bindPos b) | b <- bs, bindDomain b == Value, isOperatorName (bindName b)
+    , FieldAccess (Name tmp) _ <- [bindBody b], tmp `Set.member` computed ]
+  where
+    computed = Set.fromList [ bindName b | b <- bs, isComputed (bindBody b) ]
+    isComputed e = case e of
+      App (App (App (Builtin "__import") _) _) _ -> True
+      _ -> False
+    isOperatorName n = case T.uncons n of
+      Just (c, _) -> not (isAlphaNum c || c == '_')
+      Nothing -> False
+
+-- | Resolve one import, its path and options known: a file, module, URL,
+-- package or header, or (code = "...") C given as a string. Shared by
+-- imports written literally and those the program computes (importHook).
+resolveRequest :: ResCtx -> String -> String -> [Binding] -> IO Expr
+resolveRequest ctx dir pathStr opts = do
+  let sha256  = extractSha256 opts
       standardImport = extractStandardImport opts
       funFilter = extractFilter opts
       buildOpts = nub [ bindName b | b <- opts, bindName b `elem` buildOptionNames ]
@@ -1519,39 +1677,111 @@ resolveExpr ctx dir (App (App (Name "import'") (StringLit path)) (Record _ opts)
   unless (isURL pathStr || isURL dir) $ do
     importOpts <- extractImportOpts dir opts
     modifyIORef (rcLinkRef ctx) (mergeLinkInfo importOpts)
-  result <- resolveImport ctx dir pathStr sha256 standardImport funFilter
-  -- If annotate option is present, wrap with __ffi_apply
-  case extractAnnotate opts of
-    Just f -> do
-      f' <- resolveExpr ctx dir f
-      pure $ App (App (Name "__ffi_apply") f') result
-    Nothing -> pure result
--- Handle regular imports
-resolveExpr ctx dir (Import path) =
-  resolveImport ctx dir (T.unpack path) Nothing False Nothing
-resolveExpr ctx dir (Namespace bs) =
-  Namespace <$> mapM (resolveBinding ctx dir) bs
-resolveExpr ctx dir (App f x) =
-  App <$> resolveExpr ctx dir f <*> resolveExpr ctx dir x
-resolveExpr ctx dir (BinOp op l r) =
-  BinOp op <$> resolveExpr ctx dir l <*> resolveExpr ctx dir r
-resolveExpr ctx dir (Lam p b) =
-  Lam p <$> resolveExpr ctx dir b
-resolveExpr ctx dir (Record t bs) =
-  Record t <$> mapM (resolveBinding ctx dir) bs
-resolveExpr ctx dir (FieldAccess e f) =
-  (\e' -> FieldAccess e' f) <$> resolveExpr ctx dir e
-resolveExpr ctx dir (Case s alts) =
-  Case <$> resolveExpr ctx dir s <*> mapM (resolveAlt ctx dir) alts
-resolveExpr ctx dir (Thunk e) = Thunk <$> resolveExpr ctx dir e
-resolveExpr ctx dir (ListLit es) = ListLit <$> mapM (resolveExpr ctx dir) es
-resolveExpr ctx dir (With e bs) =
-  With <$> resolveExpr ctx dir e <*> mapM (resolveBinding ctx dir) bs
-resolveExpr ctx dir (Quote e) = Quote <$> resolveExpr ctx dir e
-resolveExpr ctx dir (Splice e) = Splice <$> resolveExpr ctx dir e
-resolveExpr _ _ e = pure e  -- literals, names, errors
+  case [ b | b <- opts, bindName b == "code" ] of
+    [] -> resolveImport ctx dir pathStr sha256 standardImport funFilter
+    (b : _) -> case bindBody b of
+      StringLit src -> resolveCode ctx dir pathStr src funFilter
+      _ -> pure (Error (T.pack ("import' " ++ show pathStr ++ ": code is C source, a string")))
 
--- | Unified import resolution: handles local files and URLs
+-- | C given to import' as a string (code = src): imported as a header
+-- holding it would be, under the same rules (--no-ffi, --no-remote-ffi), its
+-- own functions exported (not those of what it includes). It is kept in the
+-- cache under its hash, which the program's C includes; headers next to the
+-- importing file are found as a header's would be.
+resolveCode :: ResCtx -> String -> String -> T.Text -> Maybe [T.Text] -> IO Expr
+#if defined(wasm32_HOST_ARCH)
+resolveCode _ _ pathStr _ _ = pure (Error (T.pack ("cannot import " ++ pathStr
+  ++ " here: the compiler running in WebAssembly has no C compiler")))
+#else
+resolveCode ctx dir pathStr src funFilter = do
+  refusal <- ffiRefusal dir pathStr
+  case refusal of
+    Just msg -> pure (Error (T.pack msg))
+    Nothing -> do
+      cdir <- (</> "code") <$> getXdgDirectory XdgCache "milang"
+      createDirectoryIfMissing True cdir
+      let bytes = TE.encodeUtf8 src
+          file = cdir </> ("c" ++ take 32 (hashBytes bytes) ++ ".h")
+          key = "<code:" ++ file ++ ">"
+          guardName = "MILANG_CODE_" ++ take 32 (hashBytes bytes)
+      cached <- Map.lookup key <$> readIORef (rcCache ctx)
+      absDir <- catch (makeAbsolute dir) (\(_ :: IOException) -> pure dir)
+      modifyIORef (rcLinkRef ctx) (mergeLinkInfo (LinkInfo [] [] [absDir] [] [] []))
+      case cached of
+        Just ns -> pure ns
+        Nothing -> do
+          exists <- doesFileExist file
+          unless exists $ do
+            -- (written whole under another name, then renamed: another
+            -- compile reading it never sees half of it)
+            let tmp = file ++ ".tmp" ++ take 8 (hashBytes (BS8.pack pathStr))
+            BS.writeFile tmp (BS.concat [ BS8.pack ("#ifndef " ++ guardName ++ "\n#define " ++ guardName ++ "\n")
+                                        , bytes, BS8.pack "\n#endif\n" ])
+            renameFile tmp file
+          result <- loadCHeaderWith True ["-I" ++ absDir] (rcCC ctx) file file False funFilter
+          case result of
+            Left err -> pure (Error (T.pack ("import' " ++ show pathStr ++ ": " ++ err)))
+            Right ns -> do
+              modifyIORef (rcCache ctx) (Map.insert key ns)
+              pure ns
+#endif
+
+-- | The resolution whose cache imports computed as the program is reduced
+-- use (the last begun: each command resolves one program)
+{-# NOINLINE hookCtxRef #-}
+hookCtxRef :: IORef (Maybe ResCtx)
+hookCtxRef = unsafePerformIO (newIORef Nothing)
+
+-- | What imports computed as the program is reduced add to its link
+-- information, and their errors: read once it is reduced (loadAndReduce)
+{-# NOINLINE lateLinkRef #-}
+lateLinkRef :: IORef LinkInfo
+lateLinkRef = unsafePerformIO (newIORef emptyLinkInfo)
+
+{-# NOINLINE lateErrorsRef #-}
+lateErrorsRef :: IORef [String]
+lateErrorsRef = unsafePerformIO (newIORef [])
+
+-- | The files whose computed imports are being resolved: a module one of
+-- them imports may not import it back (its value is what is being computed)
+{-# NOINLINE computingRef #-}
+computingRef :: IORef (Set.Set String)
+computingRef = unsafePerformIO (newIORef Set.empty)
+
+-- | Resolve an import the program computed (Core.Reduce's __import): at is
+-- the file it is written in, path and options are known. As a literal import
+-- is resolved, with the same cache; what it adds to the link information and
+-- its errors are kept for when the program is reduced.
+importHook :: T.Text -> T.Text -> [Binding] -> IO Expr
+importHook at path opts = do
+  mctx <- readIORef hookCtxRef
+  case mctx of
+    Nothing -> pure (Error "import: no import resolution is running")
+    Just ctx0 -> do
+      let file = T.unpack at
+          dir = takeDirectory file
+      busy <- Set.member file <$> readIORef computingRef
+      if busy then failWith ("import " ++ show path ++ " in " ++ file
+                             ++ " is computed within its own import cycle") else do
+        errs <- newIORef []
+        hashErrs <- newIORef []
+        let ctx = ctx0 { rcLinkRef = lateLinkRef, rcErrors = errs, rcHashErrs = hashErrs, rcFile = file }
+        modifyIORef computingRef (Set.insert file)
+        r <- resolveRequest ctx dir (T.unpack path) opts
+               `finally` modifyIORef computingRef (Set.delete file)
+        es <- nub . reverse <$> readIORef errs
+        hs <- reverse <$> readIORef hashErrs
+        let msgs = es ++ [ "hash mismatch for " ++ p' ++ ": expected " ++ e ++ ", got " ++ a | (p', e, a) <- hs ]
+        if not (null msgs) then failWith (intercalate "\n" msgs)
+        else if any ("__mod_" `T.isPrefixOf`) (Set.toList (exprFreeVars r))
+          then failWith ("import " ++ show path ++ " in " ++ file ++ " closes an import cycle;"
+                         ++ " an import in a cycle needs a literal path")
+          else pure r
+  where
+    failWith msg = do
+      modifyIORef lateErrorsRef (msg :)
+      pure (Error (T.pack msg))
+
 resolveImport :: ResCtx -> String -> String -> Maybe String -> Bool -> Maybe [T.Text] -> IO Expr
 resolveImport ctx dir pathStr expectedHash standardImport funFilter
 #if defined(wasm32_HOST_ARCH)
@@ -1645,7 +1875,11 @@ resolveLocalImport ctx dir pathStr _expectedHash standardImport funFilter = do
     hPutStrLn stderr ("warning: import " ++ show pathStr ++ " escapes project directory")
   let relPath = canonPath
   cached <- readIORef (rcCache ctx)
-  if escapesPkg
+  computing <- readIORef computingRef
+  if Set.member relPath computing
+    then pure $ Error (T.pack ("import " ++ show pathStr ++ " imports " ++ relPath
+      ++ " back while its computed imports are resolved; an import in a cycle needs a literal path"))
+  else if escapesPkg
     then pure $ Error (T.pack ("import " ++ show pathStr ++ " leaves its package's repository"))
     else case Map.lookup relPath cached of
     Just e  -> pure e
@@ -1704,7 +1938,7 @@ stdModules = [ ("std/" ++ dropExtension f, T.replace "\r\n" "\n" (TE.decodeUtf8 
 loadModuleSource :: ResCtx -> FilePath -> T.Text -> IO Expr
 loadModuleSource ctx relPath src = do
   modifyIORef (rcInProgress ctx) (Set.insert relPath)
-  parsed <- parseAndResolve ctx (takeDirectory relPath) relPath src
+  parsed <- parseAndResolve ctx { rcFile = relPath } (takeDirectory relPath) relPath src
   case parsed of
     Left err -> do
       modifyIORef (rcInProgress ctx) (Set.delete relPath)
@@ -1714,7 +1948,7 @@ loadModuleSource ctx relPath src = do
       mapM_ (\(pos, msg) -> hPutStrLn stderr $ "warning: " ++ fmtLoc relPath pos ++ ": " ++ msg)
             (sourceWarnings resolved)
       stripped <- cachedPreReduce ctx (T.pack relPath) resolved
-      modifyIORef (rcCache ctx) (Map.insert relPath stripped)
+      modifyIORef (rcCache ctx) (MapL.insert relPath stripped)  -- (lazily: a module computing an import reads the cache while it is reduced)
       modifyIORef (rcInProgress ctx) (Set.delete relPath)
       pure stripped
 
@@ -1866,7 +2100,7 @@ resolveURLImport ctx coveredByParent url expectedHash _standardImport = do
           src <- TIO.readFile localPath
           -- Resolve recursively, collecting the URLs this module fetches
           modifyIORef (rcChildren ctx) ([] :)
-          parsed <- parseAndResolve ctx (urlDirName url) localPath src
+          parsed <- parseAndResolve ctx { rcFile = url } (urlDirName url) localPath src
           case parsed of
             Left err -> do
               modifyIORef (rcChildren ctx) (drop 1)
@@ -1887,7 +2121,7 @@ resolveURLImport ctx coveredByParent url expectedHash _standardImport = do
                   merkleInput = contentHash ++ concat subHashes
                   merkleHash = hashBytes (BS8.pack merkleInput)
               modifyIORef (rcMerkle ctx) (Map.insert url merkleHash)
-              modifyIORef (rcCache ctx) (Map.insert url resolved)
+              modifyIORef (rcCache ctx) (MapL.insert url resolved)
               pure $ Right (resolved, merkleHash)
     -- Verify against the expected hash; a URL imported from a local file
     -- must carry one.
@@ -1982,10 +2216,15 @@ resolveAlt ctx dir (Alt p g body) = do
 
 -- | Parse a C header file, returning a Namespace of CFunction bindings
 loadCHeader :: String -> FilePath -> String -> Bool -> Maybe [T.Text] -> IO (Either String Expr)
-loadCHeader cc path hdrName standardImport funFilter = do
+loadCHeader = loadCHeaderWith False []
+
+-- | loadCHeader; with ownOnly, only what the header itself declares (see
+-- parseCHeaderWith), the preprocessor given extra arguments
+loadCHeaderWith :: Bool -> [String] -> String -> FilePath -> String -> Bool -> Maybe [T.Text] -> IO (Either String Expr)
+loadCHeaderWith ownOnly extra cc path hdrName standardImport funFilter = do
   result <- if standardImport
               then parseCHeaderInclude cc hdrName
-              else parseCHeader cc path
+              else parseCHeaderWith ownOnly extra cc path
   case result of
     Left err -> pure $ Left err
     Right (sigs, enums) -> do

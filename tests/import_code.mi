@@ -1,0 +1,13 @@
+-- C given to import' as a string, built at compile time: its own functions
+-- are the module (not those of the headers it includes), and it finds
+-- headers next to this file
+k = 3
+includes = "#include <math.h>\n#include \"lib/code_offset.h\"\n"
+scaled = "long scaled(long x) { return x * " + toString k + " + offset(); }\n"
+hyp = "double hyp(double a, double b) { return sqrt(a * a + b * b); }\n"
+src = includes + scaled + hyp
+c = import' "scaled" (code = src; flags = "-l" + "m")
+main world =
+  world.io.println (toString (c.scaled 2))
+  world.io.println (toString (c.hyp 3.0 4.0))
+  world.io.println (toString (len (fieldNames c)))

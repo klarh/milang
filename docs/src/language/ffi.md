@@ -69,6 +69,30 @@ answer = lib.add_ints 3 4
 
 The `src` field takes a single source file path (relative to the importing `.mi` file).
 
+## C Code as a String
+
+`import'` with a `code` option imports C given as a string, rather than a
+header file. The path only names it, in errors. The string is a header as a
+file would hold it: includes, types, and functions with their bodies. The
+module has the functions it declares itself, not those of the headers it
+includes. It finds headers next to the importing file, as a header there
+would.
+
+```milang,run
+k = 3.5
+src = "double scale(double x) { return x * " + toString k + "; }\n"
+c = import' "scale" (code = src)
+seven = c.scale 2.0
+```
+
+Since [imports are computed at compile time](imports.md#computed-imports),
+the string can be built by milang code: a library generating C from a milang
+function, say, whose result is compiled into the program. The code is kept
+in the cache (`~/.cache/milang/code/`) under its hash; the C the compiler
+emits includes it from there. The other options (`flags`, `src`, ...) apply
+as they do to a header; `--no-ffi` and `--no-remote-ffi` refuse it as they
+refuse a header (see [Security Considerations](#security-considerations)).
+
 ## Advanced Options
 
 The options record passed to `import'` supports several `fields`:
@@ -85,6 +109,7 @@ The options record passed to `import'` supports several `fields`:
 | `filter` | `List` | Selective import: only import the named functions (e.g. `["SDL_Init", "SDL_Quit"]`) |
 | `pkg` | `Str` | pkg-config package name — auto-discovers flags and includes |
 | `standard_import` | `Int` | `1` = always use the system header (same as writing `"<name.h>"`) |
+| `code` | `Str` | C source to import instead of a file (see [C Code as a String](#c-code-as-a-string)) |
 | `annotate` | `Function` | Annotation function for struct/out/opaque declarations (see [FFI Annotations](#ffi-annotations)) |
 
 Example with multiple options:
@@ -441,6 +466,12 @@ C code bypasses milang's capability model — a C function can perform arbitrary
 
 - **`--no-ffi`** — disallow all C header imports. Any `import "*.h"` will fail.
 - **`--no-remote-ffi`** — allow local `.mi` files to use C FFI, but prevent URL-imported modules from importing C headers. This stops remote code from escaping the capability sandbox through native calls.
+
+Both apply to C given as a string (`code`) as they do to a header: it is in the
+remote zone when the `import'` is written in a remote module. A local file
+passing a remote library's output as `code`, a generator's, vouches for that
+code as it would for a code generator it ran: the import is the local file's.
+`milang reduce` shows the code.
 
 These flags are especially important when running untrusted or third-party milang code.
 

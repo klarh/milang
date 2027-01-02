@@ -1,0 +1,3 @@
+-- Half of an import cycle closed by a computed import
+b = import ("cycle_" + "b.mi")
+x = 1

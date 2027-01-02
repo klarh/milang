@@ -43,6 +43,11 @@ Remote modules may not pass build options (`flags`, `cc_flags`, `src`,
 `include`) to the C compiler, since those can run commands at build time. Only
 local files can set them.
 
+Imports can be [computed at compile time](imports.md#computed-imports), but
+not in a remote module or a package: there an import's path and options must
+be literals. What a remote module fetches stays what its source and its pin
+say, and no value computed at compile time can leave the machine in a URL.
+
 ## C FFI security
 
 Milang can call C functions via its FFI. Native C code operates outside the
@@ -60,6 +65,11 @@ e.g. `milang --no-remote-ffi run app.mi`):
 Trust is transitive: if your local file imports a remote module `A`, and `A`
 imports a relative module `B`, then `B` is also in the remote trust zone and
 subject to `--no-remote-ffi`.
+
+C given to `import'` as a string (`code = src`) is gated like a header, in the
+zone of the file the `import'` is written in. A local file passing it C that a
+remote library generated vouches for that code, as for a code generator it
+ran; `milang reduce` shows it.
 
 The built-in `world` capabilities and the `std/` modules (including
 `std/math`) are not FFI, so they stay available under both flags.
