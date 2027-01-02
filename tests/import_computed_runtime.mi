@@ -1,0 +1,5 @@
+-- An import's path must be known when the program is compiled
+load name = import name
+main world =
+  m = load world.io.readLine
+  world.io.println "never"

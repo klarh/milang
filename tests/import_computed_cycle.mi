@@ -1,0 +1,3 @@
+-- A computed import can't close an import cycle
+a = import "lib/cycle_a.mi"
+main world = world.io.println (toString a.b.y)

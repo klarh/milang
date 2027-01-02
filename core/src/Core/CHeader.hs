@@ -1,5 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
-module Core.CHeader (parseCHeader, parseCHeaderInclude, CFunSig(..), CEnumConst(..)) where
+module Core.CHeader (parseCHeader, parseCHeaderWith, parseCHeaderInclude, CFunSig(..), CEnumConst(..)) where
 
 import qualified Data.Text as T
 import Data.Text (Text)
@@ -48,12 +48,18 @@ runPreprocessor cc args input = do
     Left e -> pure (Left ("preprocessor failed: " ++ show e))
 
 parseCHeader :: String -> FilePath -> IO (Either String ([CFunSig], [CEnumConst]))
-parseCHeader cc path = do
+parseCHeader = parseCHeaderWith False []
+
+-- | parseCHeader; with ownOnly, only the functions and enum constants the
+-- file itself declares, not those of the headers it includes (code given
+-- to import' as a string: <math.h> it includes is not its to export).
+parseCHeaderWith :: Bool -> [String] -> String -> FilePath -> IO (Either String ([CFunSig], [CEnumConst]))
+parseCHeaderWith ownOnly extra cc path = do
   -- (the three passes at once: each is a run of the compiler, which for
   -- emcc is seconds of starting up)
-  (r, (dr, origin)) <- both (runPreprocessor cc ["-E", path] "")
-                            (both (extractDefines cc ["-E", path] "")
-                                  (runPreprocessor cc ["-dD", "-E", path] ""))
+  (r, (dr, origin)) <- both (runPreprocessor cc (extra ++ ["-E", path]) "")
+                            (both (extractDefines cc (extra ++ ["-E", path]) "")
+                                  (runPreprocessor cc (extra ++ ["-dD", "-E", path]) ""))
   case r of
     Left err -> pure $ Left err
     Right output -> do
@@ -65,11 +71,13 @@ parseCHeader cc path = do
           Right dout -> keepDefinedIn True origin (parseDefineConstants dout)
           Left _     -> []
       let structMap = Map.map TDStruct (parseStructDefs output)
-          (enumConsts, enumTypeNames) = parseEnumDefs output
+          own = if ownOnly then ownLines path output else output
+          (_, enumTypeNames) = parseEnumDefs output
+          (enumConsts, _) = parseEnumDefs own
           enumMap = Map.fromList [(n, TDEnum) | n <- enumTypeNames]
           cbMap = Map.map (\(r',ps) -> TDCallback r' ps) (parseCallbackDefs output)
           typeMap = structMap `Map.union` enumMap `Map.union` cbMap
-          rawSigs = mapMaybe (parseLine typeMap) (joinDecls (lines output))
+          rawSigs = mapMaybe (parseLine typeMap) (joinDecls (lines own))
           deduped = dedupeSigs rawSigs
           visible = filter (not . isInternal . cfName) deduped
           base = takeFileName path
@@ -844,6 +852,18 @@ parseDefineConstants output =
           in if not (null digits)
              then Just (read digits, after)
              else Nothing
+
+-- | The lines of preprocessed output (-E) that come from the file itself,
+-- by its line markers (# LINE "FILE" FLAGS), not from what it includes.
+ownLines :: FilePath -> String -> String
+ownLines path out = unlines (go True (lines out))
+  where
+    go _ [] = []
+    go ok (l:ls)
+      | ('#':' ':rest) <- l, (_:_, ' ':'"':afterQ) <- span isDigit rest =
+          go (takeWhile (/= '"') afterQ == path) ls
+      | ok = l : go ok ls
+      | otherwise = go ok ls
 
 -- | The constants whose macros are defined in the preprocessed files, from
 -- `-dD -E` output (all of them when that failed): its line markers

@@ -1,0 +1,3 @@
+-- The other half: imports cycle_a.mi back
+a = import "cycle_a.mi"
+y = a.x + 1

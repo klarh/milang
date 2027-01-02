@@ -1,0 +1,3 @@
+-- A header the code includes is not part of the module
+c = import' "twice" (code = "#include <math.h>\ndouble twice(double x) { return 2 * x; }\n")
+main world = world.io.println (toString (c.acos 1.0))

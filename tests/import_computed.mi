@@ -1,0 +1,13 @@
+-- Imports whose paths are computed at compile time: the path is any
+-- expression known when the program is compiled
+dir = "lib"
+pick name = import (dir + "/" + name + ".mi")
+geo = pick "geometry"
+m = import ("lib/" + "mymath" + ".mi")
+-- (import is a function like any other)
+mods = map import ["lib/mymath.mi", "lib/geometry.mi"]
+main world =
+  world.io.println (toString (geo.rect_area 2 3))
+  world.io.println (toString m.tau)
+  world.io.println (toString (len mods))
+  world.io.println (toString (sum (map (\x -> x.circle_area 1) mods)))

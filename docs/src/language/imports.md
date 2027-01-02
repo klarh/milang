@@ -182,6 +182,42 @@ lib = import' "mylib.h" (src = "mylib.c")
 answer = lib.add_ints 3 4
 ```
 
+## Computed Imports
+
+`import` and `import'` are functions run when the program is compiled. Their
+path and options can be any expression known at compile time, not only a
+literal:
+
+```milang,run
+dir = "std"
+pick name = import (dir + "/" + name)
+m = pick "math"
+roots = map (\x -> m.sqrt x) [4.0, 9.0]
+```
+
+An import written with a literal path is resolved before the program is
+reduced, as it always was; one with a computed path or option is resolved
+as the program is reduced, once what it needs is known. A function may
+import what its parameter names (`load name = import name`): each call
+whose argument is known at compile time imports that module.
+
+Three things need an import written literally:
+
+- **A path known only when the program runs** (read from input, an
+  argument of `main`) is a compile error: imports happen when the program
+  is compiled.
+- **Operators** picked out of a module (`{(<+>)} = import path`) get their
+  precedence from it when the file is parsed, before anything is computed;
+  from a computed import they are an error.
+- **A module imported by URL, or a package,** may only import paths and
+  options it writes as literals. What it fetches then stays what its source,
+  and its pin, say, and nothing computed at compile time leaves the machine
+  in a URL. A local file computing a URL import gives it a `sha256` option:
+  `milang pin` pins only literal URLs.
+
+A computed import can't close an import cycle (a module importing, in turn,
+the module computing the import): the cycle needs a literal path.
+
 ## Circular Imports
 
 Milang supports circular imports. When module A imports module B and B imports A, the resolver detects the cycle and marks the circular bindings as lazy (thunks) to break the dependency. Both modules load correctly and can reference each other's bindings.

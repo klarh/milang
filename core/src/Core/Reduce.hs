@@ -12,6 +12,7 @@ module Core.Reduce
   , worldCapabilities, Target(..), Threads(..), targetWorld, builtinEnvFor
   , markReduced, valueToExpr
   , ReduceLog(..), Short(..), captureReduceLog, replayReduceLog
+  , ImportHook, setImportHook
   ) where
 
 import Core.Capabilities (CapContext(..), CapIssue(..), capabilityIssues)
@@ -906,6 +907,26 @@ reduceD d env (App (App g opts) x)
 -- is (see stripRuntime). runtime f, a function: its calls stay calls.
 reduceD d env (App f x)
   | isBuiltinCall "runtime" env f = App (Builtin "runtime") (reduceD d env x)
+
+-- __import at path opts: an import whose path or options are computed
+-- (the import resolver left it so, see Main's resolveExpr; at names the
+-- file it is written in). Resolved here, once path and options are known:
+-- the module it names, as a literal import gives. Until then (path a
+-- parameter of a function not yet inlined) it stays, and left in the
+-- program it is an error (Main's importErrors).
+reduceD d env (App (App (App (Builtin "__import") at) p) o) =
+  let p' = forceThunk d env (reduceD d env p)
+      o' = forceThunk d env (reduceD d env o)
+      residual = App (App (App (Builtin "__import") at) p') o'
+  in case (at, p', importOptions d env o') of
+       (_, Error _, _) -> p'
+       (StringLit from, StringLit path, Just opts) ->
+         let (annot, rest) = partition ((== "annotate") . bindName) opts
+             ns = runImportHook from path rest
+         in case (ns, annot) of
+              (Namespace _, a : _) -> reduceApp d env (App (Name "__ffi_apply") (reduceD d env (bindBody a))) ns
+              _ -> reduceD d env ns
+       _ -> residual
 
 -- comptime x: x computed at compile time, or a compile error saying what
 -- it needs that is known only when the program runs. What the reducer does
@@ -5640,6 +5661,52 @@ ctorFields env tag
 
 -- | A module's bindings as its loading reduced them, marked so (a private
 -- doc binding, which reduction and code generation pass over)
+-- | Resolves an import the program computed: where it is written (the
+-- file), its path, and its options as data. Set by Main (setImportHook).
+type ImportHook = Text -> Text -> [Binding] -> IO Expr
+
+{-# NOINLINE importHookRef #-}
+importHookRef :: IORef (Maybe ImportHook)
+importHookRef = unsafePerformIO (newIORef Nothing)
+
+setImportHook :: ImportHook -> IO ()
+setImportHook h = writeIORef importHookRef (Just h)
+
+{-# NOINLINE runImportHook #-}
+runImportHook :: Text -> Text -> [Binding] -> Expr
+runImportHook at path opts = unsafePerformIO $ do
+  h <- readIORef importHookRef
+  case h of
+    Just f -> f at path opts
+    Nothing -> pure (Error ("import " <> T.pack (show path) <> ": imports are not resolved here"))
+
+-- | An import's options, once each is data known at compile time (a
+-- string, number, list of them, or a Bool), as the resolver reads them:
+-- lists as ListLit, True/False as 1/0. annotate, a function, is kept as
+-- it is. Nothing while any is not known yet.
+importOptions :: Int -> Env -> Expr -> Maybe [Binding]
+importOptions d env o = case o of
+  Record _ bs -> mapM opt bs
+  _ -> Nothing
+  where
+    opt b | bindName b == "annotate" = Just b
+          | otherwise = (\v -> b { bindBody = v }) <$> dat (forceThunk d env (bindBody b))
+    dat v = case v of
+      StringLit _ -> Just v
+      IntLit _ -> Just v
+      FloatLit _ -> Just v
+      ListLit es -> ListLit <$> mapM (dat . forceThunk d env) es
+      Record "Nil" [] -> Just (ListLit [])
+      Record "Cons" [h, t] -> do
+        h' <- dat (forceThunk d env (bindBody h))
+        t' <- dat (forceThunk d env (bindBody t))
+        case t' of
+          ListLit es -> Just (ListLit (h' : es))
+          _ -> Nothing
+      Record "True" [] -> Just (IntLit 1)
+      Record "False" [] -> Just (IntLit 0)
+      _ -> Nothing
+
 -- | A module marked reduced when it was loaded, the mark naming where it
 -- was loaded from (what the module's functions are named for, moved out
 -- of it: see hoistModules)
