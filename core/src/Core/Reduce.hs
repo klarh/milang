@@ -5613,6 +5613,25 @@ evalBudgeted recursive note owner hook key call deps
     sameDeps xs ys = length xs == length ys
       && and (zipWith (\(n, a) (m, b) -> n == m && (a == b || show a == show b)) xs ys)
 
+-- | Whether a call (as evalBudgeted makes it: the call with its deps
+-- around it) is given a function: a fold over a list known at compile
+-- time, whose step may be a compiler's run (a kernel built for each entry)
+-- has the budget of a large function's call. Its work is bounded by the
+-- list, in the program; a recursion on numbers alone (range 0 n) may not
+-- be, and keeps a recursive call's.
+givenFunction :: Expr -> Bool
+givenFunction (With call deps) = any fn (spineArgs call)
+  where
+    fn a = case a of
+      Lam _ _ -> True
+      With (Lam _ _) _ -> True
+      Name n -> maybe False (\b -> null (bindParams b) && isLamValue (bindBody b) || not (null (bindParams b)))
+                  (lookup n [ (bindName b, b) | b <- deps ])
+      _ -> False
+    spineArgs (App f x) = x : spineArgs f
+    spineArgs _ = []
+givenFunction _ = False
+
 -- (recursive: whether the call is a recursive function's, which the
 -- reducer's unrolling meets again with nearly the same arguments: one that
 -- ran out of budget is not tried again in that binding)
@@ -5621,7 +5640,7 @@ evalFresh :: Bool -> Bool -> Text -> (Maybe Value -> Value -> IO (Maybe Value)) 
 evalFresh recursive note owner hook key e = do
   (spent, total) <- readIORef evalSpent
   tooBig <- readIORef evalTooBig
-  let callCap = if recursive then evalCallBudget else evalLargeCallBudget
+  let callCap = if recursive && not (givenFunction e) then evalCallBudget else evalLargeCallBudget
       bindingLeft = evalBindingBudget - Map.findWithDefault 0 owner spent
       totalLeft = evalTotalBudget - total
       budget = minimum [callCap, bindingLeft, totalLeft]
