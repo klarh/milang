@@ -1,0 +1,8 @@
+-- A library building code from functions it is given, as a kernel
+-- library does: each entry's field f reflected, in a fold over entries,
+-- calling a function marked runtime (a builtin of the code's language)
+gpuTwice = runtime (\x -> x * 2.0)
+twice = gpuTwice
+wrap g = (f = \x -> twice (g x))
+-- (the names each entry's code calls that are not in its env)
+build entries = fold (\acc e -> concat acc [(fieldNames (reflect e.f).env)]) [] entries

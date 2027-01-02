@@ -1,0 +1,13 @@
+-- reflect of a field of a parameter, in a library's fold, waits for the
+-- function to be known; a function marked runtime that the code calls is
+-- kept by name (not in env), and the result is known at compile time
+lib = import "lib/reflect_build.mi"
+k = 3.0
+names = comptime (lib.build [lib.wrap (\x -> x + k), lib.wrap (\x -> x * 0.5)])
+opts =
+  helper xs = map (\x -> x + 1) xs
+  (vals = helper [1, 2]; run = \y -> helper [y])
+main world =
+  world.io.println (toString names)
+  world.io.println (toString opts.vals)
+  world.io.println (toString (opts.run 5))

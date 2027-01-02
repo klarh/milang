@@ -774,15 +774,19 @@ reflectErrors (Namespace bs) =
   , maybe False (not . ("<" `isPrefixOf`) . srcFile) (bindPos b)
   , m <- nub (withErrs (foldr Lam (bindBody b) (bindParams b))) ]
   where
+    tops = Set.fromList (map bindName bs)
+    local x = any (\n -> not (Set.member n tops)) (Set.toList (exprFreeVars x))
     withErrs e = case e of
       Error m | "reflectWith:" `T.isPrefixOf` m -> [m]
       _ -> concatMap withErrs (exprChildren e)
     unresolved ps e = case e of
       Error m -> "reflect needs" `T.isPrefixOf` m
       App (Builtin "reflect") (Name n) -> not (Set.member n ps)
-      App (Builtin "reflect") _ -> True
+      -- (of what is computed from a parameter or a local name, st.arr.at:
+      -- resolved where the function is inlined, as a parameter is)
+      App (Builtin "reflect") x -> not (local x)
       App (App (Builtin "reflectWith") _) (Name n) -> not (Set.member n ps)
-      App (App (Builtin "reflectWith") _) _ -> True
+      App (App (Builtin "reflectWith") _) x -> not (local x)
       Lam p body -> unresolved (Set.insert p ps) body
       -- (a name a pattern binds comes from what is matched, as a
       -- parameter's does)
