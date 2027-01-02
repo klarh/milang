@@ -1,0 +1,34 @@
+/* The examples' run buttons (milang-run.js) and the Try milang REPL */
+code.milang-editable { outline: none; }
+code.milang-editable:focus { box-shadow: inset 2px 0 0 var(--links); }
+pre .buttons .milang-run-button, pre .buttons .milang-reset-button {
+  font-family: inherit; font-size: 13px; width: auto; padding: 0 6px; }
+pre.milang-output.milang-ran { box-shadow: inset 3px 0 0 var(--links); }
+pre.milang-output.milang-failed { box-shadow: inset 3px 0 0 #c0392b; }
+
+.milang-repl { border: 1px solid var(--theme-popup-border); border-radius: 6px;
+               background: var(--quote-bg); margin: 1em 0; }
+.milang-repl-out { padding: .75em 1em .25em; font-family: var(--mono-font, monospace);
+                   font-size: .875em; white-space: pre-wrap; overflow-wrap: anywhere;
+                   max-height: 28em; overflow-y: auto; min-height: 10em; }
+.milang-repl-out .in { opacity: .7; }
+.milang-repl-out .in::before { content: "λ> "; color: var(--links); }
+.milang-repl-out .in.more::before { content: ".. "; }
+.milang-repl-out .err { color: #c0392b; }
+.milang-repl-out .warn { color: #a67c00; }
+.milang-repl-out .note { opacity: .7; font-style: italic; }
+.milang-repl-prompt { display: flex; gap: .5em; padding: .4em 1em .7em;
+                      border-top: 1px solid var(--theme-popup-border); }
+.milang-repl-prompt span { font-family: var(--mono-font, monospace); font-size: .875em;
+                           color: var(--links); padding-top: .3em; }
+.milang-repl-prompt textarea { flex: 1; resize: none; border: 0; outline: none; background: transparent;
+                               color: var(--fg); font-family: var(--mono-font, monospace);
+                               font-size: .875em; padding: .3em 0; }
+.milang-repl-examples button { font-family: var(--mono-font, monospace); font-size: .8em; margin: 0 .4em .4em 0;
+                               padding: .25em .6em; border-radius: 4px; cursor: pointer;
+                               color: var(--fg); background: var(--quote-bg);
+                               border: 1px solid var(--theme-popup-border); }
+/* (mdBook shows a block's buttons on hover only; ▶ stays in view) */
+pre > .buttons:has(.milang-run-button) { visibility: visible; opacity: 1; }
+pre > .buttons:has(.milang-run-button) .clip-button { opacity: 0; transition: opacity .2s; }
+pre:hover > .buttons:has(.milang-run-button) .clip-button { opacity: 1; }
