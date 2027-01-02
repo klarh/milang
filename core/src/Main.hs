@@ -799,18 +799,29 @@ reflectErrors _ = []
 -- keeps the import in its own definition, resolved in each call inlined;
 -- reached by main, it is called when the program runs, too late.
 importErrors :: Expr -> [(Maybe SrcPos, String)]
-importErrors (Namespace bs) =
-  [ (bindPos b, T.unpack (sourceName (bindName b)) ++ ": import needs its path and options known at compile time"
-      ++ (if null needs then "" else "; they depend on " ++ intercalate ", " (map (T.unpack . sourceName) needs)))
-  | b <- bs, bindDomain b `elem` [Value, Lazy]
-  , maybe False (not . ("<" `isPrefixOf`) . srcFile) (bindPos b)
-  , Set.member (bindName b) reached || (null (bindParams b) && not (isLam (bindBody b)))
-  , (p, o) <- take 1 (left (bindBody b))
-  , let needs = nub (Set.toList (exprFreeVars p <> exprFreeVars o)) ]
+importErrors prog = leftIn prog left (\(p, o) -> "import needs its path and options known at compile time"
+    ++ needing (exprFreeVars p <> exprFreeVars o) "; they depend on ")
   where
     left e = case e of
       App (App (App (Builtin "__import") _) p) o -> [(p, o)]
       _ -> concatMap left (exprChildren e)
+
+needing :: Set.Set T.Text -> String -> String
+needing fv pre = if Set.null fv then "" else pre ++ intercalate ", " (map (T.unpack . sourceName) (Set.toList fv))
+
+-- | An error for the first of what find finds in each of the program's own
+-- bindings that main reaches (or a script's values reach), or that is a
+-- value: a function keeping it in its own definition (load name = import
+-- name) has it resolved in each call inlined; reached by main, it is
+-- called when the program runs, too late.
+leftIn :: Expr -> (Expr -> [a]) -> (a -> String) -> [(Maybe SrcPos, String)]
+leftIn (Namespace bs) find msg =
+  [ (bindPos b, T.unpack (sourceName (bindName b)) ++ ": " ++ msg x)
+  | b <- bs, bindDomain b `elem` [Value, Lazy]
+  , maybe False (not . ("<" `isPrefixOf`) . srcFile) (bindPos b)
+  , Set.member (bindName b) reached || (null (bindParams b) && not (isLam (bindBody b)))
+  , x <- take 1 (find (bindBody b)) ]
+  where
     isLam e = case e of { Lam _ _ -> True; _ -> False }
     tops = Map.fromList [ (bindName b, b) | b <- bs, bindDomain b `elem` [Value, Lazy] ]
     -- (a script, with no main, shows its values)
@@ -824,7 +835,7 @@ importErrors (Namespace bs) =
           let fv = exprFreeVars (foldr Lam (bindBody b) (bindParams b))
           in grow (Set.insert n seen) (filter (`Map.member` tops) (Set.toList fv) ++ rest)
       | otherwise = grow seen rest
-importErrors _ = []
+leftIn _ _ _ = []
 
 -- | comptime that could not be done (see Core.Reduce's comptimeFn): an
 -- error at the binding, each once
@@ -1677,7 +1688,14 @@ resolveRequest ctx dir pathStr opts = do
   unless (isURL pathStr || isURL dir) $ do
     importOpts <- extractImportOpts dir opts
     modifyIORef (rcLinkRef ctx) (mergeLinkInfo importOpts)
-  case [ b | b <- opts, bindName b == "code" ] of
+  srcErr <- case [ b | b <- opts, bindName b == "source" ] of
+    [] -> pure Nothing
+    (b : _) -> case (bindBody b, [ l | Binding { bindName = "source_lang", bindBody = StringLit l } <- opts ]) of
+      (StringLit text, langs) -> addSource ctx dir pathStr text (case langs of { (l : _) -> l; [] -> "c" })
+      _ -> pure (Just ("import' " ++ show pathStr ++ ": source is C or C++ source, a string"))
+  case srcErr of
+   Just err -> pure (Error (T.pack err))
+   Nothing -> case [ b | b <- opts, bindName b == "code" ] of
     [] -> resolveImport ctx dir pathStr sha256 standardImport funFilter
     (b : _) -> case bindBody b of
       StringLit src -> resolveCode ctx dir pathStr src funFilter
@@ -1724,6 +1742,36 @@ resolveCode ctx dir pathStr src funFilter = do
             Right ns -> do
               modifyIORef (rcCache ctx) (Map.insert key ns)
               pure ns
+#endif
+
+-- | Source given to import' as a string (source = text; source_lang = "c"
+-- or "c++"): compiled with the program as a file of its own, kept in the
+-- cache under its hash (as code is). Gated as a header is. Nothing, or why
+-- it is refused.
+addSource :: ResCtx -> String -> String -> T.Text -> T.Text -> IO (Maybe String)
+#if defined(wasm32_HOST_ARCH)
+addSource _ _ pathStr _ _ = pure (Just ("cannot import " ++ pathStr
+  ++ " here: the compiler running in WebAssembly has no C compiler"))
+#else
+addSource ctx dir pathStr text lang
+  | lang `notElem` ["c", "c++"] = pure (Just ("import' " ++ show pathStr ++ ": source_lang is \"c\" or \"c++\", not " ++ show lang))
+  | otherwise = do
+      refusal <- ffiRefusal dir pathStr
+      case refusal of
+        Just msg -> pure (Just msg)
+        Nothing -> do
+          cdir <- (</> "code") <$> getXdgDirectory XdgCache "milang"
+          createDirectoryIfMissing True cdir
+          let bytes = TE.encodeUtf8 text
+              file = cdir </> ("s" ++ take 32 (hashBytes bytes) ++ (if lang == "c++" then ".cpp" else ".c"))
+          exists <- doesFileExist file
+          unless exists $ do
+            let tmp = file ++ ".tmp" ++ take 8 (hashBytes (BS8.pack pathStr))
+            BS.writeFile tmp bytes
+            renameFile tmp file
+          absDir <- catch (makeAbsolute dir) (\(_ :: IOException) -> pure dir)
+          modifyIORef (rcLinkRef ctx) (mergeLinkInfo (LinkInfo ["-lstdc++" | lang == "c++"] [file] [absDir] [] [] []))
+          pure Nothing
 #endif
 
 -- | The resolution whose cache imports computed as the program is reduced

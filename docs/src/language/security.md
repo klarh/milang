@@ -66,10 +66,11 @@ Trust is transitive: if your local file imports a remote module `A`, and `A`
 imports a relative module `B`, then `B` is also in the remote trust zone and
 subject to `--no-remote-ffi`.
 
-C given to `import'` as a string (`code = src`) is gated like a header, in the
-zone of the file the `import'` is written in. A local file passing it C that a
-remote library generated vouches for that code, as for a code generator it
-ran; `milang reduce` shows it.
+C given to `import'` as a string (`code = src`, and an implementation as
+one, `source = impl`) is gated like a header, in the zone of the file the
+`import'` is written in. A local file passing it C that a remote library
+generated vouches for that code, as for a code generator it ran; `milang
+reduce` shows it.
 
 The built-in `world` capabilities and the `std/` modules (including
 `std/math`) are not FFI, so they stay available under both flags.

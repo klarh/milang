@@ -93,6 +93,17 @@ emits includes it from there. The other options (`flags`, `src`, ...) apply
 as they do to a header; `--no-ffi` and `--no-remote-ffi` refuse it as they
 refuse a header (see [Security Considerations](#security-considerations)).
 
+An implementation can be given as a string too, with `source`: it is
+compiled with the program, as a `src` file would be, and `code` declares what
+of it the program calls. `source_lang = "c++"` compiles it as C++ (and links
+C++'s library): its functions the program calls are `extern "C"`.
+
+```milang,run
+impl = "extern \"C\" long twice(long x) { return x * 2; }\n"
+c = import' "twice" (code = "long twice(long x);\n"; source = impl; source_lang = "c++")
+eight = c.twice 4
+```
+
 ## Advanced Options
 
 The options record passed to `import'` supports several `fields`:
@@ -110,6 +121,8 @@ The options record passed to `import'` supports several `fields`:
 | `pkg` | `Str` | pkg-config package name — auto-discovers flags and includes |
 | `standard_import` | `Int` | `1` = always use the system header (same as writing `"<name.h>"`) |
 | `code` | `Str` | C source to import instead of a file (see [C Code as a String](#c-code-as-a-string)) |
+| `source` | `Str` | An implementation to compile with the program, as a string (see [C Code as a String](#c-code-as-a-string)) |
+| `source_lang` | `Str` | `source`'s language: `"c"` (the default) or `"c++"` |
 | `annotate` | `Function` | Annotation function for struct/out/opaque declarations (see [FFI Annotations](#ffi-annotations)) |
 
 Example with multiple options:
