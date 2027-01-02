@@ -1694,6 +1694,14 @@ guessType sig env e = case workerType sig env e of
   Nothing -> case e of
     BinOp op l r | let lt = guessType sig env l, let rt = guessType sig env r, wScalar lt, wScalar rt ->
       fromMaybe WBot (binopType op lt rt)
+    -- (an argument that is not worker code, as  float i * 0.003 - 2.0  is
+    -- not, for its float: a float on either side of arithmetic makes it
+    -- one; a wrong guess only sends calls to the boxed code)
+    BinOp op l r | op `elem` ["+", "-", "*", "/"]
+                 , guessType sig env l == WFloat || guessType sig env r == WFloat -> WFloat
+    -- (the prelude's float, under its module's prefix: _S<n>_float)
+    App (Name f) _ | f == "float" || "_float" `T.isSuffixOf` f -> WFloat
+    App (Builtin "float") _ -> WFloat
     Record tag bs
       | let fs = filter (not . skipBinding) bs
       , all (\b -> bindDomain b == Value && null (bindParams b)) fs ->
